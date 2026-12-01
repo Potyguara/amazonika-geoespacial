@@ -9,6 +9,7 @@ function memory(entries: Record<string, string>) {
     key: (i: number) => [...map.keys()][i] ?? null,
     getItem: (k: string) => map.get(k) ?? null,
     removeItem: (k: string) => { map.delete(k); },
+    setItem: (k: string, v: string) => { map.set(k, v); },
     map,
   };
 }
@@ -21,7 +22,8 @@ test("sem usuário logado não há chave; com usuário a chave é dele", () => {
   assert.equal(localDraftKey(null), LOCAL_DRAFT_PREFIX + "u1:novo");
 });
 
-test("apaga vencidos e de formato antigo; sair apaga todos", () => {
+test("apaga vencidos, passa o formato antigo para o usuário; sair apaga todos", () => {
+  setLocalDraftOwner("u1");
   const now = Date.parse("2026-12-10T00:00:00Z");
   const s = memory({
     [LOCAL_DRAFT_PREFIX + "u1:p1"]: JSON.stringify({ savedAt: "2026-12-09T00:00:00Z" }),
@@ -30,7 +32,7 @@ test("apaga vencidos e de formato antigo; sair apaga todos", () => {
     "outra:chave": "x",
   });
   purgeLocalDrafts({ now, store: s });
-  assert.deepEqual([...s.map.keys()].sort(), [LOCAL_DRAFT_PREFIX + "u1:p1", "outra:chave"].sort());
+  assert.deepEqual([...s.map.keys()].sort(), [LOCAL_DRAFT_PREFIX + "u1:p1", LOCAL_DRAFT_PREFIX + "u1:novo", "outra:chave"].sort());
   purgeLocalDrafts({ all: true, store: s });
   assert.deepEqual([...s.map.keys()], ["outra:chave"]);
 });

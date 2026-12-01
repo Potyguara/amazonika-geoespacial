@@ -148,6 +148,8 @@ type PaChainResult = {
 };
 type PaChain = {
   id: string; points: string[]; offset: string; side: "LEFT" | "RIGHT"; offsetSigma: string;
+  /** Como o afastamento foi obtido: documento (σ 0) ou medição (σ informado pelo RT). */
+  offsetSource?: "" | "DOC" | "MEDIDO";
   endMode: "PERPENDICULAR" | "NONE"; replace: boolean;
   /** Afastamento tirado do marco M da ponta (START/END) em vez de digitado. */
   offsetFrom?: "" | "START" | "END";
@@ -1325,6 +1327,17 @@ export function PecasTecnicasWorkspace({
     setLocalRecovery(null);
     return id;
   };
+  // Salvamento pendente depois de aplicar a parcela (a parcela nova chega do mapa num render seguinte).
+  const saveAfterAdopt = useRef("");
+  useEffect(() => {
+    const what = saveAfterAdopt.current;
+    if (!what || selectedIds.length === 0) return;
+    saveAfterAdopt.current = "";
+    onSavePiece(editableMemorial.trim() ? editableMemorial : "", draftForSave())
+      .then(() => setSavedPieceNotice(what + "; parcela atualizada e peça salva no servidor."))
+      .catch(() => setSavedPieceNotice(what + "; a parcela foi atualizada, mas a peça NÃO foi salva. Clique em Salvar peça."));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedIds, polygons]);
   const autosaveTick = useRef<() => void>(() => {});
   autosaveTick.current = () => {
     if (!open) return;
@@ -1895,7 +1908,12 @@ export function PecasTecnicasWorkspace({
       if (chain.points.length < 2) throw new Error("Clique em pelo menos dois pontos P em sequência no mapa.");
       const fromMark = chain.offsetFrom || "";
       if (!fromMark && (offset == null || !Number.isFinite(offset) || offset <= 0)) throw new Error("Informe o afastamento da paralela em metros.");
-      if (!fromMark && chain.offsetSigma.trim() === "") throw new Error("Informe como o afastamento foi obtido (documento ou medição): sem isso os V ficam sem σ e a ODS é recusada.");
+      const source = chain.offsetSource ?? (chain.offsetSigma.trim() === "0" ? "DOC" : chain.offsetSigma.trim() ? "MEDIDO" : "");
+      if (!fromMark && !source) throw new Error("Informe como o afastamento foi obtido (documento ou medição): sem isso os V ficam sem σ e a ODS é recusada.");
+      if (!fromMark && source === "MEDIDO") {
+        const sd = num(chain.offsetSigma);
+        if (sd == null || !Number.isFinite(sd) || sd <= 0) throw new Error("Informe o σ da medição do afastamento (m), maior que zero.");
+      }
       const points = chain.points.map((name) => {
         const p = topconPreview.points.find((item) => item.name === name);
         if (!p) throw new Error("Ponto " + name + " não encontrado no relatório importado.");
@@ -2154,17 +2172,21 @@ export function PecasTecnicasWorkspace({
   };
   const copyReportNames = () => {
     const used = new Set(topconBoundary.map(p => p.sigef_vertex_code.trim().toUpperCase()).filter(Boolean));
-    let copied = 0, skipped = 0;
+    let copied = 0, skipped = 0, offPattern = 0;
     setSigefValidatedSignature(""); setSigefParcelReview(null);
-    setTopconBoundary(old => old.map(p => {
+    const next = topconBoundary.map(p => {
       if (p.sigef_vertex_code.trim()) return p;
       const code = p.name.trim().toUpperCase();
+      // Só nomes no padrão SIGEF (credenciamento-tipo-número, ex.: EQGV-M-0299); V001 não vira código.
+      if (!/^[A-Z0-9]{3,6}-[MPV]-\d{4,5}$/.test(code)) { offPattern++; return p; }
       if (used.has(code)) { skipped++; return p; }
       used.add(code); copied++;
       return { ...p, sigef_vertex_code: code };
-    }));
+    });
+    setTopconBoundary(next);
     setAutoPolygonNotice(`${copied} código(s) SIGEF copiados dos nomes do relatório`
       + (skipped ? `; ${skipped} ficaram vazios porque o nome já é usado em outro vértice` : "")
+      + (offPattern ? `; ${offPattern} ficaram vazios porque o nome não está no padrão SIGEF (ex.: EQGV-V-0001)` : "")
       + ". Códigos já preenchidos não foram alterados.");
   };
   const [sigmaImportFeedback, setSigmaImportFeedback] = useState("");
@@ -4211,17 +4233,24 @@ export function PecasTecnicasWorkspace({
                 // oficial em evaluate_verified_ps4 e exportação ODS SIGEF.
                 void runAction(async () => {
                   setPs4Status({kind:"info",message:"Salvando peça e traçado no servidor..."});
-                  await onSavePiece(editableMemorial.trim() ? editableMemorial : "", draftForSave());
                   if (constructionMethod !== "PS4" && topconBoundary.some(p => p.derived_calculation)) {
-                    // PA1/PA2/PT8: volta mostrando o perímetro final (M + V) e já aplica a parcela.
+                    // PA1/PA2/PT8: aplica a parcela com o perímetro final (M + V) e só depois salva
+                    // (o salvamento roda quando a parcela aplicada chega do mapa; ver efeito abaixo).
                     const vCount = topconBoundary.filter(p => p.derived_calculation).length;
                     const applied = topconBoundary.length >= 3 && adoptTopconGeometry();
                     setPa2Mode(false);setStage(0);setPremiumStep(1);
-                    setSavedPieceNotice(vCount + " vértice(s) V no perímetro" + (replacedByV.size
-                      ? ", no lugar de " + replacedByV.keys().join(", ") : "")
-                      + (applied ? "; parcela atualizada e peça salva." : "; peça salva. Confira a sequência."));
+                    const what = vCount + " vértice(s) V no perímetro" + (replacedByV.size
+                      ? ", no lugar de " + replacedByV.keys().join(", ") : "");
+                    if (applied) {
+                      saveAfterAdopt.current = what;
+                      setSavedPieceNotice(what + "; parcela atualizada, salvando a peça…");
+                    } else {
+                      await onSavePiece(editableMemorial.trim() ? editableMemorial : "", draftForSave());
+                      setSavedPieceNotice(what + "; peça salva, mas a parcela não foi montada. Confira a sequência.");
+                    }
                     return;
                   }
+                  await onSavePiece(editableMemorial.trim() ? editableMemorial : "", draftForSave());
                   setPa2Mode(false);setStage(0);setPremiumStep(3);
                   setSavedPieceNotice(constructionMethod === "PS4"
                     ? "Prévia PS4 fechada e rascunho salvo — pendente de acurácia orbital"
@@ -5295,14 +5324,15 @@ export function PecasTecnicasWorkspace({
                                       <option value="LEFT">Esquerda</option><option value="RIGHT">Direita</option>
                                     </select></label>
                                   <label className="pecas-field"><span title="Incerteza da distância da paralela (ex.: os 25 m). Entra no σ dos V calculados junto com o σ dos pontos P.">Como o afastamento foi obtido?</span>
-                                    <select value={chain.offsetSigma === "0" ? "DOC" : chain.offsetSigma === "" ? "" : "MEDIDO"}
-                                      onChange={(e) => updatePaChain(chain.id, { offsetSigma: e.target.value === "DOC" ? "0" : e.target.value === "MEDIDO" ? "0.10" : "" })}>
+                                    <select value={chain.offsetSource ?? (chain.offsetSigma === "0" ? "DOC" : chain.offsetSigma === "" ? "" : "MEDIDO")}
+                                      onChange={(e) => { const v = e.target.value as "" | "DOC" | "MEDIDO";
+                                        updatePaChain(chain.id, { offsetSource: v, offsetSigma: v === "DOC" ? "0" : "" }); }}>
                                       <option value="">Selecione</option>
                                       <option value="DOC">Definido em lei ou documento (σ = 0)</option>
                                       <option value="MEDIDO">Medido em campo ou na imagem (informar σ)</option>
                                     </select></label>
-                                  {chain.offsetSigma !== "" && chain.offsetSigma !== "0" && <label className="pecas-field"><span>σ da medição do afastamento (m)</span>
-                                    <input type="number" min="0" step="any" value={chain.offsetSigma}
+                                  {(chain.offsetSource ?? (chain.offsetSigma !== "" && chain.offsetSigma !== "0" ? "MEDIDO" : "")) === "MEDIDO" && <label className="pecas-field"><span>σ da medição do afastamento (m) — obrigatório</span>
+                                    <input type="number" min="0" step="any" value={chain.offsetSigma} placeholder="ex.: precisão da trena ou da imagem"
                                       onChange={(e) => updatePaChain(chain.id, { offsetSigma: e.target.value })} /></label>}
                                   </>}
                                   <label className="pecas-field"><span>Pontas da paralela</span>
