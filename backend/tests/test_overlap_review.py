@@ -140,8 +140,9 @@ class OverlapReviewTests(unittest.TestCase):
         # SNCI público mistura glebas e outros imóveis públicos; SIGEF público também traz glebas.
         gleba_snci = Feature("335", "GLEBA MATAPI - AD01", box(-51.01, -0.01, -50.99, 0.01))
         other_public = Feature("400", "ESCOLA ESTADUAL", box(-51.0, 0.0, -51.0 + D / 4, D))
-        gleba_sigef = Feature("S9", "GLEBA MATAPI - AD01", box(-51.01, -0.01, -50.99, 0.01))
-        snci = Layer(role="GLEBA", source_name="SNCI público", slug="incra-imoveis-certificados-publicos",
+        gleba_sigef = Feature("S9", "GLEBA MATAPI - AD01", box(-51.01, -0.01, -50.99, 0.01),
+                              {"natureza": "Gleba Pública", "situacao": "CERTIFICADA"})
+        snci = Layer(role="GLEBA", source_name="SNCI público", slug="incra-snci-certificados-publicos",
                      features=[gleba_snci, other_public])
         sigef = Layer(role="SIGEF_CERTIFIED", source_name="SIGEF público", features=[gleba_sigef])
         result = review_overlaps([parcel()], full_bases(snci, sigef))
@@ -151,6 +152,32 @@ class OverlapReviewTests(unittest.TestCase):
         public = [i for i in result["items"] if i["category"] == "PUBLIC_CERTIFIED"]
         self.assertEqual(public[0]["severity"], SEVERE)
         self.assertIn("ESCOLA ESTADUAL", public[0]["message"])
+
+    def test_sigef_nature_and_status_decide(self):
+        cover = box(-51.01, -0.01, -50.99, 0.01)
+        # "GLEBA" no nome de área particular não é gleba: continua impedindo.
+        private = Feature("P1", "Sítio Gleba Nova", cover, {"natureza": "Particular", "situacao": "CERTIFICADA"})
+        result = review_overlaps([parcel()], full_bases(layer("SIGEF_CERTIFIED", private)))
+        self.assertTrue(result["blocks_final_ods"])
+        # Em titulação: aviso grave por padrão, configurável.
+        pending = Feature("P2", "Lote 7", cover, {"natureza": "Particular", "situacao": "Em titulação"})
+        bases = full_bases(layer("SIGEF_CERTIFIED", pending), layer("GLEBA", gleba_covering()))
+        result = review_overlaps([parcel()], bases)
+        item = [i for i in result["items"] if i["category"] == "SIGEF_CERTIFIED"][0]
+        self.assertEqual(item["severity"], SEVERE)
+        self.assertIn("ainda não certificada", item["message"])
+        self.assertTrue(review_overlaps([parcel()], bases, uncertified_severity=BLOCKS)["blocks_final_ods"])
+        # Gleba pública pela natureza, mesmo sem "GLEBA" no nome.
+        oiapoque = Feature("G43", "OIAPOQUE", cover, {"natureza": "Gleba Pública"})
+        result = review_overlaps([parcel()], full_bases(layer("SIGEF_CERTIFIED", oiapoque)))
+        self.assertFalse(result["blocks_final_ods"])
+        self.assertTrue(any(i["category"] == "GLEBA" and "OIAPOQUE" in i["message"] for i in result["items"]))
+
+    def test_production_slugs(self):
+        self.assertEqual(role_for("incra-snci-certificados-publicos", {}), "GLEBA")
+        self.assertEqual(role_for("incra-snci-certificados-privados", {}), "SNCI_CERTIFIED")
+        self.assertEqual(role_for("incra-sigef-privado", {}), "SIGEF_CERTIFIED")
+        self.assertEqual(role_for("incra-assentamentos-federais", {}), "PROTECTED")
 
 
 if __name__ == "__main__":

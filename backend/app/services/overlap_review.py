@@ -46,9 +46,12 @@ ROLE_BY_SLUG = {
     "incra-sigef-publico": "SIGEF_CERTIFIED",
     "sigef-interno": "SIGEF_CERTIFIED",
     "incra-fundiario": "GEOREFERENCED",
+    "incra-sigef-privado": "SIGEF_CERTIFIED",
     "incra-imoveis-certificados-privados": "SNCI_CERTIFIED",
+    "incra-snci-certificados-privados": "SNCI_CERTIFIED",
     # No Amapá as glebas públicas estão nesta camada (ex.: "GLEBA MATAPI - AD01").
     "incra-imoveis-certificados-publicos": "GLEBA",
+    "incra-snci-certificados-publicos": "GLEBA",
     "spu-imoveis-uniao": "SPU",
     "funai-terras-indigenas": "PROTECTED",
     "icmbio-ucs": "PROTECTED",
@@ -62,11 +65,41 @@ ROLES = {"SIGEF_CERTIFIED", "GEOREFERENCED", "SNCI_CERTIFIED", "SPU", "PROTECTED
          "EMBARGO", "CAR", "GLEBA", "SIGEF_VERTEX"}
 
 # Camadas de imóveis públicos em que só as feições chamadas "GLEBA" são glebas.
-MIXED_GLEBA_SLUGS = {"incra-imoveis-certificados-publicos"}
+MIXED_GLEBA_SLUGS = {"incra-imoveis-certificados-publicos", "incra-snci-certificados-publicos"}
+ROLE_BY_SLUG_PREFIX = (("incra-assentamentos", "PROTECTED"), ("incra-quilombolas", "PROTECTED"),
+                       ("incra-sigef-", "SIGEF_CERTIFIED"))
+
+NATURE_KEYS = ("natureza", "natureza_area", "natureza_a")
+STATUS_KEYS = ("situacao", "situacao_i", "situacao_p", "situacao_parcela", "status")
+CERTIFIED_STATUSES = {"CERTIFICADA", "REGISTRADA", "CERTIFICADO", "REGISTRADO"}
 
 
-def is_gleba(feature) -> bool:
-    return "GLEBA" in str(feature.name or "").upper()
+def _plain(value: Any) -> str:
+    import unicodedata
+    text = unicodedata.normalize("NFKD", str(value or "")).encode("ascii", "ignore").decode()
+    return " ".join(text.upper().split())
+
+
+def _prop(feature, keys: tuple[str, ...]) -> str | None:
+    lowered = {str(k).lower(): v for k, v in (feature.properties or {}).items()}
+    for key in keys:
+        if lowered.get(key) not in (None, ""):
+            return _plain(lowered[key])
+    return None
+
+
+def is_gleba(feature, *, name_fallback: bool = False) -> bool:
+    """Gleba pela natureza da área; o nome só vale nas camadas de imóveis públicos (SNCI)."""
+    nature = _prop(feature, NATURE_KEYS)
+    if nature is not None:
+        return nature == "GLEBA PUBLICA"
+    return name_fallback and "GLEBA" in _plain(feature.name)
+
+
+def is_certified(feature) -> bool:
+    """Sem campo de situação, a camada é tratada como certificada."""
+    status = _prop(feature, STATUS_KEYS)
+    return status is None or status in CERTIFIED_STATUSES
 
 
 REQUIRED_ROLES = {"SIGEF_CERTIFIED", "GLEBA", "SPU", "SIGEF_VERTEX"}
@@ -118,6 +151,9 @@ def role_for(slug: str, metadata: dict | None) -> str | None:
         return ROLE_BY_CUSTOM_CATEGORY[category]
     if slug in ROLE_BY_SLUG:
         return ROLE_BY_SLUG[slug]
+    for prefix, prefixed_role in ROLE_BY_SLUG_PREFIX:
+        if slug.startswith(prefix):
+            return prefixed_role
     lowered = slug.lower()
     if "gleba" in lowered:
         return "GLEBA"
@@ -205,12 +241,13 @@ def _parcel_geometry(parcel: dict) -> BaseGeometry:
 
 
 def review_overlaps(parcels: list[dict], layers: Iterable[Layer], *,
-                    near_m: float = 3.0, spu_severity: str = SEVERE) -> dict:
+                    near_m: float = 3.0, spu_severity: str = SEVERE,
+                    uncertified_severity: str = SEVERE) -> dict:
     """Classifica as relações de cada parcela com as bases fornecidas."""
     if not parcels:
         raise ValueError("Informe ao menos uma parcela.")
-    if spu_severity not in (BLOCKS, SEVERE, INFO):
-        raise ValueError("Severidade do SPU inválida.")
+    if spu_severity not in (BLOCKS, SEVERE, INFO) or uncertified_severity not in (BLOCKS, SEVERE, INFO):
+        raise ValueError("Severidade inválida.")
     layers = list(layers)
     items: list[dict] = []
     parsed = []
@@ -243,7 +280,9 @@ def review_overlaps(parcels: list[dict], layers: Iterable[Layer], *,
         for feature in layer.features:
             if feature.geometry.is_empty:
                 continue
-            if dedicated or (layer.role in ("GLEBA", "SIGEF_CERTIFIED", "SNCI_CERTIFIED") and is_gleba(feature)):
+            mixed = layer.slug in MIXED_GLEBA_SLUGS
+            if dedicated or (layer.role in ("GLEBA", "SIGEF_CERTIFIED", "SNCI_CERTIFIED")
+                             and is_gleba(feature, name_fallback=mixed)):
                 gleba_pool.append((layer, feature))
             elif layer.role == "GLEBA":
                 effective.setdefault("PUBLIC_CERTIFIED", []).append((layer, feature))
@@ -258,6 +297,7 @@ def review_overlaps(parcels: list[dict], layers: Iterable[Layer], *,
                 "TRUNCADO": "a consulta trouxe o limite de feições; pode haver outras",
                 "DESATUALIZADO": "a versão carregada está desatualizada",
                 "SEM_BASE": "nenhuma versão vetorial carregada",
+                "VAZIA": "a versão carregada não tem feições",
                 "FALHOU": "a consulta falhou",
             }.get(layer.status, layer.status)
             items.append(_item(UNVERIFIED, "BASE", f"{layer.source_name}: {detail}"
@@ -278,10 +318,14 @@ def review_overlaps(parcels: list[dict], layers: Iterable[Layer], *,
                           "reference_date": layer.reference_date, "feature": _feature_ref(feature)}
                 if overlap > MIN_OVERLAP_M2:
                     pct = 100 * overlap / parcel_area if parcel_area else 0.0
-                    severity = {"SIGEF_CERTIFIED": BLOCKS, "SPU": spu_severity, "CAR": INFO}.get(role, SEVERE)
+                    severity = {"SIGEF_CERTIFIED": BLOCKS if is_certified(feature) else uncertified_severity,
+                                "SPU": spu_severity, "CAR": INFO}.get(role, SEVERE)
+                    label = ROLE_LABEL.get(role, role)
+                    if role == "SIGEF_CERTIFIED" and not is_certified(feature):
+                        label = f"parcela SIGEF ainda não certificada ({_prop(feature, STATUS_KEYS).lower()})"
                     items.append(_item(
                         severity, role,
-                        f"Parcela {number} sobrepõe {ROLE_LABEL.get(role, role)} "
+                        f"Parcela {number} sobrepõe {label} "
                         f"{feature.name or feature.id} em {_fmt_area(overlap)} ({_br(pct, 2)}% da parcela).",
                         overlap_m2=round(overlap, 2), overlap_percent=round(pct, 4), **common))
                 elif role in ("SIGEF_CERTIFIED", "SNCI_CERTIFIED") and near_m > 0:
@@ -477,6 +521,14 @@ def load_layers(db, parcels: list[dict], *, uf: str | None, near_m: float = 3.0,
             layers.append(layer)
             continue
         layer.reference_date = (version.reference_date.isoformat() if version.reference_date else None)
+        # Versão marcada como pronta, mas sem nenhuma feição gravada, não é "sem sobreposição".
+        has_any = db.scalar(text("SELECT EXISTS (SELECT 1 FROM geo_features WHERE version_id = :v)"),
+                            {"v": version.id})
+        if not has_any:
+            layer.status = "VAZIA"
+            layer.message = f"cadastro declara {version.feature_count or 0} feições, mas nenhuma está gravada"
+            layers.append(layer)
+            continue
         try:
             with db.begin_nested():
                 db.execute(text("SET LOCAL statement_timeout = '20s'"))
@@ -544,14 +596,15 @@ def parcels_with_geometry(parcels: list[dict]) -> list[dict]:
 
 
 def final_ods_blockers(db, parcels: list[dict], *, uf: str | None,
-                       spu_severity: str = SEVERE) -> list[str]:
+                       spu_severity: str = SEVERE, uncertified_severity: str = SEVERE) -> list[str]:
     """Mensagens que impedem a ODS final; base indisponível não bloqueia (fica não verificada)."""
     prepared = parcels_with_geometry(parcels)
     if not prepared:
         return []
     try:
         layers = load_layers(db, prepared, uf=uf)
-        result = review_overlaps(prepared, layers, spu_severity=spu_severity)
+        result = review_overlaps(prepared, layers, spu_severity=spu_severity,
+                                 uncertified_severity=uncertified_severity)
     except ValueError:
         return []  # geometria inválida é reprovada pela própria validação da ODS
     return [item["message"] for item in result["items"] if item["severity"] == BLOCKS]

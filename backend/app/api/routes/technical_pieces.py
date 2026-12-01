@@ -304,6 +304,7 @@ class OverlapReviewInput(BaseModel):
     uf: str | None = Field(default=None, min_length=2, max_length=2)
     near_m: float = Field(default=3.0, ge=0, le=50)
     spu_severity: str = "AVISO_GRAVE"
+    uncertified_severity: str = "AVISO_GRAVE"
 
 
 @router.post("/sigef/overlap-review")
@@ -317,7 +318,8 @@ def overlap_review_route(
     try:
         layers = load_layers(db, payload.parcels, uf=payload.uf, near_m=payload.near_m)
         return review_overlaps(payload.parcels, layers, near_m=payload.near_m,
-                               spu_severity=payload.spu_severity)
+                               spu_severity=payload.spu_severity,
+                               uncertified_severity=payload.uncertified_severity)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
 
@@ -343,6 +345,7 @@ class ReviewedSigefOdsInput(BaseModel):
     piece_id: UUID | None = None
     uf: str | None = Field(default=None, min_length=2, max_length=2)
     spu_severity: str = "AVISO_GRAVE"
+    uncertified_severity: str = "AVISO_GRAVE"
     identification: dict = Field(default_factory=dict)
     parcels: list[dict] = Field(default_factory=list, max_length=50)
     neighbors: list[dict] = Field(default_factory=list, max_length=200)
@@ -459,7 +462,8 @@ def export_reviewed_sigef_ods(
     # Sobreposição avançada: o que BLOQUEIA impede a ODS final (gleba, SPU e
     # demais avisos não impedem). Base indisponível fica "não verificada".
     from app.services.overlap_review import final_ods_blockers
-    blockers = final_ods_blockers(db, payload.parcels, uf=payload.uf, spu_severity=payload.spu_severity)
+    blockers = final_ods_blockers(db, payload.parcels, uf=payload.uf, spu_severity=payload.spu_severity,
+                                  uncertified_severity=payload.uncertified_severity)
     if blockers:
         raise HTTPException(422, "ODS final bloqueada pela análise de sobreposição: " + " ".join(blockers[:5])
                             + (f" (+{len(blockers) - 5} outro(s))" if len(blockers) > 5 else ""))
