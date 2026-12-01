@@ -98,7 +98,8 @@ def is_gleba(feature, *, name_fallback: bool = False) -> bool:
     return name_fallback and "GLEBA" in _plain(feature.name)
 
 
-PARCEL_CODE_KEYS = ("parcela_co", "parcela_codigo", "codigo_parcela", "cod_parcela", "codigo_imo", "codigo")
+# Só código da parcela: codigo_imo é do imóvel e se repete entre parcelas.
+PARCEL_CODE_KEYS = ("parcela_co", "parcela_codigo", "codigo_parcela", "cod_parcela")
 
 
 def _is_replaced(feature, replaced: set[str]) -> bool:
@@ -140,10 +141,11 @@ MIN_OUTSIDE_GLEBA_M2 = 1.0     # área fora de gleba considerada relevante
 # SPU: diferença na divisa até este limite não faz a parcela virar "parcial".
 SPU_EDGE_MIN_M2 = 1.0
 SPU_EDGE_FRACTION = 0.001      # 0,1% da área da parcela
+SPU_EDGE_MAX_M2 = 100.0        # teto: parcela grande não esconde sobreposição real
 
 
 def spu_edge_tolerance_m2(parcel_area: float) -> float:
-    return max(SPU_EDGE_MIN_M2, SPU_EDGE_FRACTION * parcel_area)
+    return max(SPU_EDGE_MIN_M2, min(SPU_EDGE_FRACTION * parcel_area, SPU_EDGE_MAX_M2))
 COINCIDENT_VERTEX_M = 0.001
 
 

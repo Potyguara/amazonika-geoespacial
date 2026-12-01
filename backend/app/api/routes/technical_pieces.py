@@ -478,12 +478,22 @@ def export_reviewed_sigef_ods(
     # Sobreposição avançada: o que BLOQUEIA impede a ODS final (gleba, SPU e
     # demais avisos não impedem). Base indisponível fica "não verificada".
     from app.services.overlap_review import final_ods_blockers
-    _replacement_note(payload.replaced_parcel_ids, payload.replaced_justification, user)
+    replacement = _replacement_note(payload.replaced_parcel_ids, payload.replaced_justification, user)
     blockers = final_ods_blockers(db, payload.parcels, uf=payload.uf,
                                   replaced_parcel_ids=payload.replaced_parcel_ids)
     if blockers:
         raise HTTPException(422, "ODS final bloqueada pela análise de sobreposição: " + " ".join(blockers[:5])
                             + (f" (+{len(blockers) - 5} outro(s))" if len(blockers) > 5 else ""))
+    if replacement:
+        # Registro permanente: auditoria e, havendo peça, no snapshot dela.
+        write_audit(db, action="SIGEF_PARCELA_SUBSTITUIDA", user_id=user.id,
+                    entity_type="technical_piece" if payload.piece_id else None,
+                    entity_id=str(payload.piece_id) if payload.piece_id else None,
+                    details=replacement)
+        if payload.piece_id is not None:
+            owned = _owned(payload.piece_id, db, user)
+            owned.snapshot = {**(owned.snapshot or {}), "sigef_replacement": replacement}
+        db.commit()
     try:
         data = build_reviewed_sigef_ods(payload.model_dump(), approved_ps1_vertices=approved, approved_pb1_vertices=approved_pb1)
     except ValueError as exc:

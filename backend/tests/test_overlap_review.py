@@ -209,7 +209,8 @@ class OverlapReviewTests(unittest.TestCase):
         named = Feature("id-interno", "FAZENDA BOA VISTA", own.geometry,
                         {"status": "CERTIFICADA", "parcela_co": "xyz-999"})
         bases = full_bases(layer("SIGEF_CERTIFIED", named), layer("GLEBA", gleba_covering()))
-        for wrong in ("FAZENDA BOA VISTA", "id-interno"):
+        named.properties["codigo_imo"] = "IMOVEL-1"
+        for wrong in ("FAZENDA BOA VISTA", "id-interno", "IMOVEL-1"):
             self.assertTrue(review_overlaps([parcel()], bases, replaced_parcel_ids=[wrong])["blocks_final_ods"])
 
     def test_spu_partial_no_duplicate_gleba_warning(self):
@@ -218,6 +219,12 @@ class OverlapReviewTests(unittest.TestCase):
         result = review_overlaps([parcel()], full_bases(layer("SPU", spu), layer("GLEBA", gleba)))
         self.assertEqual(self.severities(result, "SPU"), [SEVERE])
         self.assertNotIn(SEVERE, self.severities(result, "GLEBA"))
+
+    def test_spu_tolerance_has_cap(self):
+        from app.services.overlap_review import spu_edge_tolerance_m2
+        self.assertEqual(spu_edge_tolerance_m2(100.0), 1.0)
+        self.assertAlmostEqual(spu_edge_tolerance_m2(40_000.0), 40.0)
+        self.assertEqual(spu_edge_tolerance_m2(10_000_000.0), 100.0)
 
     def test_spu_edge_tolerance(self):
         tiny = Feature("S3", "Marinha", box(-51.0 + D - D / 5000, 0.0, -51.0 + D + 0.01, D))  # ~0,02% dentro
