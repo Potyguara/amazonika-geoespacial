@@ -15,6 +15,8 @@ class PS1RouteTests(unittest.TestCase):
     def setUp(self):
         self.user = SimpleNamespace(id=uuid4(), professional_profile_json={"crea":"TESTE","art":"TESTE"})
         self.case = payload()
+        # Mock sem a fonte SIGEF Brasil: a ODS final exige a justificativa do RT.
+        self.case["sigef_unverified_justification"] = "Conferido manualmente no SIGEF."
         self.boundary = deepcopy(self.case["parcels"][0]["vertices"])
         for v in self.boundary:
             v.update(parcel_number="1", parcel_name="LOTE A")
@@ -54,6 +56,18 @@ class PS1RouteTests(unittest.TestCase):
             with self.assertRaises(HTTPException) as ctx:
                 routes.export_reviewed_sigef_ods(routes.ReviewedSigefOdsInput(**case),self.db,self.user)
             self.assertEqual(ctx.exception.status_code,422)
+
+    def test_sigef_brasil_indisponivel_exige_justificativa_e_registra(self):
+        case=deepcopy(self.case)
+        case["sigef_unverified_justification"]="curta"
+        with self.assertRaises(HTTPException) as ctx:
+            routes.export_reviewed_sigef_ods(routes.ReviewedSigefOdsInput(**case),self.db,self.user)
+        self.assertEqual(ctx.exception.status_code,422)
+        self.assertIn("SIGEF Brasil",ctx.exception.detail)
+        with patch.object(routes,"write_audit") as audit:
+            routes.export_reviewed_sigef_ods(routes.ReviewedSigefOdsInput(**self.case),self.db,self.user)
+        actions=[c.kwargs["action"] for c in audit.call_args_list]
+        self.assertIn("SIGEF_NAO_VERIFICADO",actions)
 
     def test_missing_evidence(self):
         with patch.object(routes,"exists_matching",return_value=False):
