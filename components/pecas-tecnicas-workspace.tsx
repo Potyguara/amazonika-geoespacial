@@ -17,7 +17,6 @@ import { buildPs4Closure } from "@/lib/ps4-closure";
 import { lonLatToSirgasUtm } from "@/lib/utm-sirgas-preview";
 import { estimatePs4NormalAltitudes } from "@/lib/ps4-normal-altitude-preview";
 import { evaluatePs4Controls, type Ps4Quality, type Ps4Control } from "@/lib/ps4-quality";
-import { OfficialOverlapCheck } from "@/components/official-overlap-check";
 import { autoPolygon } from "@/lib/auto-polygon";
 import { localDraftKey as ownerDraftKey } from "@/lib/local-draft";
 
@@ -2713,7 +2712,7 @@ export function PecasTecnicasWorkspace({
     topconBoundary.length>=3,
     Boolean(verticalCalculated?.length),
     Boolean(pb1Ready || ps4Ready || constructionSkipped),
-    Boolean(overlapCurrent && officialOverlap?.complete && officialOverlap?.count===0),
+    Boolean(overlapReview && overlapReviewCurrent() && !overlapReview.blocks_final_ods),
     selectedIds.length>0,
     Boolean(memorialText || editableMemorial),
     Boolean(pdfReady),
@@ -2785,6 +2784,53 @@ export function PecasTecnicasWorkspace({
     }
   };
 
+  // Análise de sobreposição única (SIGEF Brasil ao vivo + bases internas): passo 5 e exportação.
+  const overlapSection = (
+<section aria-label="Análise de sobreposição" className="pecas-card" style={{display:"grid",gap:8}}>
+                <h4 style={{margin:0}}>Análise de sobreposição</h4>
+                <p style={{margin:0}}>Compara a parcela com as parcelas SIGEF certificadas, glebas, SPU, áreas protegidas, CAR
+                  e os vértices SIGEF já cadastrados ({municipalityUF}). O que <strong>impede o lançamento</strong> bloqueia a ODS final;
+                  os avisos não impedem, mas podem levar ao indeferimento da análise.</p>
+                <label style={{display:"grid",gap:4}}>
+                  <span>Parcela SIGEF substituída por esta peça (retificação ou reenvio), se houver</span>
+                  <input value={replacedParcelsText} onChange={e=>setReplacedParcelsText(e.target.value)}
+                    placeholder="Código da parcela SIGEF (não o nome da área); separe vários por vírgula" />
+                  {replacedParcelsText.trim()&&<textarea value={replacedJustification} onChange={e=>setReplacedJustification(e.target.value)}
+                    rows={2} placeholder="Justificativa (obrigatória): por que esta peça substitui a parcela informada" />}
+                  <small>A sobreposição com a parcela informada não bloqueia e fica registrada no relatório, com a justificativa, o usuário e a data. Informe só a parcela que esta peça substitui.</small>
+                </label>
+                <button type="button" className="pecas-secondary" disabled={overlapBusy} onClick={()=>void runOverlapReview()}>
+                  {overlapBusy?"Analisando…":"Analisar sobreposições"}</button>
+                {overlapError&&<p role="alert" className="pecas-warning">{overlapError}</p>}
+                {overlapReview&&!overlapReviewCurrent()&&<p className="pecas-warning">A parcela ou a parcela substituída mudou: analise de novo.</p>}
+                {overlapReview&&<div role="status" style={{display:"grid",gap:6}}>
+                  <strong>{({BLOQUEADO:"Há itens que impedem a ODS final",COM_AVISOS:"Sem impedimentos, com avisos graves",
+                    SEM_PENDENCIAS:"Sem sobreposições nas bases consultadas",INCOMPLETO:"Verificação incompleta: há bases não consultadas"} as Record<string,string>)[overlapReview.status]??overlapReview.status}</strong>
+                  {([["BLOQUEIA","Impede o lançamento","#8d4437"],["AVISO_GRAVE","Aviso grave (não impede, pode indeferir a análise)","#8a5a00"],
+                     ["NAO_VERIFICADO","Não verificado","#555"],["INFORMATIVO","Informativo","#2f5d50"]] as const).map(([level,label,color])=>{
+                    const rows=overlapReview.items.filter(i=>i.severity===level);
+                    if(!rows.length)return null;
+                    return <details key={level} open={level!=="INFORMATIVO"}>
+                      <summary style={{cursor:"pointer",fontWeight:600,color}}>{label} ({rows.length})</summary>
+                      <ul style={{margin:"4px 0",paddingLeft:18}}>{rows.map((i,k)=><li key={k} style={{color}}>{i.message}
+                        {i.source&&<small style={{color:"#666"}}> · {i.source}{i.reference_date?` (${i.reference_date})`:""}</small>}</li>)}</ul>
+                    </details>;
+                  })}
+                  <details><summary style={{cursor:"pointer"}}>Bases consultadas</summary>
+                    <div className="pecas-table-wrap"><table className="pecas-table"><thead><tr><th>Base</th><th>Situação</th><th>Data</th><th>Feições próximas</th></tr></thead>
+                    <tbody>{overlapReview.layers.map((l,k)=><tr key={k}><td>{l.source}</td><td>{l.status}{l.message?` — ${l.message}`:""}</td><td>{l.reference_date??"—"}</td><td>{l.feature_count}</td></tr>)}</tbody></table></div>
+                  </details>
+                  <small>{overlapReview.note}</small>
+                  {sigefBrasilUnverified&&!overlapReview.blocks_final_ods&&<label style={{display:"grid",gap:4}}>
+                    <span style={{color:"#8a5a00",fontWeight:600}}>O SIGEF Brasil do INCRA não respondeu por completo. A ODS final só sai com a justificativa do RT.</span>
+                    <textarea value={sigefUnverifiedJustification} onChange={e=>setSigefUnverifiedJustification(e.target.value)} rows={2}
+                      placeholder="Ex.: conferido manualmente no SIGEF em 01/12/2026, sem sobreposição com parcelas certificadas" />
+                    <small>Fica registrada na auditoria e na peça, com o usuário e a data. Se possível, analise de novo mais tarde.</small>
+                  </label>}
+                </div>}
+              </section>
+  );
+
   return (
     <section className="pecas-workspace" aria-label="Elaboração de peças técnicas">
       {localRecovery&&<div role="alert" className="pecas-warning" style={{display:"flex",gap:8,alignItems:"center",flexWrap:"wrap",margin:"8px 16px"}}>
@@ -2846,16 +2892,22 @@ export function PecasTecnicasWorkspace({
           <Check size={16}/><span>{workflowNotice}</span>
           <button type="button" onClick={() => setWorkflowNotice("")} aria-label="Fechar orientação">×</button>
         </div>}
-        {stage === 0 && !showAllTasks && premiumStep === 4 && <OfficialOverlapCheck
-          key={overlapSignature}
-          geometry={overlapGeometry}
-          vertices={ps4Draft}
-          onReport={result=>setOfficialOverlap({...result,signature:overlapSignature})}
-          onNext={() => jumpToWorkflow(5)}
-          onOpenMap={() => {
-            setWorkflowNotice("Abra as camadas auxiliares no mapa principal e retorne à peça para continuar a análise.");
-            onClose();
-          }} />}
+        {stage === 0 && !showAllTasks && premiumStep === 4 && <div className="pecas-card geo96-main-card geo97-focused-card" id="geo97-overlaps">
+          <div className="geo96-section-heading">
+            <small>PASSO 5 DE {premiumSteps.length} · FLUXO GUIADO</small>
+            <h3>Sobreposições</h3>
+            <p>Mesma análise que libera ou bloqueia a ODS final: SIGEF Brasil consultado ao vivo no INCRA,
+              glebas, SPU, áreas protegidas, embargos e a base mensal (só informativa).</p>
+          </div>
+          {selectedIds.length===0
+            ? <div className="geo96-next-step" role="status" style={{display:"grid",gap:8}}>
+                <span>A análise usa a parcela montada com a sequência do passo 2 ({topconBoundary.length} vértices).</span>
+                <button type="button" className="pecas-primary" disabled={topconBoundary.length<3}
+                  onClick={()=>{if(adoptTopconGeometry()){setStage(0);setPremiumStep(4);setWorkflowNotice("Parcela montada. Agora clique em Analisar sobreposições.");}}}>
+                  Montar a parcela com os {topconBoundary.length} vértices</button>
+              </div>
+            : overlapSection}
+        </div>}
         {stage === 0 && !showAllTasks && premiumStep !== 4 && (
           <div className={`pecas-data-layout geo97-focus-layout ${premiumStep===1?"geo115-order-layout":""}`}>
             <div className="pecas-card geo96-main-card geo97-focused-card">
@@ -4035,49 +4087,7 @@ export function PecasTecnicasWorkspace({
                   </details>
                   <small>{pb1OdsAudit.notice}</small>
                 </div>}
-              <section aria-label="Análise de sobreposição" className="pecas-card" style={{display:"grid",gap:8}}>
-                <h4 style={{margin:0}}>Análise de sobreposição</h4>
-                <p style={{margin:0}}>Compara a parcela com as parcelas SIGEF certificadas, glebas, SPU, áreas protegidas, CAR
-                  e os vértices SIGEF já cadastrados ({municipalityUF}). O que <strong>impede o lançamento</strong> bloqueia a ODS final;
-                  os avisos não impedem, mas podem levar ao indeferimento da análise.</p>
-                <label style={{display:"grid",gap:4}}>
-                  <span>Parcela SIGEF substituída por esta peça (retificação ou reenvio), se houver</span>
-                  <input value={replacedParcelsText} onChange={e=>setReplacedParcelsText(e.target.value)}
-                    placeholder="Código da parcela SIGEF (não o nome da área); separe vários por vírgula" />
-                  {replacedParcelsText.trim()&&<textarea value={replacedJustification} onChange={e=>setReplacedJustification(e.target.value)}
-                    rows={2} placeholder="Justificativa (obrigatória): por que esta peça substitui a parcela informada" />}
-                  <small>A sobreposição com a parcela informada não bloqueia e fica registrada no relatório, com a justificativa, o usuário e a data. Informe só a parcela que esta peça substitui.</small>
-                </label>
-                <button type="button" className="pecas-secondary" disabled={overlapBusy} onClick={()=>void runOverlapReview()}>
-                  {overlapBusy?"Analisando…":"Analisar sobreposições"}</button>
-                {overlapError&&<p role="alert" className="pecas-warning">{overlapError}</p>}
-                {overlapReview&&!overlapReviewCurrent()&&<p className="pecas-warning">A parcela ou a parcela substituída mudou: analise de novo.</p>}
-                {overlapReview&&<div role="status" style={{display:"grid",gap:6}}>
-                  <strong>{({BLOQUEADO:"Há itens que impedem a ODS final",COM_AVISOS:"Sem impedimentos, com avisos graves",
-                    SEM_PENDENCIAS:"Sem sobreposições nas bases consultadas",INCOMPLETO:"Verificação incompleta: há bases não consultadas"} as Record<string,string>)[overlapReview.status]??overlapReview.status}</strong>
-                  {([["BLOQUEIA","Impede o lançamento","#8d4437"],["AVISO_GRAVE","Aviso grave (não impede, pode indeferir a análise)","#8a5a00"],
-                     ["NAO_VERIFICADO","Não verificado","#555"],["INFORMATIVO","Informativo","#2f5d50"]] as const).map(([level,label,color])=>{
-                    const rows=overlapReview.items.filter(i=>i.severity===level);
-                    if(!rows.length)return null;
-                    return <details key={level} open={level!=="INFORMATIVO"}>
-                      <summary style={{cursor:"pointer",fontWeight:600,color}}>{label} ({rows.length})</summary>
-                      <ul style={{margin:"4px 0",paddingLeft:18}}>{rows.map((i,k)=><li key={k} style={{color}}>{i.message}
-                        {i.source&&<small style={{color:"#666"}}> · {i.source}{i.reference_date?` (${i.reference_date})`:""}</small>}</li>)}</ul>
-                    </details>;
-                  })}
-                  <details><summary style={{cursor:"pointer"}}>Bases consultadas</summary>
-                    <div className="pecas-table-wrap"><table className="pecas-table"><thead><tr><th>Base</th><th>Situação</th><th>Data</th><th>Feições próximas</th></tr></thead>
-                    <tbody>{overlapReview.layers.map((l,k)=><tr key={k}><td>{l.source}</td><td>{l.status}{l.message?` — ${l.message}`:""}</td><td>{l.reference_date??"—"}</td><td>{l.feature_count}</td></tr>)}</tbody></table></div>
-                  </details>
-                  <small>{overlapReview.note}</small>
-                  {sigefBrasilUnverified&&!overlapReview.blocks_final_ods&&<label style={{display:"grid",gap:4}}>
-                    <span style={{color:"#8a5a00",fontWeight:600}}>O SIGEF Brasil do INCRA não respondeu por completo. A ODS final só sai com a justificativa do RT.</span>
-                    <textarea value={sigefUnverifiedJustification} onChange={e=>setSigefUnverifiedJustification(e.target.value)} rows={2}
-                      placeholder="Ex.: conferido manualmente no SIGEF em 01/12/2026, sem sobreposição com parcelas certificadas" />
-                    <small>Fica registrada na auditoria e na peça, com o usuário e a data. Se possível, analise de novo mais tarde.</small>
-                  </label>}
-                </div>}
-              </section>
+              {overlapSection}
               <button type="button" className="pecas-primary" disabled={reviewedOdsBusy||sigefParcelReview?.status!=="PREVALIDATED"||sigefValidatedSignature!==sigefSignature()||!overlapReview||!overlapReviewCurrent()||overlapReview.blocks_final_ods||sigefUnverifiedMissing} onClick={()=>void downloadReviewedOds()}>{reviewedOdsBusy?"Gerando…":"Gerar ODS revisada"}</button>
               {reviewedOdsError&&<p role="alert" className="pecas-warning">{reviewedOdsError}</p>}
               {reviewedOdsNotice&&<p role="status">{reviewedOdsNotice}</p>}
