@@ -152,3 +152,16 @@ test("Mapas Temáticos possui menu, templates e exportação PDF independente", 
   assert.match(module, /Visualizar prévia A3/);
   assert.match(module, /proposeDesign/);
 });
+
+test("V criado a partir de marco não herda HN oficial", async () => {
+  const source = await readFile(
+    new URL("../components/pecas-tecnicas-workspace.tsx", import.meta.url),
+    "utf8",
+  );
+  // Todo V montado copiando um marco precisa zerar a marca de HN oficial.
+  const copies = source.match(/\.\.\.(base, name|previous, name|initial,name:v\.name|initial),[^\n]*/g) ?? [];
+  assert.ok(copies.length >= 4);
+  for (const line of copies) assert.match(line, /derived_physical_official:\s*false/);
+  const map = await readFile(new URL("../components/geo-map.tsx", import.meta.url), "utf8");
+  assert.match(map, /derived_physical_official !== true/);
+});

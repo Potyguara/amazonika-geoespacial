@@ -1799,7 +1799,7 @@ export function PecasTecnicasWorkspace({
       const base = template(v.support_point);
       const name = nextName();
       return {
-        ...base, name,
+        ...base, name, derived_physical_official: false,
         northing_m: v.northing_m, easting_m: v.easting_m,
         latitude: v.latitude, longitude: v.longitude,
         elevation_reported_m: null, ellipsoidal_height_reported_m: null,
@@ -1860,7 +1860,7 @@ export function PecasTecnicasWorkspace({
     while (used.has(`${prefix}${String(suffix).padStart(3, "0")}`)) suffix++;
     const name = `${prefix}${String(suffix).padStart(3, "0")}`;
     const newVertex: TopconBoundaryPoint = {
-      ...previous, name,
+      ...previous, name, derived_physical_official: false,
       northing_m: pa2Result.northing_m, easting_m: pa2Result.easting_m,
       latitude: pa2Result.latitude, longitude: pa2Result.longitude,
       elevation_reported_m: null, ellipsoidal_height_reported_m: null,
@@ -2135,7 +2135,7 @@ export function PecasTecnicasWorkspace({
           throw new Error("Vértice PB1 em zona UTM diferente: "+v.name);
         const r=processed?.points.find(p=>p.vertex_id===v.name && Math.abs(p.latitude-v.latitude)<=5.1e-10 && Math.abs(p.longitude-v.longitude)<=5.1e-10);
         return {
-          ...initial,name:v.name,sigef_vertex_code:v.sigef_vertex_code?.trim().toUpperCase()||v.name,point_role:"BOUNDARY" as const,
+          ...initial,name:v.name,derived_physical_official:false,sigef_vertex_code:v.sigef_vertex_code?.trim().toUpperCase()||v.name,point_role:"BOUNDARY" as const,
           longitude:v.longitude,latitude:v.latitude,
           easting_m:utm.easting_m,northing_m:utm.northing_m,
           elevation_reported_m:null,ellipsoidal_height_reported_m:null,ellipsoidal_height_m:r?.h_ellipsoidal_m??null,
@@ -2265,7 +2265,7 @@ export function PecasTecnicasWorkspace({
           if (utm.zone !== utmZone.zone || utm.hemisphere !== utmZone.hemisphere)
             throw new Error("O vértice "+point.name+" não está na zona UTM do marco. Revise a cena.");
           return {
-            ...initial,
+            ...initial, derived_physical_official: false,
             name: point.name, sigef_vertex_code: point.name, point_role:"BOUNDARY" as const,
             longitude:point.longitude, latitude:point.latitude,
             easting_m:utm.easting_m,northing_m:utm.northing_m,
