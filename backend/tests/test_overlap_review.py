@@ -205,6 +205,21 @@ class OverlapReviewTests(unittest.TestCase):
         result = review_overlaps([parcel()], bases, replaced_parcel_ids=["ABC-123"])
         self.assertFalse(result["blocks_final_ods"])
         self.assertEqual([i["severity"] for i in result["items"] if i["category"] == "PARCELA_SUBSTITUIDA"], [INFO])
+        # Nome da área e id interno não liberam: só o código da parcela.
+        named = Feature("id-interno", "FAZENDA BOA VISTA", own.geometry,
+                        {"status": "CERTIFICADA", "parcela_co": "xyz-999"})
+        bases = full_bases(layer("SIGEF_CERTIFIED", named), layer("GLEBA", gleba_covering()))
+        for wrong in ("FAZENDA BOA VISTA", "id-interno"):
+            self.assertTrue(review_overlaps([parcel()], bases, replaced_parcel_ids=[wrong])["blocks_final_ods"])
+
+    def test_spu_edge_tolerance(self):
+        tiny = Feature("S3", "Marinha", box(-51.0 + D - D / 5000, 0.0, -51.0 + D + 0.01, D))  # ~0,02% dentro
+        result = review_overlaps([parcel()], full_bases(layer("SPU", tiny), layer("GLEBA", gleba_covering())))
+        self.assertEqual(self.severities(result, "SPU"), [INFO])
+        almost = Feature("S4", "Marinha", box(-51.01, -0.01, -51.0 + D - D / 5000, D + 0.01))  # ~0,02% fora
+        result = review_overlaps([parcel()], full_bases(layer("SPU", almost), layer("GLEBA")))
+        self.assertEqual(self.severities(result, "SPU"), [INFO])
+        self.assertIn("100%", [i for i in result["items"] if i["category"] == "SPU"][0]["message"])
 
 
 if __name__ == "__main__":

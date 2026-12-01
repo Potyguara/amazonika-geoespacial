@@ -305,6 +305,20 @@ class OverlapReviewInput(BaseModel):
     near_m: float = Field(default=3.0, ge=0, le=50)
     # Parcelas SIGEF que esta peça substitui (retificação/reenvio), informadas pelo RT.
     replaced_parcel_ids: list[str] = Field(default_factory=list, max_length=20)
+    replaced_justification: str = Field(default="", max_length=1000)
+
+
+def _replacement_note(ids: list[str], justification: str, user) -> dict | None:
+    """Parcela substituída exige justificativa; fica registrada com usuário e data."""
+    if not [i for i in ids if str(i).strip()]:
+        return None
+    text = " ".join(justification.split())
+    if len(text) < 15:
+        raise HTTPException(422, "Informe a justificativa da parcela SIGEF substituída (retificação ou reenvio).")
+    from datetime import datetime, timezone
+    return {"codes": [str(i).strip() for i in ids if str(i).strip()], "justification": text,
+            "informed_by": getattr(user, "full_name", None) or getattr(user, "email", None),
+            "informed_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
 
 
 @router.post("/sigef/overlap-review")
@@ -315,11 +329,12 @@ def overlap_review_route(
 ):
     """Sobreposição avançada: bloqueios da ODS final e avisos (gleba, SPU, áreas protegidas)."""
     from app.services.overlap_review import load_layers, review_overlaps
+    note = _replacement_note(payload.replaced_parcel_ids, payload.replaced_justification, user)
     try:
         layers = load_layers(db, payload.parcels, uf=payload.uf, near_m=payload.near_m)
         # Severidades são regra do sistema (decisão do RT em 01/12/2026), não parâmetro da requisição.
         return review_overlaps(payload.parcels, layers, near_m=payload.near_m,
-                               replaced_parcel_ids=payload.replaced_parcel_ids)
+                               replaced_parcel_ids=payload.replaced_parcel_ids, replacement_note=note)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
 
@@ -346,6 +361,7 @@ class ReviewedSigefOdsInput(BaseModel):
     uf: str | None = Field(default=None, min_length=2, max_length=2)
     # Parcelas SIGEF que esta peça substitui (retificação/reenvio), informadas pelo RT.
     replaced_parcel_ids: list[str] = Field(default_factory=list, max_length=20)
+    replaced_justification: str = Field(default="", max_length=1000)
     identification: dict = Field(default_factory=dict)
     parcels: list[dict] = Field(default_factory=list, max_length=50)
     neighbors: list[dict] = Field(default_factory=list, max_length=200)
@@ -462,6 +478,7 @@ def export_reviewed_sigef_ods(
     # Sobreposição avançada: o que BLOQUEIA impede a ODS final (gleba, SPU e
     # demais avisos não impedem). Base indisponível fica "não verificada".
     from app.services.overlap_review import final_ods_blockers
+    _replacement_note(payload.replaced_parcel_ids, payload.replaced_justification, user)
     blockers = final_ods_blockers(db, payload.parcels, uf=payload.uf,
                                   replaced_parcel_ids=payload.replaced_parcel_ids)
     if blockers:

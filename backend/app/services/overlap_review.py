@@ -102,11 +102,11 @@ PARCEL_CODE_KEYS = ("parcela_co", "parcela_codigo", "codigo_parcela", "cod_parce
 
 
 def _is_replaced(feature, replaced: set[str]) -> bool:
+    """Só o código da parcela SIGEF vale: nome da área se repete e id é interno."""
     if not replaced:
         return False
-    candidates = {_plain(feature.id), _plain(feature.name)}
     lowered = {str(k).lower(): v for k, v in (feature.properties or {}).items()}
-    candidates |= {_plain(lowered[k]) for k in PARCEL_CODE_KEYS if lowered.get(k) not in (None, "")}
+    candidates = {_plain(lowered[k]) for k in PARCEL_CODE_KEYS if lowered.get(k) not in (None, "")}
     return bool(candidates & replaced)
 
 
@@ -137,6 +137,13 @@ INACCESSIBLE_HINTS = ("INACESS",)
 
 MIN_OVERLAP_M2 = 0.01          # abaixo disso é ruído numérico (toque)
 MIN_OUTSIDE_GLEBA_M2 = 1.0     # área fora de gleba considerada relevante
+# SPU: diferença na divisa até este limite não faz a parcela virar "parcial".
+SPU_EDGE_MIN_M2 = 1.0
+SPU_EDGE_FRACTION = 0.001      # 0,1% da área da parcela
+
+
+def spu_edge_tolerance_m2(parcel_area: float) -> float:
+    return max(SPU_EDGE_MIN_M2, SPU_EDGE_FRACTION * parcel_area)
 COINCIDENT_VERTEX_M = 0.001
 
 
@@ -257,7 +264,8 @@ def _parcel_geometry(parcel: dict) -> BaseGeometry:
 def review_overlaps(parcels: list[dict], layers: Iterable[Layer], *,
                     near_m: float = 3.0,
                     uncertified_severity: str = BLOCKS,
-                    replaced_parcel_ids: Iterable[str] = ()) -> dict:
+                    replaced_parcel_ids: Iterable[str] = (),
+                    replacement_note: dict | None = None) -> dict:
     """Classifica as relações de cada parcela com as bases fornecidas."""
     if not parcels:
         raise ValueError("Informe ao menos uma parcela.")
@@ -334,15 +342,22 @@ def review_overlaps(parcels: list[dict], layers: Iterable[Layer], *,
             overlap = area_m2(geometry.intersection(feature.geometry))
             if overlap > MIN_OVERLAP_M2:
                 spu_hits.append((layer, feature, overlap))
-        if spu_hits:
-            spu_inside = area_m2(geometry.intersection(unary_union([f.geometry for _, f, _ in spu_hits])))
-            spu_outside = max(parcel_area - spu_inside, 0.0)
+        spu_inside = (area_m2(geometry.intersection(unary_union([f.geometry for _, f, _ in spu_hits])))
+                      if spu_hits else 0.0)
+        spu_outside = max(parcel_area - spu_inside, 0.0)
+        spu_tolerance = spu_edge_tolerance_m2(parcel_area)
+        if spu_hits and spu_inside <= spu_tolerance:
+            items.append(_item(INFO, "SPU", f"Parcela {number} toca área da União (SPU) só na divisa "
+                               f"({_fmt_area(spu_inside)}, dentro da tolerância de {_fmt_area(spu_tolerance)}).",
+                               parcel=number, inside_m2=round(spu_inside, 2), tolerance_m2=round(spu_tolerance, 2)))
+        elif spu_hits:
             listing = "; ".join(f"{f.name or f.id} ({_fmt_area(o)})" for _, f, o in spu_hits)
             sources = "; ".join(sorted({l.source_name for l, _, _ in spu_hits}))
             areas = [{"id": f.id, "name": f.name, "overlap_m2": round(o, 2)} for _, f, o in spu_hits]
             common = {"parcel": number, "source": sources, "inside_m2": round(spu_inside, 2),
-                      "outside_m2": round(spu_outside, 2), "spu_areas": areas}
-            if spu_outside <= MIN_OUTSIDE_GLEBA_M2:
+                      "outside_m2": round(spu_outside, 2), "spu_areas": areas,
+                      "tolerance_m2": round(spu_tolerance, 2)}
+            if spu_outside <= spu_tolerance:
                 fully_in_spu = True
                 items.append(_item(INFO, "SPU", f"Parcela {number} está 100% em área da União (SPU): {listing}. "
                                    "Não impede o lançamento.", **common))
@@ -363,8 +378,10 @@ def review_overlaps(parcels: list[dict], layers: Iterable[Layer], *,
                     items.append(_item(INFO, "PARCELA_SUBSTITUIDA",
                                        f"Parcela {number} sobrepõe a parcela SIGEF {feature.name or feature.id}, "
                                        f"informada pelo RT como substituída por esta peça (retificação ou reenvio). "
-                                       f"Não impede; fica registrado no relatório.",
-                                       parcel=number, source=layer.source_name, reference_date=layer.reference_date,
+                                       f"Não impede; fica registrado no relatório."
+                                       + (f" Justificativa: {replacement_note['justification']}"
+                                          if replacement_note and replacement_note.get("justification") else ""),
+                                       replacement=replacement_note or {}, parcel=number, source=layer.source_name, reference_date=layer.reference_date,
                                        feature=_feature_ref(feature), overlap_m2=round(overlap, 2)))
                     continue
                 common = {"parcel": number, "source": layer.source_name,

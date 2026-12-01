@@ -1103,12 +1103,14 @@ export function PecasTecnicasWorkspace({
     status: string; blocks_final_ods: boolean; complete: boolean;
     counts: Record<string, number>; items: OverlapItem[];
     layers: Array<{ source: string; role: string; status: string; reference_date: string|null; feature_count: number; message: string|null }>;
-    note: string; signature: string; replaced: string[];
+    note: string; signature: string; replaced: string[]; justification: string;
   } | null>(null);
   const [replacedParcelsText, setReplacedParcelsText] = useState("");
+  const [replacedJustification, setReplacedJustification] = useState("");
   const replacedParcelIds = () => Array.from(new Set(replacedParcelsText.split(/[\s,;]+/).map(v=>v.trim()).filter(Boolean))).slice(0,20);
   const overlapReviewCurrent = () => !!overlapReview && overlapReview.signature===sigefSignature()
-    && overlapReview.replaced.join("|")===replacedParcelIds().join("|");
+    && overlapReview.replaced.join("|")===replacedParcelIds().join("|")
+    && overlapReview.justification===replacedJustification.trim();
   const [overlapBusy, setOverlapBusy] = useState(false);
   const [overlapError, setOverlapError] = useState("");
   const [sigefValidatedSignature, setSigefValidatedSignature] = useState("");
@@ -1460,6 +1462,7 @@ export function PecasTecnicasWorkspace({
           neighbors: [],
           uf: municipalityUF.toLowerCase(),
           replaced_parcel_ids: overlapReview.replaced,
+          replaced_justification: overlapReview.justification,
         }),
       }, "Gerando a ODS revisada");
       if (!response.ok) {
@@ -1483,6 +1486,7 @@ export function PecasTecnicasWorkspace({
     try{current=parcelsForOds();}catch(e){setOverlapError(e instanceof Error?e.message:"Parcela inválida.");return;}
     const signature=sigefSignature();
     const replaced=replacedParcelIds();
+    const justification=replacedJustification.trim();
     setOverlapBusy(true); setOverlapError(""); setOverlapReview(null);
     try {
       const response = await trackedFetch(`${getApiUrl()}/technical-pieces/sigef/overlap-review`, {
@@ -1491,6 +1495,7 @@ export function PecasTecnicasWorkspace({
         body: JSON.stringify({
           uf: municipalityUF.toLowerCase(),
           replaced_parcel_ids: replaced,
+          replaced_justification: justification,
           parcels: current.map(({number,name,vertices})=>{
             const ring=vertices.map(v=>[v.longitude,v.latitude]);
             return {number,name,geometry:{type:"Polygon",coordinates:[[...ring,ring[0]]]},
@@ -1501,7 +1506,7 @@ export function PecasTecnicasWorkspace({
       }, "Analisando sobreposições");
       const payload = await response.json().catch(() => null);
       if (!response.ok) throw new Error(typeof payload?.detail === "string" ? payload.detail : "A análise de sobreposição não foi concluída.");
-      setOverlapReview({...payload, signature, replaced});
+      setOverlapReview({...payload, signature, replaced, justification});
     } catch (error) {
       setOverlapError(error instanceof Error ? error.message : "Falha na análise de sobreposição.");
     } finally {
@@ -3826,8 +3831,10 @@ export function PecasTecnicasWorkspace({
                 <label style={{display:"grid",gap:4}}>
                   <span>Parcela SIGEF substituída por esta peça (retificação ou reenvio), se houver</span>
                   <input value={replacedParcelsText} onChange={e=>setReplacedParcelsText(e.target.value)}
-                    placeholder="Código da parcela SIGEF; separe vários por vírgula" />
-                  <small>A sobreposição com a parcela informada não bloqueia e fica registrada no relatório. Informe só a parcela que esta peça substitui.</small>
+                    placeholder="Código da parcela SIGEF (não o nome da área); separe vários por vírgula" />
+                  {replacedParcelsText.trim()&&<textarea value={replacedJustification} onChange={e=>setReplacedJustification(e.target.value)}
+                    rows={2} placeholder="Justificativa (obrigatória): por que esta peça substitui a parcela informada" />}
+                  <small>A sobreposição com a parcela informada não bloqueia e fica registrada no relatório, com a justificativa, o usuário e a data. Informe só a parcela que esta peça substitui.</small>
                 </label>
                 <button type="button" className="pecas-secondary" disabled={overlapBusy} onClick={()=>void runOverlapReview()}>
                   {overlapBusy?"Analisando…":"Analisar sobreposições"}</button>
