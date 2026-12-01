@@ -65,7 +65,7 @@ class OverlapReviewTests(unittest.TestCase):
     def test_outside_and_partially_outside_gleba(self):
         result = review_overlaps([parcel()], full_bases(layer("GLEBA", Feature("G2", "Longe", box(-50.5, 0.5, -50.4, 0.6)))))
         self.assertEqual(self.severities(result, "GLEBA"), [SEVERE])
-        self.assertIn("fora de qualquer gleba", result["items"][0]["message"])
+        self.assertIn("não está dentro de gleba nas bases consultadas", result["items"][0]["message"])
         half = Feature("G3", "Gleba Metade", box(-51.01, -0.01, -51.0 + D / 2, 0.01))
         result = review_overlaps([parcel()], full_bases(layer("GLEBA", half)))
         item = [i for i in result["items"] if i["category"] == "GLEBA"][0]
@@ -129,9 +129,28 @@ class OverlapReviewTests(unittest.TestCase):
         self.assertEqual(role_for("incra-imoveis-certificados-publicos", {}), "GLEBA")
         self.assertEqual(role_for("qualquer", {"overlap_role": "SPU"}), "SPU")
         self.assertIsNone(role_for("iphan-sitios", {}))
+        self.assertEqual(role_for("regional-ap-123", {"custom_category": "GLEBA_ESTADUAL"}), "GLEBA")
+        self.assertEqual(role_for("regional-ap-456", {"custom_category": "SIGEF_VERTICES"}), "SIGEF_VERTEX")
+        self.assertEqual(role_for("regional-ap-789", {"custom_category": "SIGEF_PARCELAS"}), "SIGEF_CERTIFIED")
         self.assertAlmostEqual(vertex_tolerance_m("LA3"), 1.5)
         self.assertAlmostEqual(vertex_tolerance_m("LN2"), 9.0)
         self.assertAlmostEqual(vertex_tolerance_m("LN2", "Limite inacessível"), 22.5)
+
+    def test_glebas_inside_certified_layers_are_not_overlaps(self):
+        # SNCI público mistura glebas e outros imóveis públicos; SIGEF público também traz glebas.
+        gleba_snci = Feature("335", "GLEBA MATAPI - AD01", box(-51.01, -0.01, -50.99, 0.01))
+        other_public = Feature("400", "ESCOLA ESTADUAL", box(-51.0, 0.0, -51.0 + D / 4, D))
+        gleba_sigef = Feature("S9", "GLEBA MATAPI - AD01", box(-51.01, -0.01, -50.99, 0.01))
+        snci = Layer(role="GLEBA", source_name="SNCI público", slug="incra-imoveis-certificados-publicos",
+                     features=[gleba_snci, other_public])
+        sigef = Layer(role="SIGEF_CERTIFIED", source_name="SIGEF público", features=[gleba_sigef])
+        result = review_overlaps([parcel()], full_bases(snci, sigef))
+        self.assertFalse(result["blocks_final_ods"])
+        gleba = [i for i in result["items"] if i["category"] == "GLEBA"]
+        self.assertEqual([i["severity"] for i in gleba], [INFO])  # mesma gleba nas duas bases conta uma vez
+        public = [i for i in result["items"] if i["category"] == "PUBLIC_CERTIFIED"]
+        self.assertEqual(public[0]["severity"], SEVERE)
+        self.assertIn("ESCOLA ESTADUAL", public[0]["message"])
 
 
 if __name__ == "__main__":

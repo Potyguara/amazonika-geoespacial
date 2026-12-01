@@ -61,12 +61,21 @@ ROLE_BY_SLUG = {
 ROLES = {"SIGEF_CERTIFIED", "GEOREFERENCED", "SNCI_CERTIFIED", "SPU", "PROTECTED",
          "EMBARGO", "CAR", "GLEBA", "SIGEF_VERTEX"}
 
+# Camadas de imóveis públicos em que só as feições chamadas "GLEBA" são glebas.
+MIXED_GLEBA_SLUGS = {"incra-imoveis-certificados-publicos"}
+
+
+def is_gleba(feature) -> bool:
+    return "GLEBA" in str(feature.name or "").upper()
+
+
 REQUIRED_ROLES = {"SIGEF_CERTIFIED", "GLEBA", "SPU", "SIGEF_VERTEX"}
 
 ROLE_LABEL = {
     "SIGEF_CERTIFIED": "parcela SIGEF certificada",
-    "GEOREFERENCED": "parcela georreferenciada (INCRA)",
+    "GEOREFERENCED": "imóvel de base fundiária",
     "SNCI_CERTIFIED": "imóvel certificado no SNCI",
+    "PUBLIC_CERTIFIED": "imóvel público certificado (conferir)",
     "SPU": "área da União (SPU)",
     "PROTECTED": "área protegida ou de destinação específica",
     "EMBARGO": "área embargada",
@@ -84,10 +93,29 @@ MIN_OUTSIDE_GLEBA_M2 = 1.0     # área fora de gleba considerada relevante
 COINCIDENT_VERTEX_M = 0.001
 
 
+# Categoria escolhida ao importar uma camada adicional (.zip shapefile, GPKG etc.).
+ROLE_BY_CUSTOM_CATEGORY = {
+    "GLEBA_ESTADUAL": "GLEBA",
+    "GLEBA_FEDERAL": "GLEBA",
+    "SIGEF_PARCELAS": "SIGEF_CERTIFIED",
+    "SIGEF_VERTICES": "SIGEF_VERTEX",
+    "SPU": "SPU",
+    "CAR_SICAR": "CAR",
+    "ASSENTAMENTO_ESTADUAL": "PROTECTED",
+    "ASSENTAMENTO_MUNICIPAL": "PROTECTED",
+    "UC_ESTADUAL": "PROTECTED",
+    "UC_MUNICIPAL": "PROTECTED",
+    "FUNDIARIO_ESTADUAL": "GEOREFERENCED",
+}
+
+
 def role_for(slug: str, metadata: dict | None) -> str | None:
     role = (metadata or {}).get("overlap_role")
     if role in ROLES:
         return role
+    category = str((metadata or {}).get("custom_category") or "").upper()
+    if category in ROLE_BY_CUSTOM_CATEGORY:
+        return ROLE_BY_CUSTOM_CATEGORY[category]
     if slug in ROLE_BY_SLUG:
         return ROLE_BY_SLUG[slug]
     lowered = slug.lower()
@@ -203,6 +231,26 @@ def review_overlaps(parcels: list[dict], layers: Iterable[Layer], *,
     for layer in layers:
         by_role.setdefault(layer.role, []).append(layer)
 
+    # Glebas públicas aparecem em camadas de imóveis certificados (SNCI público,
+    # SIGEF público). Estar dentro da gleba é o esperado na regularização, então
+    # essas feições entram na conferência de gleba e não como sobreposição.
+    gleba_pool: list[tuple[Layer, Feature]] = []
+    effective: dict[str, list[tuple[Layer, Feature]]] = {}
+    for layer in layers:
+        if not layer.usable or layer.role == "SIGEF_VERTEX":
+            continue
+        dedicated = layer.role == "GLEBA" and layer.slug not in MIXED_GLEBA_SLUGS
+        for feature in layer.features:
+            if feature.geometry.is_empty:
+                continue
+            if dedicated or (layer.role in ("GLEBA", "SIGEF_CERTIFIED", "SNCI_CERTIFIED") and is_gleba(feature)):
+                gleba_pool.append((layer, feature))
+            elif layer.role == "GLEBA":
+                effective.setdefault("PUBLIC_CERTIFIED", []).append((layer, feature))
+            else:
+                effective.setdefault(layer.role, []).append((layer, feature))
+    gleba_layers = [l for l in layers if l.usable and (l.role == "GLEBA" or any(g[0] is l for g in gleba_pool))]
+
     # Bases que não puderam ser consultadas por completo.
     for layer in layers:
         if layer.status != "CONSULTADO":
@@ -222,66 +270,71 @@ def review_overlaps(parcels: list[dict], layers: Iterable[Layer], *,
 
     for number, geometry, parcel in parsed:
         parcel_area = area_m2(geometry)
-        for role, role_layers in by_role.items():
-            if role in ("GLEBA", "SIGEF_VERTEX"):
-                continue
-            for layer in role_layers:
-                if not layer.usable:
-                    continue
-                for feature in layer.features:
-                    if feature.geometry.is_empty:
-                        continue
-                    intersection = geometry.intersection(feature.geometry)
-                    overlap = area_m2(intersection)
-                    common = {"parcel": number, "source": layer.source_name,
-                              "reference_date": layer.reference_date, "feature": _feature_ref(feature)}
-                    if overlap > MIN_OVERLAP_M2:
-                        pct = 100 * overlap / parcel_area if parcel_area else 0.0
-                        severity = {"SIGEF_CERTIFIED": BLOCKS, "SPU": spu_severity, "CAR": INFO,
-                                    "GEOREFERENCED": SEVERE}.get(role, SEVERE)
+        for role, pairs in effective.items():
+            for layer, feature in pairs:
+                intersection = geometry.intersection(feature.geometry)
+                overlap = area_m2(intersection)
+                common = {"parcel": number, "source": layer.source_name,
+                          "reference_date": layer.reference_date, "feature": _feature_ref(feature)}
+                if overlap > MIN_OVERLAP_M2:
+                    pct = 100 * overlap / parcel_area if parcel_area else 0.0
+                    severity = {"SIGEF_CERTIFIED": BLOCKS, "SPU": spu_severity, "CAR": INFO}.get(role, SEVERE)
+                    items.append(_item(
+                        severity, role,
+                        f"Parcela {number} sobrepõe {ROLE_LABEL.get(role, role)} "
+                        f"{feature.name or feature.id} em {_fmt_area(overlap)} ({_br(pct, 2)}% da parcela).",
+                        overlap_m2=round(overlap, 2), overlap_percent=round(pct, 4), **common))
+                elif role in ("SIGEF_CERTIFIED", "SNCI_CERTIFIED") and near_m > 0:
+                    gap = 0.0 if not intersection.is_empty else boundary_distance_m(geometry, feature.geometry)
+                    if gap <= near_m:
+                        relation = "toca" if gap == 0.0 else f"está a {_br(gap, 2)} m"
                         items.append(_item(
-                            severity, role,
-                            f"Parcela {number} sobrepõe {ROLE_LABEL.get(role, role)} "
-                            f"{feature.name or feature.id} em {_fmt_area(overlap)} ({_br(pct, 2)}% da parcela).",
-                            overlap_m2=round(overlap, 2), overlap_percent=round(pct, 4), **common))
-                    elif role in ("SIGEF_CERTIFIED", "SNCI_CERTIFIED") and near_m > 0:
-                        gap = 0.0 if not intersection.is_empty else boundary_distance_m(geometry, feature.geometry)
-                        if gap <= near_m:
-                            relation = "toca" if gap == 0.0 else f"está a {_br(gap, 2)} m"
-                            items.append(_item(
-                                INFO, role,
-                                f"Parcela {number} {relation} de {ROLE_LABEL[role]} {feature.name or feature.id}"
-                                + ("" if gap == 0.0 else " sem tocar: confira se a divisa comum usa os mesmos vértices")
-                                + ".", distance_m=round(gap, 3), **common))
+                            INFO, role,
+                            f"Parcela {number} {relation} de {ROLE_LABEL[role]} {feature.name or feature.id}"
+                            + ("" if gap == 0.0 else " sem tocar: confira se a divisa comum usa os mesmos vértices")
+                            + ".", distance_m=round(gap, 3), **common))
 
-        # Gleba: fora, parcialmente fora, quais glebas.
-        for layer in by_role.get("GLEBA", []):
-            if not layer.usable:
-                continue
-            touched = [f for f in layer.features if area_m2(geometry.intersection(f.geometry)) > MIN_OVERLAP_M2]
-            common = {"parcel": number, "source": layer.source_name, "reference_date": layer.reference_date}
+        # Gleba: fora, parcialmente fora, quais glebas (todas as bases juntas).
+        if gleba_layers:
+            consulted = "; ".join(f"{l.source_name}" + (f" ({l.reference_date})" if l.reference_date else "")
+                                  for l in gleba_layers)
+            touched = []
+            for layer, feature in gleba_pool:
+                overlap = area_m2(geometry.intersection(feature.geometry))
+                if overlap > MIN_OVERLAP_M2:
+                    touched.append((layer, feature, overlap))
+            common = {"parcel": number, "source": consulted}
             if not touched:
-                items.append(_item(SEVERE, "GLEBA", f"Parcela {number} está fora de qualquer gleba da base {layer.source_name}: "
-                                   "não impede o lançamento, mas a análise tende a ser indeferida.",
+                items.append(_item(SEVERE, "GLEBA", f"Parcela {number} não está dentro de gleba nas bases consultadas "
+                                   f"({consulted}): não impede o lançamento, mas a análise tende a ser indeferida.",
                                    outside_m2=round(parcel_area, 2), glebas=[], **common))
-                continue
-            inside = area_m2(geometry.intersection(unary_union([f.geometry for f in touched])))
-            outside = max(parcel_area - inside, 0.0)
-            names = [{"id": f.id, "name": f.name,
-                      "overlap_m2": round(area_m2(geometry.intersection(f.geometry)), 2)} for f in touched]
-            listing = ", ".join(f["name"] or f["id"] for f in names)
-            if outside > MIN_OUTSIDE_GLEBA_M2:
-                pct = 100 * outside / parcel_area if parcel_area else 0.0
-                items.append(_item(SEVERE, "GLEBA",
-                                   f"Parcela {number} está parcialmente fora da gleba: {_fmt_area(outside)} "
-                                   f"({_br(pct, 2)}%) fora. Glebas tocadas: {listing}.",
-                                   outside_m2=round(outside, 2), inside_m2=round(inside, 2), glebas=names, **common))
-            if len(touched) > 1:
-                items.append(_item(SEVERE, "GLEBA", f"Parcela {number} se estende por {len(touched)} glebas: {listing}.",
-                                   glebas=names, **common))
-            elif outside <= MIN_OUTSIDE_GLEBA_M2:
-                items.append(_item(INFO, "GLEBA", f"Parcela {number} está inteira dentro da gleba {listing}.",
-                                   glebas=names, **common))
+            else:
+                # A mesma gleba pode vir de duas bases (SNCI e SIGEF público).
+                unique: dict[str, tuple] = {}
+                for layer, feature, overlap in touched:
+                    key = (feature.name or feature.id).strip().upper()
+                    if key not in unique or overlap > unique[key][2]:
+                        unique[key] = (layer, feature, overlap)
+                inside = area_m2(geometry.intersection(unary_union([f.geometry for _, f, _ in unique.values()])))
+                outside = max(parcel_area - inside, 0.0)
+                names = [{"id": f.id, "name": f.name, "source": l.source_name,
+                          "overlap_m2": round(o, 2),
+                          "overlap_percent": round(100 * o / parcel_area, 4) if parcel_area else 0.0}
+                         for l, f, o in unique.values()]
+                listing = "; ".join(f"{g['name'] or g['id']} ({_fmt_area(g['overlap_m2'])}, {_br(g['overlap_percent'], 2)}%)"
+                                    for g in names)
+                if outside > MIN_OUTSIDE_GLEBA_M2:
+                    pct = 100 * outside / parcel_area if parcel_area else 0.0
+                    items.append(_item(SEVERE, "GLEBA",
+                                       f"Parcela {number} está parcialmente fora de gleba: {_fmt_area(outside)} "
+                                       f"({_br(pct, 2)}%) fora. Glebas: {listing}.",
+                                       outside_m2=round(outside, 2), inside_m2=round(inside, 2), glebas=names, **common))
+                if len(unique) > 1:
+                    items.append(_item(SEVERE, "GLEBA", f"Parcela {number} se estende por {len(unique)} glebas: {listing}.",
+                                       glebas=names, **common))
+                elif outside <= MIN_OUTSIDE_GLEBA_M2:
+                    items.append(_item(INFO, "GLEBA", f"Parcela {number} está inteira dentro da gleba {listing}.",
+                                       glebas=names, **common))
 
         # Vértices: mesmo código já certificado com outra coordenada.
         for layer in by_role.get("SIGEF_VERTEX", []):

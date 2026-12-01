@@ -1655,6 +1655,9 @@ export function SourcesModule() {
     [customSourceUrl, setCustomSourceUrl] = useState(""),
     [customNotes, setCustomNotes] = useState(""),
     [customFile, setCustomFile] = useState<File | null>(null),
+    [customLayerName, setCustomLayerName] = useState(""),
+    [customAssumeCrs, setCustomAssumeCrs] = useState(""),
+    [customEncoding, setCustomEncoding] = useState(""),
     [customUploading, setCustomUploading] = useState(false),
     [customProgress, setCustomProgress] = useState(0),
     [customPhase, setCustomPhase] = useState(""),
@@ -2096,7 +2099,9 @@ export function SourcesModule() {
               filename: customFile.name,
               file_size: customFile.size,
               reference_date: customReferenceDate,
-              layer_name: null,
+              layer_name: customLayerName.trim() || null,
+              assume_crs: customAssumeCrs || null,
+              encoding: customEncoding || null,
             }),
           },
         );
@@ -2599,7 +2604,7 @@ export function SourcesModule() {
       <section className="custom-sources-section">
         <div className="custom-sources-heading">
           <div><p className="eyebrow">CAMADAS COMPLEMENTARES</p><h2>Vetores adicionais por UF</h2></div>
-          <p>Cadastre CAR/SICAR, SPU, assentamentos, unidades de conservação e outras bases territoriais por UF. Toda nova camada entra ligada por padrão no mapa e poderá participar da análise enquanto permanecer ligada.</p>
+          <p>Cadastre CAR/SICAR, SPU, glebas públicas, parcelas e vértices SIGEF, assentamentos, unidades de conservação e outras bases territoriais por UF, em Shapefile compactado (.zip), GeoPackage, KML ou GeoJSON. Glebas, parcelas e vértices SIGEF e SPU entram automaticamente na análise de sobreposição da peça técnica. Toda nova camada entra ligada por padrão no mapa e poderá participar da análise enquanto permanecer ligada.</p>
         </div>
         <form className="custom-source-form" onSubmit={addCustomLayer}>
           <label><span>Nome da camada</span><input required minLength={3} value={customName} onChange={(e)=>setCustomName(e.target.value)} placeholder="Ex.: Assentamentos estaduais do Amapá" /></label>
@@ -2614,6 +2619,10 @@ export function SourcesModule() {
               <option value="UC_MUNICIPAL">UC municipal</option>
               <option value="AMBIENTAL_ESTADUAL">Outra base ambiental estadual</option>
               <option value="FUNDIARIO_ESTADUAL">Outra base fundiária estadual</option>
+              <option value="GLEBA_ESTADUAL">Glebas públicas estaduais</option>
+              <option value="GLEBA_FEDERAL">Glebas públicas federais</option>
+              <option value="SIGEF_PARCELAS">Parcelas SIGEF certificadas</option>
+              <option value="SIGEF_VERTICES">Vértices SIGEF certificados</option>
               <option value="OUTRO">Outro vetor territorial</option>
             </select>
           </label>
@@ -2667,6 +2676,35 @@ export function SourcesModule() {
               }}
             />
             <small>GeoPackage, KML, GeoJSON ou Shapefile ZIP · convertido para SIRGAS 2000</small>
+          </label>
+          <label>
+            <span>Camada interna (opcional)</span>
+            <input value={customLayerName} onChange={(e)=>setCustomLayerName(e.target.value)}
+              placeholder="Nome do .shp, se o ZIP tiver mais de um" />
+          </label>
+          <label>
+            <span>Sistema de referência, se faltar o .prj</span>
+            <select value={customAssumeCrs} onChange={(e)=>setCustomAssumeCrs(e.target.value)}>
+              <option value="">Usar o .prj do arquivo (recusar se faltar)</option>
+              <option value="EPSG:4674">SIRGAS 2000 geográfico (EPSG:4674)</option>
+              <option value="EPSG:31976">SIRGAS 2000 / UTM 22N (EPSG:31976)</option>
+              <option value="EPSG:31975">SIRGAS 2000 / UTM 21N (EPSG:31975)</option>
+              <option value="EPSG:31982">SIRGAS 2000 / UTM 22S (EPSG:31982)</option>
+              <option value="EPSG:31981">SIRGAS 2000 / UTM 21S (EPSG:31981)</option>
+              <option value="EPSG:31983">SIRGAS 2000 / UTM 23S (EPSG:31983)</option>
+              <option value="EPSG:4326">WGS 84 geográfico (EPSG:4326)</option>
+              <option value="EPSG:4618">SAD69 geográfico (EPSG:4618)</option>
+              <option value="EPSG:29192">SAD69 / UTM 22S (EPSG:29192)</option>
+            </select>
+          </label>
+          <label>
+            <span>Codificação dos textos</span>
+            <select value={customEncoding} onChange={(e)=>setCustomEncoding(e.target.value)}>
+              <option value="">Automática (usa o .cpg)</option>
+              <option value="UTF-8">UTF-8</option>
+              <option value="ISO-8859-1">ISO-8859-1 (Latin-1)</option>
+              <option value="CP1252">Windows-1252</option>
+            </select>
           </label>
           {(customUploading || customPhase || customProgress > 0) && (
             <div
