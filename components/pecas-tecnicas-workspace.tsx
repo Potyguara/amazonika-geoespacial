@@ -117,6 +117,8 @@ export type TopconBoundaryPoint = Omit<TopconPoint, "point_role" | "elevation_re
   parcel_name: string;
   derived_physical_altitude_m?: number | null;
   derived_physical_model?: "HN" | "H" | null;
+  /** true só quando a HN/H veio da conversão oficial (fator do modelo IBGE no próprio ponto). */
+  derived_physical_official?: boolean;
   sigma_suggestion_e_m?: number | null;
   sigma_suggestion_n_m?: number | null;
   sigma_suggestion_h_m?: number | null;
@@ -1061,7 +1063,7 @@ export function PecasTecnicasWorkspace({
       if (result?.status !== "READY") throw new Error(
         (result?.errors ?? []).join("; ") || "Dados altimétricos incompletos.");
       setVerticalCalculated(result.points);
-      setTopconBoundary(old=>old.map(p=>{const v=result.points.find((x:{name:string})=>x.name===p.name);return v?{...p,ellipsoidal_height_m:v.ellipsoidal_height_m??p.ellipsoidal_height_m??topconPreview?.points.find(x=>x.name===p.name)?.ellipsoidal_height_reported_m??null,height_reference_confirmed:true,derived_physical_altitude_m:v.normal_height_m??v.orthometric_height_m??null,derived_physical_model:v.normal_height_m!=null?"HN" as const:v.orthometric_height_m!=null?"H" as const:null}:p;}));
+      setTopconBoundary(old=>old.map(p=>{const v=result.points.find((x:{name:string})=>x.name===p.name);return v?{...p,ellipsoidal_height_m:v.ellipsoidal_height_m??p.ellipsoidal_height_m??topconPreview?.points.find(x=>x.name===p.name)?.ellipsoidal_height_reported_m??null,height_reference_confirmed:true,derived_physical_altitude_m:v.normal_height_m??v.orthometric_height_m??null,derived_physical_model:v.normal_height_m!=null?"HN" as const:v.orthometric_height_m!=null?"H" as const:null,derived_physical_official:v.normal_height_m!=null||v.orthometric_height_m!=null}:p;}));
     } catch (error) {
       setVerticalError(error instanceof Error ? error.message : "Falha na conversão.");
     } finally {
@@ -2164,7 +2166,8 @@ export function PecasTecnicasWorkspace({
         const h=p.ellipsoidal_height_m??original?.ellipsoidal_height_reported_m??null;
         return {...p,ellipsoidal_height_m:h,height_reference_confirmed:Boolean(p.height_reference_confirmed||verticalConfirmed[p.name]||(vertical&&h!==null)),
           derived_physical_altitude_m:vertical?.normal_height_m??p.derived_physical_altitude_m??null,
-          derived_physical_model:vertical?.normal_height_m!=null?"HN" as const:p.derived_physical_model};
+          derived_physical_model:vertical?.normal_height_m!=null?"HN" as const:p.derived_physical_model,
+          derived_physical_official:vertical?.normal_height_m!=null?true:p.derived_physical_official};
       });
       const vertices=[...originalMarcos.slice(0,pb1StartIndex+1),...newVertices,
         ...originalMarcos.slice(pb1StartIndex+1)];
@@ -2255,6 +2258,7 @@ export function PecasTecnicasWorkspace({
           ...p,
           derived_physical_altitude_m: confirmedNormal(p.name) ?? p.derived_physical_altitude_m ?? null,
           derived_physical_model: confirmedNormal(p.name) !== null ? ("HN" as const) : p.derived_physical_model,
+          derived_physical_official: confirmedNormal(p.name) !== null ? true : p.derived_physical_official,
         })),
         ...ps4Draft.map((point,pointIndex)=>{
           const utm = lonLatToSirgasUtm(point.longitude,point.latitude);
@@ -2285,6 +2289,7 @@ export function PecasTecnicasWorkspace({
           ...p,
           derived_physical_altitude_m: confirmedNormal(p.name) ?? p.derived_physical_altitude_m ?? null,
           derived_physical_model: confirmedNormal(p.name) !== null ? ("HN" as const) : p.derived_physical_model,
+          derived_physical_official: confirmedNormal(p.name) !== null ? true : p.derived_physical_official,
         })),
       ];
       if(vertices.length !== ps4Closure.names.length ||
@@ -2335,6 +2340,8 @@ export function PecasTecnicasWorkspace({
               normal!==undefined && Number.isFinite(normal) ? normal : point.derived_physical_altitude_m??null,
             derived_physical_model:
               normal!==undefined && Number.isFinite(normal) ? ("HN" as const) : point.derived_physical_model??null,
+            derived_physical_official:
+              normal!==undefined && Number.isFinite(normal) ? true : point.derived_physical_official,
           };
         }),
       })));

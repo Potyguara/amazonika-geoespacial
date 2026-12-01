@@ -18,7 +18,7 @@ class Geo99NormalAltitudeTest(unittest.TestCase):
             parcels,title="Teste",owner="Teste",responsible="Teste",croqui=False
         )
         self.assertIn("Altitude normal (HN): 5,00 m",text)
-        self.assertIn("HN estimada (interpolação M–V–M): 4,50 m",text)
+        self.assertIn("HN estimada (sem conversão oficial): 4,50 m",text)
         self.assertNotIn("Altitude: -17,00",text)
 
 if __name__=="__main__":

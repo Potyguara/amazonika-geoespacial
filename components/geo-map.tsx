@@ -771,8 +771,10 @@ export function GeoMap({ onGeometryChange, layers, incraUf, resetNonce = 0, hide
       feature.set("normalAltitudeEstimates", vertices.map(p =>
         p.derived_physical_model==="HN" && Number.isFinite(p.derived_physical_altitude_m)
           ? p.derived_physical_altitude_m : null), true);
+      // Toda HN que não veio da conversão oficial no próprio ponto é estimativa
+      // (interpolação entre marcos, ajuste local do MDT no PB1, peças antigas).
       feature.set("normalAltitudeInterpolated", vertices.map(p =>
-        p.derived_calculation?.altitude_source === "INTERPOLACAO_HN_M_V_M"), true);
+        p.derived_physical_official !== true), true);
       feature.set("mdtAltitudes",vertices.map(p=>p.sigef_method==="PB1" && typeof p.derived_calculation?.source_elevation_m==="number" ? p.derived_calculation.source_elevation_m : null),true);
       feature.set("technical_piece_status",
         vertices.some(p => (p.sigef_method === "PS4" || p.sigef_method === "PB1")

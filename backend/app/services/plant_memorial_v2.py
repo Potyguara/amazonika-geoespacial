@@ -44,7 +44,7 @@ class Parcel:
     altitudes: list[float | None]
     normal_altitudes: list[float | None] = field(default_factory=list)
     mdt_altitudes: list[float | None] = field(default_factory=list)
-    # True quando a HN foi interpolada entre marcos (V sem h); False quando
+    # True quando a HN é estimativa (interpolação, ajuste local do MDT etc.); False quando
     # vem do modelo oficial (HN = h - eta) na posição do próprio vértice.
     normal_altitude_interpolated: list[bool] = field(default_factory=list)
     metrics_method: str = 'GEODESIC_PRELIMINARY'
@@ -171,7 +171,7 @@ def _display_altitude(parcel: Parcel, index: int) -> str:
     if h is not None:
         parts.append(f"Altitude geométrica (h): {_br_number(h, 2)} m")
     if hn is not None:
-        label = ("HN estimada (interpolação M–V–M)" if hn_interpolated(parcel, index)
+        label = ("HN estimada (sem conversão oficial)" if hn_interpolated(parcel, index)
                  else "Altitude normal (HN)")
         parts.append(f"{label}: {_br_number(hn, 2)} m")
     z = parcel.mdt_altitudes[index] if index < len(parcel.mdt_altitudes) else None

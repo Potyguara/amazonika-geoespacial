@@ -100,7 +100,7 @@ class TestPs4PdfNormalAltitudes(unittest.TestCase):
         for value in ("5,86", "5,59~", "5,40~", "2,64", "-17,70", "-20,88"):
             self.assertIn(value, content)
         self.assertIn("(h): -17,70 m", content)
-        self.assertIn("HN estimada (interpolação M–V–M): 5,59 m", content)
+        self.assertIn("HN estimada (sem conversão oficial): 5,59 m", content)
 
     def test_missing_normal_is_not_replaced_by_ellipsoidal_height(self):
         raw = [{
@@ -137,6 +137,24 @@ class TestPs4PdfNormalAltitudes(unittest.TestCase):
                                            always_xy=True)
         rows = _rows(parcel, transformer)
         self.assertEqual([row[6] for row in rows], ["1,00", "3,00", "5,00"])
+
+    def test_hn_nao_oficial_marcada_mesmo_com_h(self):
+        # Ex.: PB1 com ajuste local do MDT: tem h, mas a HN não é da conversão oficial.
+        parcel = prepare_parcels([{
+            "name": "PB1",
+            "geometry": {"type": "Polygon", "coordinates": [[
+                [-50.876, 0.407], [-50.875, 0.406],
+                [-50.874, 0.404], [-50.876, 0.407]
+            ]]},
+            "vertex_names": ["M-1", "ABCD-V-0001", "M-2"],
+            "altitudes_m": [-22.0, -20.0, -18.0],
+            "normal_altitudes_m": [1.0, 3.0, 5.0],
+            "normal_altitudes_interpolated": [False, True, False],
+        }])
+        transformer = Transformer.from_crs("EPSG:4326", "EPSG:32622",
+                                           always_xy=True)
+        rows = _rows(parcel, transformer)
+        self.assertEqual([row[6] for row in rows], ["1,00", "3,00~", "5,00"])
 
 
 if __name__ == "__main__":
