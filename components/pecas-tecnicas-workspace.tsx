@@ -458,11 +458,12 @@ export function PecasTecnicasWorkspace({
   situationGeometry, situationKey, situationSaved, onSaveSituation,
   elements, onToggleElement, declination, onDeclinationChange,
   surveyDate, onSurveyDateChange,
-  onSavePiece, onSaveMemorial, loadedMemorialDraft, loadedPieceId,
+  onSavePiece: onSavePieceRaw, onSaveMemorial, loadedMemorialDraft, loadedPieceId,
   loadedTopconDraft, loadedTopconRevision,
 }: Props) {
   const [stage, setStage] = useState(0);
   const [premiumStep, setPremiumStep] = useState(0);
+  const localBaselinePending = useRef(true);
   const [showAllTasks, setShowAllTasks] = useState(false);
   const [workflowNotice, setWorkflowNotice] = useState("");
   const jumpToWorkflow = (index: number) => {
@@ -1181,9 +1182,7 @@ export function PecasTecnicasWorkspace({
     finally{setBlankOdsBusy(false);}
   };
 
-  useEffect(() => {
-    if (!loadedTopconDraft || loadedTopconDraft.version !== 1) return;
-    const d = loadedTopconDraft;
+  const applyTopconDraft = (d: TopconDraft) => {
     setTopconPreview(d.preview);
     setTopconBoundary(d.boundary.map(p=>({...p,sigma_lon_m:p.sigma_lon_m??p.sigma_e_m??null,sigma_lat_m:p.sigma_lat_m??p.sigma_n_m??null,sigma_h_m:p.sigma_h_m??p.sigma_u_m??null})));
     setPs4Draft(d.ps4_draft ?? []);
@@ -1238,6 +1237,11 @@ export function PecasTecnicasWorkspace({
     setPa2InsertAfter(d.construction?.insert_after ?? "");
     setMapHint(d.construction?.hint ?? null);
     setPa2Result((d.construction?.last_result ?? null) as typeof pa2Result);
+  };
+  useEffect(() => {
+    if (!loadedTopconDraft || loadedTopconDraft.version !== 1) return;
+    applyTopconDraft(loadedTopconDraft);
+    localBaselinePending.current = true;
   }, [loadedTopconRevision]);
   const draftForSave = (): TopconDraft => ({
     version: 1, preview: topconPreview, boundary: topconBoundary, ps4_draft: ps4Draft,
@@ -1267,6 +1271,71 @@ export function PecasTecnicasWorkspace({
     },
   });
 
+  // Rascunho local: protege o trabalho contra F5, fechar a aba ou queda da sessão.
+  const localDraftKey = "amazonika:pecas:rascunho:" + (loadedPieceId || "novo");
+  const localBaseline = useRef("");
+  const localDirty = useRef(false);
+  const [localRecovery, setLocalRecovery] = useState<{savedAt: string; memorial: string; draft: TopconDraft} | null>(null);
+  const draftSignature = (memorial: string, draft: TopconDraft) => {
+    const { stage: _s, premium_step: _p, ...rest } = draft;
+    return JSON.stringify({ memorial: memorial.trim(), draft: rest });
+  };
+  const readLocalDraft = (): {savedAt: string; memorial: string; draft: TopconDraft} | null => {
+    try {
+      const raw = window.localStorage.getItem(localDraftKey);
+      const parsed = raw ? JSON.parse(raw) : null;
+      return parsed && parsed.draft && parsed.draft.version === 1 ? parsed : null;
+    } catch { return null; }
+  };
+  const clearLocalDraft = () => { try { window.localStorage.removeItem(localDraftKey); } catch { /* sem armazenamento */ } };
+  const onSavePiece = async (memorial: string, draft: TopconDraft) => {
+    const id = await onSavePieceRaw(memorial, draft);
+    localBaseline.current = draftSignature(editableMemorial, draftForSave());
+    localDirty.current = false;
+    clearLocalDraft();
+    try { window.localStorage.removeItem("amazonika:pecas:rascunho:novo"); } catch { /* idem */ }
+    setLocalRecovery(null);
+    return id;
+  };
+  const autosaveTick = useRef<() => void>(() => {});
+  autosaveTick.current = () => {
+    if (!open) return;
+    const current = draftSignature(editableMemorial, draftForSave());
+    if (localBaselinePending.current) {
+      localBaselinePending.current = false;
+      localBaseline.current = current;
+      const stored = readLocalDraft();
+      if (stored && draftSignature(stored.memorial, stored.draft) !== current) setLocalRecovery(stored);
+      return;
+    }
+    localDirty.current = current !== localBaseline.current;
+    if (!localDirty.current || localRecovery) return;
+    try {
+      window.localStorage.setItem(localDraftKey, JSON.stringify({
+        savedAt: new Date().toISOString(), memorial: editableMemorial, draft: draftForSave() }));
+    } catch { /* cota cheia ou armazenamento bloqueado: segue só o aviso ao sair */ }
+  };
+  useEffect(() => {
+    const timer = window.setInterval(() => autosaveTick.current(), 3000);
+    const warn = (event: BeforeUnloadEvent) => {
+      autosaveTick.current();
+      if (!localDirty.current) return;
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    window.addEventListener("beforeunload", warn);
+    return () => { window.clearInterval(timer); window.removeEventListener("beforeunload", warn); };
+  }, []);
+  useEffect(() => { localBaselinePending.current = true; }, [open, loadedPieceId]);
+  const recoverLocalDraft = () => {
+    if (!localRecovery) return;
+    applyTopconDraft(localRecovery.draft);
+    setEditableMemorial(localRecovery.memorial || "");
+    if (localRecovery.memorial) { setMemorialDirty(true); setMemorialSaved(false); }
+    setLocalRecovery(null);
+    localDirty.current = true;
+  };
+  const discardLocalDraft = () => { clearLocalDraft(); setLocalRecovery(null); };
   const uploadPs1=async(kind:string,file:File)=>{
     setPs1Busy(true);setPs1Notice("");
     try{
@@ -2635,6 +2704,11 @@ export function PecasTecnicasWorkspace({
 
   return (
     <section className="pecas-workspace" aria-label="Elaboração de peças técnicas">
+      {localRecovery&&<div role="alert" className="pecas-warning" style={{display:"flex",gap:8,alignItems:"center",flexWrap:"wrap",margin:"8px 16px"}}>
+        <span>Há um rascunho desta peça não salvo no servidor, de {new Date(localRecovery.savedAt).toLocaleString("pt-BR")} (a página foi fechada ou atualizada antes de salvar).</span>
+        <button type="button" className="pecas-primary" onClick={recoverLocalDraft}>Recuperar rascunho</button>
+        <button type="button" className="pecas-secondary" onClick={discardLocalDraft}>Descartar</button>
+      </div>}
       <header className="pecas-header geo96-header">
         <div>
           <small>AMAZÔNIKA GEOESPACIAL · PEÇAS TÉCNICAS</small>
