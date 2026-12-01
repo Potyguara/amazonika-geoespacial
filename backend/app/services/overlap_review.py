@@ -255,13 +255,13 @@ def _parcel_geometry(parcel: dict) -> BaseGeometry:
 
 
 def review_overlaps(parcels: list[dict], layers: Iterable[Layer], *,
-                    near_m: float = 3.0, spu_severity: str = SEVERE,
+                    near_m: float = 3.0,
                     uncertified_severity: str = BLOCKS,
                     replaced_parcel_ids: Iterable[str] = ()) -> dict:
     """Classifica as relações de cada parcela com as bases fornecidas."""
     if not parcels:
         raise ValueError("Informe ao menos uma parcela.")
-    if spu_severity not in (BLOCKS, SEVERE, INFO) or uncertified_severity not in (BLOCKS, SEVERE, INFO):
+    if uncertified_severity not in (BLOCKS, SEVERE, INFO):
         raise ValueError("Severidade inválida.")
     layers = list(layers)
     replaced = {_plain(code) for code in replaced_parcel_ids if str(code).strip()}
@@ -326,7 +326,36 @@ def review_overlaps(parcels: list[dict], layers: Iterable[Layer], *,
 
     for number, geometry, parcel in parsed:
         parcel_area = area_m2(geometry)
+        fully_in_spu = False
+        # SPU (decisão do RT em 01/12/2026): a parcela fica 100% em terras da União
+        # ou 100% fora delas; só a sobreposição parcial gera aviso. Nunca bloqueia.
+        spu_hits = []
+        for layer, feature in effective.get("SPU", []):
+            overlap = area_m2(geometry.intersection(feature.geometry))
+            if overlap > MIN_OVERLAP_M2:
+                spu_hits.append((layer, feature, overlap))
+        if spu_hits:
+            spu_inside = area_m2(geometry.intersection(unary_union([f.geometry for _, f, _ in spu_hits])))
+            spu_outside = max(parcel_area - spu_inside, 0.0)
+            listing = "; ".join(f"{f.name or f.id} ({_fmt_area(o)})" for _, f, o in spu_hits)
+            sources = "; ".join(sorted({l.source_name for l, _, _ in spu_hits}))
+            areas = [{"id": f.id, "name": f.name, "overlap_m2": round(o, 2)} for _, f, o in spu_hits]
+            common = {"parcel": number, "source": sources, "inside_m2": round(spu_inside, 2),
+                      "outside_m2": round(spu_outside, 2), "spu_areas": areas}
+            if spu_outside <= MIN_OUTSIDE_GLEBA_M2:
+                fully_in_spu = True
+                items.append(_item(INFO, "SPU", f"Parcela {number} está 100% em área da União (SPU): {listing}. "
+                                   "Não impede o lançamento.", **common))
+            else:
+                pct = 100 * spu_inside / parcel_area if parcel_area else 0.0
+                items.append(_item(SEVERE, "SPU",
+                                   f"Parcela {number} está parcialmente em área da União (SPU): {_fmt_area(spu_inside)} "
+                                   f"({_br(pct, 2)}%) dentro e {_fmt_area(spu_outside)} fora ({listing}). Refaça a peça "
+                                   "para ficar 100% em terras da União ou 100% fora delas (gleba estadual).",
+                                   overlap_m2=round(spu_inside, 2), overlap_percent=round(pct, 4), **common))
         for role, pairs in effective.items():
+            if role == "SPU":
+                continue
             for layer, feature in pairs:
                 intersection = geometry.intersection(feature.geometry)
                 overlap = area_m2(intersection)
@@ -343,7 +372,7 @@ def review_overlaps(parcels: list[dict], layers: Iterable[Layer], *,
                 if overlap > MIN_OVERLAP_M2:
                     pct = 100 * overlap / parcel_area if parcel_area else 0.0
                     severity = {"SIGEF_CERTIFIED": BLOCKS if is_certified(feature) else uncertified_severity,
-                                "SPU": spu_severity, "CAR": INFO}.get(role, SEVERE)
+                                "CAR": INFO}.get(role, SEVERE)
                     label = ROLE_LABEL.get(role, role)
                     if role == "SIGEF_CERTIFIED" and not is_certified(feature):
                         label = f"parcela SIGEF ainda não certificada ({_prop(feature, STATUS_KEYS).lower()})"
@@ -372,7 +401,10 @@ def review_overlaps(parcels: list[dict], layers: Iterable[Layer], *,
                 if overlap > MIN_OVERLAP_M2:
                     touched.append((layer, feature, overlap))
             common = {"parcel": number, "source": consulted}
-            if not touched:
+            if not touched and fully_in_spu:
+                items.append(_item(INFO, "GLEBA", f"Parcela {number} não está em gleba, mas está 100% em área da "
+                                   f"União (SPU) ({consulted}).", outside_m2=round(parcel_area, 2), glebas=[], **common))
+            elif not touched:
                 items.append(_item(SEVERE, "GLEBA", f"Parcela {number} não está dentro de gleba nas bases consultadas "
                                    f"({consulted}): não impede o lançamento, mas a análise tende a ser indeferida.",
                                    outside_m2=round(parcel_area, 2), glebas=[], **common))

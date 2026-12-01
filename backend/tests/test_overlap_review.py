@@ -82,11 +82,17 @@ class OverlapReviewTests(unittest.TestCase):
         messages = [i["message"] for i in result["items"] if i["category"] == "GLEBA"]
         self.assertTrue(any("2 glebas" in m and "Gleba A" in m and "Gleba B" in m for m in messages))
 
-    def test_spu_severity_configurable(self):
+    def test_spu_partial_warns_full_is_info(self):
         spu = Feature("S1", "Terreno marginal", box(-51.0, 0.0, -51.0 + D / 4, D))
-        bases = full_bases(layer("SPU", spu), layer("GLEBA", gleba_covering()))
-        self.assertEqual(self.severities(review_overlaps([parcel()], bases), "SPU"), [SEVERE])
-        self.assertEqual(self.severities(review_overlaps([parcel()], bases, spu_severity=BLOCKS), "SPU"), [BLOCKS])
+        result = review_overlaps([parcel()], full_bases(layer("SPU", spu), layer("GLEBA", gleba_covering())))
+        self.assertEqual(self.severities(result, "SPU"), [SEVERE])
+        self.assertFalse(result["blocks_final_ods"])
+        # 100% em SPU e fora de gleba: lançamento possível, nada grave.
+        whole = Feature("S2", "Terrenos de marinha", box(-51.01, -0.01, -51.0 + D + 0.01, D + 0.01))
+        result = review_overlaps([parcel()], full_bases(layer("SPU", whole), layer("GLEBA")))
+        self.assertEqual(self.severities(result, "SPU"), [INFO])
+        self.assertEqual(self.severities(result, "GLEBA"), [INFO])
+        self.assertFalse(result["blocks_final_ods"])
 
     def test_vertex_same_code_within_and_beyond_tolerance(self):
         x, y = -51.0, 0.0
