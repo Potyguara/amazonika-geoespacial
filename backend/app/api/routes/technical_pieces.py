@@ -303,8 +303,8 @@ class OverlapReviewInput(BaseModel):
     parcels: list[dict] = Field(default_factory=list, min_length=1, max_length=50)
     uf: str | None = Field(default=None, min_length=2, max_length=2)
     near_m: float = Field(default=3.0, ge=0, le=50)
-    spu_severity: str = "AVISO_GRAVE"
-    uncertified_severity: str = "BLOQUEIA"
+    # Parcelas SIGEF que esta peça substitui (retificação/reenvio), informadas pelo RT.
+    replaced_parcel_ids: list[str] = Field(default_factory=list, max_length=20)
 
 
 @router.post("/sigef/overlap-review")
@@ -317,9 +317,9 @@ def overlap_review_route(
     from app.services.overlap_review import load_layers, review_overlaps
     try:
         layers = load_layers(db, payload.parcels, uf=payload.uf, near_m=payload.near_m)
+        # Severidades são regra do sistema (decisão do RT em 01/12/2026), não parâmetro da requisição.
         return review_overlaps(payload.parcels, layers, near_m=payload.near_m,
-                               spu_severity=payload.spu_severity,
-                               uncertified_severity=payload.uncertified_severity)
+                               replaced_parcel_ids=payload.replaced_parcel_ids)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
 
@@ -344,8 +344,8 @@ def convert_topcon_vertical(
 class ReviewedSigefOdsInput(BaseModel):
     piece_id: UUID | None = None
     uf: str | None = Field(default=None, min_length=2, max_length=2)
-    spu_severity: str = "AVISO_GRAVE"
-    uncertified_severity: str = "BLOQUEIA"
+    # Parcelas SIGEF que esta peça substitui (retificação/reenvio), informadas pelo RT.
+    replaced_parcel_ids: list[str] = Field(default_factory=list, max_length=20)
     identification: dict = Field(default_factory=dict)
     parcels: list[dict] = Field(default_factory=list, max_length=50)
     neighbors: list[dict] = Field(default_factory=list, max_length=200)
@@ -462,8 +462,8 @@ def export_reviewed_sigef_ods(
     # Sobreposição avançada: o que BLOQUEIA impede a ODS final (gleba, SPU e
     # demais avisos não impedem). Base indisponível fica "não verificada".
     from app.services.overlap_review import final_ods_blockers
-    blockers = final_ods_blockers(db, payload.parcels, uf=payload.uf, spu_severity=payload.spu_severity,
-                                  uncertified_severity=payload.uncertified_severity)
+    blockers = final_ods_blockers(db, payload.parcels, uf=payload.uf,
+                                  replaced_parcel_ids=payload.replaced_parcel_ids)
     if blockers:
         raise HTTPException(422, "ODS final bloqueada pela análise de sobreposição: " + " ".join(blockers[:5])
                             + (f" (+{len(blockers) - 5} outro(s))" if len(blockers) > 5 else ""))

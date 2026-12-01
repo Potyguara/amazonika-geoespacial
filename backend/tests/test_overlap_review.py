@@ -191,6 +191,15 @@ class OverlapReviewTests(unittest.TestCase):
         self.assertEqual(role_for("incra-sigef-privado", {}), "SIGEF_CERTIFIED")
         self.assertEqual(role_for("incra-assentamentos-federais", {}), "PROTECTED")
 
+    def test_replaced_parcel_does_not_block(self):
+        own = Feature("abc-123", "", box(-51.01, -0.01, -50.99, 0.01),
+                      {"natureza": "Particular", "status": "EM TITULACAO", "parcela_co": "abc-123"})
+        bases = full_bases(layer("SIGEF_CERTIFIED", own), layer("GLEBA", gleba_covering()))
+        self.assertTrue(review_overlaps([parcel()], bases)["blocks_final_ods"])
+        result = review_overlaps([parcel()], bases, replaced_parcel_ids=["ABC-123"])
+        self.assertFalse(result["blocks_final_ods"])
+        self.assertEqual([i["severity"] for i in result["items"] if i["category"] == "PARCELA_SUBSTITUIDA"], [INFO])
+
 
 if __name__ == "__main__":
     unittest.main()

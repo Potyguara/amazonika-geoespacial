@@ -98,6 +98,18 @@ def is_gleba(feature, *, name_fallback: bool = False) -> bool:
     return name_fallback and "GLEBA" in _plain(feature.name)
 
 
+PARCEL_CODE_KEYS = ("parcela_co", "parcela_codigo", "codigo_parcela", "cod_parcela", "codigo_imo", "codigo")
+
+
+def _is_replaced(feature, replaced: set[str]) -> bool:
+    if not replaced:
+        return False
+    candidates = {_plain(feature.id), _plain(feature.name)}
+    lowered = {str(k).lower(): v for k, v in (feature.properties or {}).items()}
+    candidates |= {_plain(lowered[k]) for k in PARCEL_CODE_KEYS if lowered.get(k) not in (None, "")}
+    return bool(candidates & replaced)
+
+
 def is_certified(feature) -> bool:
     """Sem campo de situação, a camada é tratada como certificada."""
     status = _prop(feature, STATUS_KEYS)
@@ -244,13 +256,15 @@ def _parcel_geometry(parcel: dict) -> BaseGeometry:
 
 def review_overlaps(parcels: list[dict], layers: Iterable[Layer], *,
                     near_m: float = 3.0, spu_severity: str = SEVERE,
-                    uncertified_severity: str = BLOCKS) -> dict:
+                    uncertified_severity: str = BLOCKS,
+                    replaced_parcel_ids: Iterable[str] = ()) -> dict:
     """Classifica as relações de cada parcela com as bases fornecidas."""
     if not parcels:
         raise ValueError("Informe ao menos uma parcela.")
     if spu_severity not in (BLOCKS, SEVERE, INFO) or uncertified_severity not in (BLOCKS, SEVERE, INFO):
         raise ValueError("Severidade inválida.")
     layers = list(layers)
+    replaced = {_plain(code) for code in replaced_parcel_ids if str(code).strip()}
     items: list[dict] = []
     parsed = []
     for index, parcel in enumerate(parcels, 1):
@@ -316,6 +330,14 @@ def review_overlaps(parcels: list[dict], layers: Iterable[Layer], *,
             for layer, feature in pairs:
                 intersection = geometry.intersection(feature.geometry)
                 overlap = area_m2(intersection)
+                if role == "SIGEF_CERTIFIED" and overlap > MIN_OVERLAP_M2 and _is_replaced(feature, replaced):
+                    items.append(_item(INFO, "PARCELA_SUBSTITUIDA",
+                                       f"Parcela {number} sobrepõe a parcela SIGEF {feature.name or feature.id}, "
+                                       f"informada pelo RT como substituída por esta peça (retificação ou reenvio). "
+                                       f"Não impede; fica registrado no relatório.",
+                                       parcel=number, source=layer.source_name, reference_date=layer.reference_date,
+                                       feature=_feature_ref(feature), overlap_m2=round(overlap, 2)))
+                    continue
                 common = {"parcel": number, "source": layer.source_name,
                           "reference_date": layer.reference_date, "feature": _feature_ref(feature)}
                 if overlap > MIN_OVERLAP_M2:
@@ -602,15 +624,14 @@ def parcels_with_geometry(parcels: list[dict]) -> list[dict]:
 
 
 def final_ods_blockers(db, parcels: list[dict], *, uf: str | None,
-                       spu_severity: str = SEVERE, uncertified_severity: str = BLOCKS) -> list[str]:
+                       replaced_parcel_ids: Iterable[str] = ()) -> list[str]:
     """Mensagens que impedem a ODS final; base indisponível não bloqueia (fica não verificada)."""
     prepared = parcels_with_geometry(parcels)
     if not prepared:
         return []
     try:
         layers = load_layers(db, prepared, uf=uf)
-        result = review_overlaps(prepared, layers, spu_severity=spu_severity,
-                                 uncertified_severity=uncertified_severity)
+        result = review_overlaps(prepared, layers, replaced_parcel_ids=replaced_parcel_ids)
     except ValueError:
         return []  # geometria inválida é reprovada pela própria validação da ODS
     return [item["message"] for item in result["items"] if item["severity"] == BLOCKS]

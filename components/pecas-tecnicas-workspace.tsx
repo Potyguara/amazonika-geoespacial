@@ -1103,8 +1103,12 @@ export function PecasTecnicasWorkspace({
     status: string; blocks_final_ods: boolean; complete: boolean;
     counts: Record<string, number>; items: OverlapItem[];
     layers: Array<{ source: string; role: string; status: string; reference_date: string|null; feature_count: number; message: string|null }>;
-    note: string; signature: string;
+    note: string; signature: string; replaced: string[];
   } | null>(null);
+  const [replacedParcelsText, setReplacedParcelsText] = useState("");
+  const replacedParcelIds = () => Array.from(new Set(replacedParcelsText.split(/[\s,;]+/).map(v=>v.trim()).filter(Boolean))).slice(0,20);
+  const overlapReviewCurrent = () => !!overlapReview && overlapReview.signature===sigefSignature()
+    && overlapReview.replaced.join("|")===replacedParcelIds().join("|");
   const [overlapBusy, setOverlapBusy] = useState(false);
   const [overlapError, setOverlapError] = useState("");
   const [sigefValidatedSignature, setSigefValidatedSignature] = useState("");
@@ -1424,7 +1428,7 @@ export function PecasTecnicasWorkspace({
       setReviewedOdsError("Dados alterados: refaça a pré-validação SIGEF antes da exportação.");
       return;
     }
-    if (!overlapReview || overlapReview.signature !== sigefSignature()) {
+    if (!overlapReview || !overlapReviewCurrent()) {
       setReviewedOdsError("Execute a análise de sobreposição da parcela atual antes da ODS final.");
       return;
     }
@@ -1455,6 +1459,7 @@ export function PecasTecnicasWorkspace({
           piece_id: exportPieceId,
           neighbors: [],
           uf: municipalityUF.toLowerCase(),
+          replaced_parcel_ids: overlapReview.replaced,
         }),
       }, "Gerando a ODS revisada");
       if (!response.ok) {
@@ -1477,6 +1482,7 @@ export function PecasTecnicasWorkspace({
     let current:ReturnType<typeof parcelsForOds>;
     try{current=parcelsForOds();}catch(e){setOverlapError(e instanceof Error?e.message:"Parcela inválida.");return;}
     const signature=sigefSignature();
+    const replaced=replacedParcelIds();
     setOverlapBusy(true); setOverlapError(""); setOverlapReview(null);
     try {
       const response = await trackedFetch(`${getApiUrl()}/technical-pieces/sigef/overlap-review`, {
@@ -1484,6 +1490,7 @@ export function PecasTecnicasWorkspace({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           uf: municipalityUF.toLowerCase(),
+          replaced_parcel_ids: replaced,
           parcels: current.map(({number,name,vertices})=>{
             const ring=vertices.map(v=>[v.longitude,v.latitude]);
             return {number,name,geometry:{type:"Polygon",coordinates:[[...ring,ring[0]]]},
@@ -1494,7 +1501,7 @@ export function PecasTecnicasWorkspace({
       }, "Analisando sobreposições");
       const payload = await response.json().catch(() => null);
       if (!response.ok) throw new Error(typeof payload?.detail === "string" ? payload.detail : "A análise de sobreposição não foi concluída.");
-      setOverlapReview({...payload, signature});
+      setOverlapReview({...payload, signature, replaced});
     } catch (error) {
       setOverlapError(error instanceof Error ? error.message : "Falha na análise de sobreposição.");
     } finally {
@@ -3816,10 +3823,16 @@ export function PecasTecnicasWorkspace({
                 <p style={{margin:0}}>Compara a parcela com as parcelas SIGEF certificadas, glebas, SPU, áreas protegidas, CAR
                   e os vértices SIGEF já cadastrados ({municipalityUF}). O que <strong>impede o lançamento</strong> bloqueia a ODS final;
                   os avisos não impedem, mas podem levar ao indeferimento da análise.</p>
+                <label style={{display:"grid",gap:4}}>
+                  <span>Parcela SIGEF substituída por esta peça (retificação ou reenvio), se houver</span>
+                  <input value={replacedParcelsText} onChange={e=>setReplacedParcelsText(e.target.value)}
+                    placeholder="Código da parcela SIGEF; separe vários por vírgula" />
+                  <small>A sobreposição com a parcela informada não bloqueia e fica registrada no relatório. Informe só a parcela que esta peça substitui.</small>
+                </label>
                 <button type="button" className="pecas-secondary" disabled={overlapBusy} onClick={()=>void runOverlapReview()}>
                   {overlapBusy?"Analisando…":"Analisar sobreposições"}</button>
                 {overlapError&&<p role="alert" className="pecas-warning">{overlapError}</p>}
-                {overlapReview&&overlapReview.signature!==sigefSignature()&&<p className="pecas-warning">A parcela mudou: analise de novo.</p>}
+                {overlapReview&&!overlapReviewCurrent()&&<p className="pecas-warning">A parcela ou a parcela substituída mudou: analise de novo.</p>}
                 {overlapReview&&<div role="status" style={{display:"grid",gap:6}}>
                   <strong>{({BLOQUEADO:"Há itens que impedem a ODS final",COM_AVISOS:"Sem impedimentos, com avisos graves",
                     SEM_PENDENCIAS:"Sem sobreposições nas bases consultadas",INCOMPLETO:"Verificação incompleta: há bases não consultadas"} as Record<string,string>)[overlapReview.status]??overlapReview.status}</strong>
@@ -3840,7 +3853,7 @@ export function PecasTecnicasWorkspace({
                   <small>{overlapReview.note}</small>
                 </div>}
               </section>
-              <button type="button" className="pecas-primary" disabled={reviewedOdsBusy||sigefParcelReview?.status!=="PREVALIDATED"||sigefValidatedSignature!==sigefSignature()||!overlapReview||overlapReview.signature!==sigefSignature()||overlapReview.blocks_final_ods} onClick={()=>void downloadReviewedOds()}>{reviewedOdsBusy?"Gerando…":"Gerar ODS revisada"}</button>
+              <button type="button" className="pecas-primary" disabled={reviewedOdsBusy||sigefParcelReview?.status!=="PREVALIDATED"||sigefValidatedSignature!==sigefSignature()||!overlapReview||!overlapReviewCurrent()||overlapReview.blocks_final_ods} onClick={()=>void downloadReviewedOds()}>{reviewedOdsBusy?"Gerando…":"Gerar ODS revisada"}</button>
               {reviewedOdsError&&<p role="alert" className="pecas-warning">{reviewedOdsError}</p>}
               {reviewedOdsNotice&&<p role="status">{reviewedOdsNotice}</p>}
             </section>
