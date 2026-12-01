@@ -107,6 +107,13 @@ class OverlapReviewTests(unittest.TestCase):
         self.assertFalse(result["blocks_final_ods"])
         self.assertIn(UNVERIFIED, self.severities(result, "BASE"))
 
+    def test_monthly_internal_base_is_only_informative(self):
+        self.assertEqual(role_for("sigef-interno", {}), "SIGEF_INTERNAL")
+        own = Feature("m1", "FAZENDA Y", box(-51.0, 0.0, -51.0 + D / 2, D), {"status": "CERTIFICADA"})
+        result = review_overlaps([parcel()], full_bases(layer("SIGEF_INTERNAL", own), layer("GLEBA", gleba_covering())))
+        self.assertEqual(self.severities(result, "SIGEF_INTERNAL"), [INFO])
+        self.assertFalse(result["blocks_final_ods"])
+
     def test_apa_and_embargo_only_warn(self):
         geom = box(-51.0, 0.0, -51.0 + D / 3, D)
         apa = Feature("U1", "APA DO RIO CURIAÚ", geom, {"categoria": "Área de Proteção Ambiental"})

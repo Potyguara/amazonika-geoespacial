@@ -44,7 +44,9 @@ SEVERITY_ORDER = {BLOCKS: 0, SEVERE: 1, UNVERIFIED: 2, INFO: 3}
 ROLE_BY_SLUG = {
     "incra-sigef-particular": "SIGEF_CERTIFIED",
     "incra-sigef-publico": "SIGEF_CERTIFIED",
-    "sigef-interno": "SIGEF_CERTIFIED",
+    # Base mensal interna (dados sensíveis, atualizada pela empresa): só consulta.
+    # A referência da sobreposição é o SIGEF Brasil (decisão do RT, 01/12/2026).
+    "sigef-interno": "SIGEF_INTERNAL",
     "incra-fundiario": "GEOREFERENCED",
     "incra-sigef-privado": "SIGEF_CERTIFIED",
     "incra-imoveis-certificados-privados": "SNCI_CERTIFIED",
@@ -61,7 +63,7 @@ ROLE_BY_SLUG = {
     "ibama-embargos": "EMBARGO",
     "sicar-imoveis-rurais": "CAR",
 }
-ROLES = {"SIGEF_CERTIFIED", "GEOREFERENCED", "SNCI_CERTIFIED", "SPU", "PROTECTED",
+ROLES = {"SIGEF_INTERNAL", "SIGEF_CERTIFIED", "GEOREFERENCED", "SNCI_CERTIFIED", "SPU", "PROTECTED",
          "EMBARGO", "CAR", "GLEBA", "SIGEF_VERTEX"}
 
 # Camadas de imóveis públicos em que só as feições chamadas "GLEBA" são glebas.
@@ -135,6 +137,7 @@ REQUIRED_ROLES = {"SIGEF_CERTIFIED", "GLEBA", "SPU", "SIGEF_VERTEX"}
 
 ROLE_LABEL = {
     "SIGEF_CERTIFIED": "parcela SIGEF certificada",
+    "SIGEF_INTERNAL": "parcela da base SIGEF mensal interna (só consulta)",
     "GEOREFERENCED": "imóvel de base fundiária",
     "SNCI_CERTIFIED": "imóvel certificado no SNCI",
     "PUBLIC_CERTIFIED": "imóvel público certificado (conferir)",
@@ -321,7 +324,7 @@ def review_overlaps(parcels: list[dict], layers: Iterable[Layer], *,
             if feature.geometry.is_empty:
                 continue
             mixed = layer.slug in MIXED_GLEBA_SLUGS
-            if dedicated or (layer.role in ("GLEBA", "SIGEF_CERTIFIED", "SNCI_CERTIFIED")
+            if dedicated or (layer.role in ("GLEBA", "SIGEF_CERTIFIED", "SIGEF_INTERNAL", "SNCI_CERTIFIED")
                              and is_gleba(feature, name_fallback=mixed)):
                 gleba_pool.append((layer, feature))
             elif layer.role == "GLEBA":
@@ -409,7 +412,7 @@ def review_overlaps(parcels: list[dict], layers: Iterable[Layer], *,
                     # assentamentos, UCs e terras indígenas impedem a ODS oficial.
                     # APA admite área privada: só aviso. Embargo IBAMA: só aviso.
                     severity = {"SIGEF_CERTIFIED": BLOCKS if is_certified(feature) else uncertified_severity,
-                                "SNCI_CERTIFIED": BLOCKS,
+                                "SNCI_CERTIFIED": BLOCKS, "SIGEF_INTERNAL": INFO,
                                 "PROTECTED": SEVERE if is_apa(feature) else BLOCKS,
                                 "CAR": INFO}.get(role, SEVERE)
                     label = ROLE_LABEL.get(role, role)

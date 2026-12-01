@@ -207,9 +207,6 @@ def _native_html_tables(raw: bytes) -> dict | None:
     return {"points":points,"observations":observations[:LIMIT_POINTS],"occupations":occupations[:LIMIT_POINTS]}
 
 
-VECTOR_SIGMA_FLOOR_M = 0.001
-
-
 def _vector_sigmas(observations: list[dict], names) -> dict[str, tuple[float, float, list[str]]]:
     """σ horizontal e vertical de cada ponto a partir dos vetores que chegam nele.
 
@@ -591,8 +588,8 @@ def parse_topcon_report(raw: bytes, filename: str) -> dict:
                 continue
             # Só sugestão: o RT confirma na tela. σ Latitude = σ Longitude = Horz RMS
             # (conservador, cada componente <= σHz); σh = Vert RMS. O relatório
-            # arredonda ao milímetro: 0,000 vira 0,001 (o SIGEF exige σ > 0).
-            hz, u = max(hz, VECTOR_SIGMA_FLOOR_M), max(u, VECTOR_SIGMA_FLOOR_M)
+            # arredonda ao milímetro; 0,000 fica 0,000 (não inventamos valor) e a ODS
+            # final recusa: nesse caso use o relatório ajustado.
             vector_estimates[name] = {"sigma_lat_m": hz, "sigma_lon_m": hz, "sigma_h_m": u,
                                       "baselines": baselines,
                                       "method": "HORZ_RMS_VERT_RMS_DO_VETOR"}

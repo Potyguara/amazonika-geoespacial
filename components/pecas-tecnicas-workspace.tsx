@@ -2806,7 +2806,7 @@ export function PecasTecnicasWorkspace({
                 </table><p className="pecas-note">Valores originais reportados. A base não integra automaticamente o perímetro. Confirme datum e época antes da exportação.</p>
                 {topconPreview.points.some(p=>p.sigma_n_m==null&&p.sigma_vector_estimate)&&<div className="pecas-warning" role="status" style={{display:"grid",gap:6}}>
                   <span>{topconPreview.points.filter(p=>p.sigma_n_m==null&&p.sigma_vector_estimate).length} ponto(s) sem desvio padrão no relatório (o ajustamento não foi exportado).
-                    Os valores com "~" são estimados pelos vetores: σ Latitude = σ Longitude = Horz RMS e σh = Vert RMS do pior vetor; 0,000 vira 0,001. A precisão da base não está somada.</span>
+                    Os valores com "~" são estimados pelos vetores: σ Latitude = σ Longitude = Horz RMS e σh = Vert RMS do pior vetor. Valor 0,000 é recusado na ODS final, e a precisão da base não está somada: prefira o relatório ajustado.</span>
                   <button type="button" className="pecas-secondary" onClick={useVectorSigmaEstimates}>Usar os σ estimados pelos vetores (confirmo como RT)</button>
                 </div>}</div>}
               </>}
