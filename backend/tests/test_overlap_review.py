@@ -159,14 +159,14 @@ class OverlapReviewTests(unittest.TestCase):
         private = Feature("P1", "Sítio Gleba Nova", cover, {"natureza": "Particular", "situacao": "CERTIFICADA"})
         result = review_overlaps([parcel()], full_bases(layer("SIGEF_CERTIFIED", private)))
         self.assertTrue(result["blocks_final_ods"])
-        # Em titulação: aviso grave por padrão, configurável.
+        # Em titulação: impede por padrão (decisão do RT em 01/12/2026), configurável.
         pending = Feature("P2", "Lote 7", cover, {"natureza": "Particular", "situacao": "Em titulação"})
         bases = full_bases(layer("SIGEF_CERTIFIED", pending), layer("GLEBA", gleba_covering()))
         result = review_overlaps([parcel()], bases)
         item = [i for i in result["items"] if i["category"] == "SIGEF_CERTIFIED"][0]
-        self.assertEqual(item["severity"], SEVERE)
+        self.assertEqual(item["severity"], BLOCKS)
         self.assertIn("ainda não certificada", item["message"])
-        self.assertTrue(review_overlaps([parcel()], bases, uncertified_severity=BLOCKS)["blocks_final_ods"])
+        self.assertFalse(review_overlaps([parcel()], bases, uncertified_severity=SEVERE)["blocks_final_ods"])
         # Gleba pública pela natureza, mesmo sem "GLEBA" no nome.
         oiapoque = Feature("G43", "OIAPOQUE", cover, {"natureza": "Gleba Pública"})
         result = review_overlaps([parcel()], full_bases(layer("SIGEF_CERTIFIED", oiapoque)))
@@ -180,7 +180,9 @@ class OverlapReviewTests(unittest.TestCase):
             for status, blocks in (("CERTIFICADA", True), ("REGISTRADA", True), ("EM TITULACAO", False)):
                 feature = Feature("P", "GLEBA SAO JOSE", cover,
                                   {"natureza": "Particular", "status": status, "situacao_i": imovel})
-                result = review_overlaps([parcel()], full_bases(layer("SIGEF_CERTIFIED", feature)))
+                # Com "só avisa" para não certificadas, separa certificada de em titulação.
+                result = review_overlaps([parcel()], full_bases(layer("SIGEF_CERTIFIED", feature)),
+                                         uncertified_severity=SEVERE)
                 self.assertEqual(result["blocks_final_ods"], blocks, (imovel, status))
 
     def test_production_slugs(self):

@@ -304,7 +304,7 @@ class OverlapReviewInput(BaseModel):
     uf: str | None = Field(default=None, min_length=2, max_length=2)
     near_m: float = Field(default=3.0, ge=0, le=50)
     spu_severity: str = "AVISO_GRAVE"
-    uncertified_severity: str = "AVISO_GRAVE"
+    uncertified_severity: str = "BLOQUEIA"
 
 
 @router.post("/sigef/overlap-review")
@@ -345,7 +345,7 @@ class ReviewedSigefOdsInput(BaseModel):
     piece_id: UUID | None = None
     uf: str | None = Field(default=None, min_length=2, max_length=2)
     spu_severity: str = "AVISO_GRAVE"
-    uncertified_severity: str = "AVISO_GRAVE"
+    uncertified_severity: str = "BLOQUEIA"
     identification: dict = Field(default_factory=dict)
     parcels: list[dict] = Field(default_factory=list, max_length=50)
     neighbors: list[dict] = Field(default_factory=list, max_length=200)

@@ -244,7 +244,7 @@ def _parcel_geometry(parcel: dict) -> BaseGeometry:
 
 def review_overlaps(parcels: list[dict], layers: Iterable[Layer], *,
                     near_m: float = 3.0, spu_severity: str = SEVERE,
-                    uncertified_severity: str = SEVERE) -> dict:
+                    uncertified_severity: str = BLOCKS) -> dict:
     """Classifica as relações de cada parcela com as bases fornecidas."""
     if not parcels:
         raise ValueError("Informe ao menos uma parcela.")
@@ -602,7 +602,7 @@ def parcels_with_geometry(parcels: list[dict]) -> list[dict]:
 
 
 def final_ods_blockers(db, parcels: list[dict], *, uf: str | None,
-                       spu_severity: str = SEVERE, uncertified_severity: str = SEVERE) -> list[str]:
+                       spu_severity: str = SEVERE, uncertified_severity: str = BLOCKS) -> list[str]:
     """Mensagens que impedem a ODS final; base indisponível não bloqueia (fica não verificada)."""
     prepared = parcels_with_geometry(parcels)
     if not prepared:
