@@ -484,8 +484,13 @@ def export_reviewed_sigef_ods(
     if blockers:
         raise HTTPException(422, "ODS final bloqueada pela análise de sobreposição: " + " ".join(blockers[:5])
                             + (f" (+{len(blockers) - 5} outro(s))" if len(blockers) > 5 else ""))
+    try:
+        data = build_reviewed_sigef_ods(payload.model_dump(), approved_ps1_vertices=approved, approved_pb1_vertices=approved_pb1)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
     if replacement:
-        # Registro permanente: auditoria e, havendo peça, no snapshot dela.
+        # Registro permanente, só com a ODS montada: auditoria e snapshot da peça
+        # (preservado nos salvamentos por _validated_snapshot).
         write_audit(db, action="SIGEF_PARCELA_SUBSTITUIDA", user_id=user.id,
                     entity_type="technical_piece" if payload.piece_id else None,
                     entity_id=str(payload.piece_id) if payload.piece_id else None,
@@ -494,10 +499,6 @@ def export_reviewed_sigef_ods(
             owned = _owned(payload.piece_id, db, user)
             owned.snapshot = {**(owned.snapshot or {}), "sigef_replacement": replacement}
         db.commit()
-    try:
-        data = build_reviewed_sigef_ods(payload.model_dump(), approved_ps1_vertices=approved, approved_pb1_vertices=approved_pb1)
-    except ValueError as exc:
-        raise HTTPException(422, str(exc)) from exc
     return Response(
         content=data,
         media_type="application/vnd.oasis.opendocument.spreadsheet",
@@ -545,6 +546,10 @@ def _validated_snapshot(
     snapshot = dict(incoming)
     # PS1: somente anexos e aprovação produzidos pelo servidor são confiáveis.
     prior = (piece.snapshot or {}) if piece else {}
+    # Registro de parcela substituída é do servidor: o cliente não grava nem apaga.
+    snapshot.pop("sigef_replacement", None)
+    if prior.get("sigef_replacement"):
+        snapshot["sigef_replacement"] = prior["sigef_replacement"]
     previous_ps1 = prior.get("ps1") or {}
     snapshot["ps1"] = {"assets": previous_ps1.get("assets", {})}
     if ((snapshot.get("topcon") or {}).get("boundary") ==

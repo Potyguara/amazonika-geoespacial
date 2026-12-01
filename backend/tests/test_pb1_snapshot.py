@@ -65,3 +65,14 @@ class PB1SnapshotTests(TestCase):
 if __name__ == "__main__":
     import unittest
     unittest.main()
+
+
+class SigefReplacementSnapshotTests(TestCase):
+    def test_registro_de_substituicao_sobrevive_e_nao_e_forjado(self):
+        user = SimpleNamespace(id=uuid4())
+        record = {"codes": ["abc-123"], "justification": "Retificação da parcela anterior."}
+        piece = SimpleNamespace(id=uuid4(), snapshot={"sigef_replacement": record})
+        saved = _validated_snapshot({"topcon": {}}, piece, user)
+        self.assertEqual(saved["sigef_replacement"], record)
+        forged = _validated_snapshot({"sigef_replacement": {"codes": ["x"]}}, None, user)
+        self.assertNotIn("sigef_replacement", forged)
