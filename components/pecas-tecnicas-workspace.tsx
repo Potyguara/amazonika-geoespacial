@@ -1205,7 +1205,7 @@ export function PecasTecnicasWorkspace({
     setConstructionMethod(d.construction?.method === "PT8" ? "PT8" :
       d.construction?.method === "PA1" ? "PA1" : d.construction?.method === "PA2" ? "PA2" :
       d.construction?.method === "PB1" ? "PB1" : d.construction?.method === "PS1" ? "PS1" : "PS4");
-    setPa2Variant(d.construction?.pa2_variant ?? "CHAIN");
+    setPa2Variant(d.construction?.pa2_variant === "OFFSET_LINES" ? "OFFSET_LINES" : "CHAIN");
     setPaChains(Array.isArray(d.construction?.pa_chains) ? d.construction.pa_chains : []);
     setActiveChainId("");
     setPaLines(d.construction?.pa_lines?.length === 2 ? d.construction.pa_lines : [{ ...emptyPaLine }, { ...emptyPaLine }]);
@@ -4817,9 +4817,6 @@ export function PecasTecnicasWorkspace({
                             }}>
                               <option value="CHAIN">Paralela a uma cadeia de pontos P (vários segmentos)</option>
                               <option value="OFFSET_LINES">Interseção de duas paralelas a pontos medidos (sem clique)</option>
-                              {constructionMethod === "PA2" && <option value="SUPPORT_LINE">Linha de apoio entre dois marcos + clique projetado</option>}
-                              {constructionMethod === "PA2" && <option value="INTERSECTION">Interseção geométrica de duas retas (quatro marcos)</option>}
-                              {constructionMethod === "PA1" && <option value="SUPPORT_LINE">Paralela a dois marcos + clique (legado)</option>}
                             </select>
                           </label>}
                           {offsetMode && <section aria-label="Interseção de paralelas" style={{display:"grid",gap:10}}>
