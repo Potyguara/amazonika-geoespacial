@@ -1275,12 +1275,14 @@ export function PecasTecnicasWorkspace({
   const localDraftKey = "amazonika:pecas:rascunho:" + (loadedPieceId || "novo");
   const localBaseline = useRef("");
   const localDirty = useRef(false);
-  const [localRecovery, setLocalRecovery] = useState<{savedAt: string; memorial: string; draft: TopconDraft} | null>(null);
-  const draftSignature = (memorial: string, draft: TopconDraft) => {
+  type LocalDraft = {savedAt: string; memorial: string; draft: TopconDraft; data?: Partial<PecasData>};
+  const [localRecovery, setLocalRecovery] = useState<LocalDraft | null>(null);
+  // Inclui os dados do imóvel (título, titular, jurídico…), não só a área de trabalho.
+  const draftSignature = (memorial: string, draft: TopconDraft, pieceData: Partial<PecasData> = data) => {
     const { stage: _s, premium_step: _p, ...rest } = draft;
-    return JSON.stringify({ memorial: memorial.trim(), draft: rest });
+    return JSON.stringify({ memorial: memorial.trim(), draft: rest, data: pieceData });
   };
-  const readLocalDraft = (): {savedAt: string; memorial: string; draft: TopconDraft} | null => {
+  const readLocalDraft = (): LocalDraft | null => {
     try {
       const raw = window.localStorage.getItem(localDraftKey);
       const parsed = raw ? JSON.parse(raw) : null;
@@ -1305,14 +1307,14 @@ export function PecasTecnicasWorkspace({
       localBaselinePending.current = false;
       localBaseline.current = current;
       const stored = readLocalDraft();
-      if (stored && draftSignature(stored.memorial, stored.draft) !== current) setLocalRecovery(stored);
+      if (stored && draftSignature(stored.memorial, stored.draft, stored.data ?? data) !== current) setLocalRecovery(stored);
       return;
     }
     localDirty.current = current !== localBaseline.current;
     if (!localDirty.current || localRecovery) return;
     try {
       window.localStorage.setItem(localDraftKey, JSON.stringify({
-        savedAt: new Date().toISOString(), memorial: editableMemorial, draft: draftForSave() }));
+        savedAt: new Date().toISOString(), memorial: editableMemorial, draft: draftForSave(), data }));
     } catch { /* cota cheia ou armazenamento bloqueado: segue só o aviso ao sair */ }
   };
   useEffect(() => {
@@ -1330,6 +1332,9 @@ export function PecasTecnicasWorkspace({
   const recoverLocalDraft = () => {
     if (!localRecovery) return;
     applyTopconDraft(localRecovery.draft);
+    for (const [key, value] of Object.entries(localRecovery.data ?? {}) as Array<[keyof PecasData, unknown]>) {
+      if ((typeof value === "string" || typeof value === "boolean") && value !== data[key]) onDataChange(key, value);
+    }
     setEditableMemorial(localRecovery.memorial || "");
     if (localRecovery.memorial) { setMemorialDirty(true); setMemorialSaved(false); }
     setLocalRecovery(null);
