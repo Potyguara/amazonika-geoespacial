@@ -295,7 +295,7 @@ def review_overlaps(parcels: list[dict], layers: Iterable[Layer], *,
         if layer.status != "CONSULTADO":
             detail = {
                 "TRUNCADO": "a consulta trouxe o limite de feições; pode haver outras",
-                "DESATUALIZADO": "a versão carregada está desatualizada",
+                "DESATUALIZADO": "a versão carregada está desatualizada; a conferência vale só até a data da base",
                 "SEM_BASE": "nenhuma versão vetorial carregada",
                 "VAZIA": "a versão carregada não tem feições",
                 "FALHOU": "a consulta falhou",
@@ -456,9 +456,13 @@ def _first(properties: dict, keys: tuple[str, ...]) -> str:
     return ""
 
 
-def _is_stale(source, version) -> bool:
+# Parcelas SIGEF mudam todo mês: sem prazo cadastrado, mais de 65 dias é desatualizada.
+DEFAULT_STALE_DAYS = {"SIGEF_CERTIFIED": 65}
+
+
+def _is_stale(source, version, role: str | None = None) -> bool:
     from datetime import date, timedelta
-    days = (source.metadata_json or {}).get("stale_after_days")
+    days = (source.metadata_json or {}).get("stale_after_days") or DEFAULT_STALE_DAYS.get(role or "")
     if not days:
         return False
     reference = version.reference_date or (version.imported_at.date() if version.imported_at else None)
@@ -562,7 +566,7 @@ def load_layers(db, parcels: list[dict], *, uf: str | None, near_m: float = 3.0,
         if len(rows) > MAX_FEATURES_PER_LAYER:
             layer.status = "TRUNCADO"
             rows = rows[:MAX_FEATURES_PER_LAYER]
-        elif _is_stale(source, version):
+        elif _is_stale(source, version, role):
             layer.status = "DESATUALIZADO"
         for row in rows:
             properties = _json.loads(row["props"] or "{}") or {}
