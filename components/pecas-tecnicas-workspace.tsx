@@ -437,6 +437,8 @@ const premiumSteps = [
 ] as const;
 
 
+const IBGE_HGEOHNOR_URL = "https://www.ibge.gov.br/geociencias/informacoes-sobre-posicionamento-geodesico/servicos-para-posicionamento-geodesico/31283-hgeohnor2020-modeloconversaoaltitudesgeometricasgnss-datumverticalsgb.html";
+
 const fileSlug = (value: string) => value.trim().replace(/[^a-zA-Z0-9_-]+/g, "-").slice(0, 80) || "imovel";
 
 function downloadBlob(blob: Blob, filename: string) {
@@ -469,6 +471,19 @@ export function PecasTecnicasWorkspace({
   const [workflowNotice, setWorkflowNotice] = useState("");
   const jumpToWorkflow = (index: number) => {
     setShowAllTasks(false);
+    if (index >= 5 && index <= 8 && selectedIds.length === 0 && !ps4Ready && topconBoundary.length >= 3) {
+      // Perímetro pronto (M, P e V calculados por qualquer método): aplica a parcela sozinho
+      // em vez de voltar ao passo 2 sem explicar.
+      if (!adoptTopconGeometry()) {
+        setPremiumStep(1); setStage(0);
+        setWorkflowNotice("Não foi possível montar a parcela com a sequência atual. Confira os vértices no passo 2.");
+        return;
+      }
+      setPremiumStep(index);
+      setStage(premiumSteps[index].stage);
+      setWorkflowNotice(`Parcela montada com os ${topconBoundary.length} vértices da sequência. Confira áreas e vértices.`);
+      return;
+    }
     if (index >= 5 && index <= 8 && selectedIds.length === 0) {
       setPremiumStep(ps4Ready ? 3 : 1);
       setStage(0);
@@ -1881,6 +1896,7 @@ export function PecasTecnicasWorkspace({
       if (chain.points.length < 2) throw new Error("Clique em pelo menos dois pontos P em sequência no mapa.");
       const fromMark = chain.offsetFrom || "";
       if (!fromMark && (offset == null || !Number.isFinite(offset) || offset <= 0)) throw new Error("Informe o afastamento da paralela em metros.");
+      if (!fromMark && chain.offsetSigma.trim() === "") throw new Error("Informe como o afastamento foi obtido (documento ou medição): sem isso os V ficam sem σ e a ODS é recusada.");
       const points = chain.points.map((name) => {
         const p = topconPreview.points.find((item) => item.name === name);
         if (!p) throw new Error("Ponto " + name + " não encontrado no relatório importado.");
@@ -2098,18 +2114,59 @@ export function PecasTecnicasWorkspace({
     }));
   };
   const [autoPolygonNotice, setAutoPolygonNotice] = useState("");
+  // Ponto do relatório entrando no perímetro (mesmos campos do "Incluir").
+  const boundaryEntryFrom = (p: NonNullable<typeof topconPreview>["points"][number]): TopconBoundaryPoint => ({
+    ...p, point_role: "BOUNDARY" as const, sigef_vertex_code: "", parcel_number: "1",
+    parcel_name: data.title || "Parcela 1",
+    ellipsoidal_height_m: p.ellipsoidal_height_reported_m ?? null,
+    sigma_lon_m: p.sigma_e_m ?? null, sigma_lat_m: p.sigma_n_m ?? null,
+    sigma_h_m: p.sigma_u_m ?? null, sigma_reference_confirmed: false,
+    height_reference_confirmed: false, confrontant_cns: "",
+    confrontant_registration: "", sigef_method: "",
+    boundary_type: "", confrontant: "",
+  } as TopconBoundaryPoint);
+  // Pontos P trocados por V calculados (PA1/PA2): saem do perímetro e ficam como base de cálculo.
+  // (Map é o ícone do lucide neste arquivo; por isso Record.)
+  const replacedByVRecord: Record<string, string[]> = {};
+  for (const chain of paChains) {
+    if (!chain.insertedNames.length) continue;
+    for (const removed of chain.removed ?? []) replacedByVRecord[removed.name] = chain.insertedNames;
+  }
+  const replacedByV = { has: (name: string) => name in replacedByVRecord, size: Object.keys(replacedByVRecord).length,
+    keys: () => Object.keys(replacedByVRecord) };
   const buildAutoPolygon = () => {
-    const pts = topconBoundary.filter(p => p.latitude != null && p.longitude != null)
+    if (!topconPreview) return;
+    // Usa todos os pontos medidos do limite (não as bases) e os V já calculados.
+    const missing = topconPreview.points.filter(p => p.point_role !== "CONTROL"
+      && !replacedByV.has(p.name) && !topconBoundary.some(b => b.name === p.name));
+    const candidates = [...topconBoundary, ...missing.map(boundaryEntryFrom)];
+    const pts = candidates.filter(p => Number.isFinite(p.latitude) && Number.isFinite(p.longitude))
       .map(p => ({ name: p.name, latitude: p.latitude as number, longitude: p.longitude as number }));
-    if (pts.length < 3) { setAutoPolygonNotice("Marque ao menos 3 vértices em Incluir."); return; }
+    if (pts.length < 3) { setAutoPolygonNotice("São necessários ao menos 3 pontos com coordenadas."); return; }
     const { order, warnings } = autoPolygon(pts);
     setTopconReview(null); setSigefParcelReview(null); setSigefValidatedSignature("");
-    setTopconBoundary(current => [...current].sort((a, b) => {
+    setTopconBoundary([...candidates].sort((a, b) => {
       const ia = order.indexOf(a.name), ib = order.indexOf(b.name);
       return (ia < 0 ? 1e9 : ia) - (ib < 0 ? 1e9 : ib);
     }));
-    setAutoPolygonNotice(["Ordem proposta: começa no vértice mais ao norte, sentido horário. Confira no mapa e ajuste com as setas.",
-      ...warnings].join(" "));
+    setAutoPolygonNotice([`Poligonal montada com ${candidates.length} vértices: começa em ${order[0]} (mais ao norte) e segue em sentido horário.`
+      + (missing.length ? ` ${missing.length} ponto(s) do relatório foram incluídos.` : "")
+      + " Confira no mapa e ajuste com as setas se preciso.", ...warnings].join(" "));
+  };
+  const copyReportNames = () => {
+    const used = new Set(topconBoundary.map(p => p.sigef_vertex_code.trim().toUpperCase()).filter(Boolean));
+    let copied = 0, skipped = 0;
+    setSigefValidatedSignature(""); setSigefParcelReview(null);
+    setTopconBoundary(old => old.map(p => {
+      if (p.sigef_vertex_code.trim()) return p;
+      const code = p.name.trim().toUpperCase();
+      if (used.has(code)) { skipped++; return p; }
+      used.add(code); copied++;
+      return { ...p, sigef_vertex_code: code };
+    }));
+    setAutoPolygonNotice(`${copied} código(s) SIGEF copiados dos nomes do relatório`
+      + (skipped ? `; ${skipped} ficaram vazios porque o nome já é usado em outro vértice` : "")
+      + ". Códigos já preenchidos não foram alterados.");
   };
   const [sigmaImportFeedback, setSigmaImportFeedback] = useState("");
   const importAdjustedSigmas = async (file: File) => {
@@ -2509,7 +2566,7 @@ export function PecasTecnicasWorkspace({
     }
   };
 
-  const adoptTopconGeometry = () => {
+  const adoptTopconGeometry = (): boolean => {
     setTopconError("");
     try {
       const parcels = groupTopconParcels(topconBoundary,data.title);
@@ -2535,8 +2592,10 @@ export function PecasTecnicasWorkspace({
         }),
       })));
       setStage(1);
+      return true;
     } catch (error) {
       setTopconError(error instanceof Error ? error.message : "Não foi possível transferir a geometria.");
+      return false;
     }
   };
   const [pdfUrl, setPdfUrl] = useState<string | null>(null);
@@ -2844,30 +2903,28 @@ export function PecasTecnicasWorkspace({
                   <thead><tr><th>Incluir</th><th>Ordem</th><th>Ponto TOPCON</th>
                     <th>Código SIGEF</th><th>Precisão GNSS</th><th>Reordenar</th></tr></thead>
                   <tbody>{[
-                    ...topconBoundary.filter(p=>topconPreview.points.some(source=>source.name===p.name&&source.point_role!=="CONTROL")),
-                    ...topconPreview.points.filter(p=>p.point_role!=="CONTROL"&&!topconBoundary.some(selected=>selected.name===p.name)),
+                    // Perímetro na ordem final: marcos M, pontos P e os V calculados (PA1/PA2…).
+                    ...topconBoundary.filter(p=>p.derived_calculation||topconPreview.points.some(source=>source.name===p.name&&source.point_role!=="CONTROL")),
+                    ...topconPreview.points.filter(p=>p.point_role!=="CONTROL"&&!replacedByV.has(p.name)&&!topconBoundary.some(selected=>selected.name===p.name)),
                   ].map(p=>{
                       const i=topconBoundary.findIndex(item=>item.name===p.name);
                       const selected=i>=0?topconBoundary[i]:null;
-                      return <tr key={p.name}>
+                      const derived=Boolean(selected?.derived_calculation);
+                      const support=derived?String((selected?.derived_calculation as {vertex?:{support_point?:string}}|null)?.vertex?.support_point??""):"";
+                      return <tr key={p.name} style={derived?{background:"#f1f7f4"}:undefined}>
                         <td><input aria-label={"Selecionar "+p.name} type="checkbox"
-                          checked={Boolean(selected)} onChange={e=>{
+                          checked={Boolean(selected)} disabled={derived}
+                          title={derived?"Vértice calculado: para retirar, use Desfazer inserção no espaço de construção de vértices.":undefined}
+                          onChange={e=>{
                             setTopconReview(null);setSigefParcelReview(null);
                             setSigefValidatedSignature("");
                             setTopconBoundary(current=>e.target.checked?
-                              [...current,{...p,point_role:"BOUNDARY" as const,
-                                sigef_vertex_code:"",parcel_number:"1",
-                                parcel_name:data.title||"Parcela 1",
-                                ellipsoidal_height_m:p.ellipsoidal_height_reported_m??null,
-                                sigma_lon_m:p.sigma_e_m??null,sigma_lat_m:p.sigma_n_m??null,
-                                sigma_h_m:p.sigma_u_m??null,sigma_reference_confirmed:false,
-                                height_reference_confirmed:false,confrontant_cns:"",
-                                confrontant_registration:"",sigef_method:"",
-                                boundary_type:"",confrontant:""}]:
+                              [...current,boundaryEntryFrom(p as NonNullable<typeof topconPreview>["points"][number])]:
                               current.filter(item=>item.name!==p.name));
                           }}/></td>
                         <td>{selected?i+1:"—"}</td>
-                        <td><strong>{p.name}</strong></td>
+                        <td><strong>{p.name}</strong>{derived&&<small style={{display:"block",color:"#2f5d50"}}>
+                          {selected?.sigef_method||"V"} calculado{support?" · apoio "+support:""}</small>}</td>
                         <td>{selected?<input aria-label={"Código SIGEF "+p.name}
                           value={selected.sigef_vertex_code} onChange={e=>
                             setTopconBoundary(old=>old.map(item=>item.name===p.name?
@@ -2884,8 +2941,11 @@ export function PecasTecnicasWorkspace({
                             });}}>↓</button></span>}</td>
                       </tr>;
                     })}</tbody></table></div>}
+                {replacedByV.size>0&&<p className="pecas-note">Substituídos pelos V calculados (não entram no perímetro;
+                  ficam como base de cálculo no relatório): {Array.from(replacedByV.keys()).join(", ")}.</p>}
                 {topconPreview&&<div style={{display:"flex",gap:8,alignItems:"center",flexWrap:"wrap",marginTop:8}}>
                   <button type="button" className="pecas-secondary" onClick={buildAutoPolygon}>Montar poligonal automaticamente</button>
+                  <button type="button" className="pecas-secondary" disabled={!topconBoundary.length} onClick={copyReportNames}>Copiar nomes do relatório nos códigos SIGEF</button>
                   {autoPolygonNotice&&<span role="status" className="pecas-note">{autoPolygonNotice}</span>}
                 </div>}
                 <p className="geo96-next-step">{topconBoundary.length} marcos na sequência.
@@ -2894,8 +2954,14 @@ export function PecasTecnicasWorkspace({
               </>}
               {premiumStep===2 && <>
                 <h4>Altitudes normais — IBGE hgeoHNOR2020</h4>
-                <p>Importe o arquivo <code>saida.txt</code> do IBGE.
-                  Os fatores η são aplicados aos marcos M sem alterar h original.</p>
+                <ol style={{margin:"0 0 8px",paddingLeft:20,display:"grid",gap:6}}>
+                  <li>Baixe o arquivo de entrada com os {topconBoundary.length} vértices da sequência (ID, latitude e longitude em SIRGAS2000).{" "}
+                    <button type="button" className="pecas-secondary" disabled={!topconBoundary.length} onClick={exportIbgeBatch}>
+                      Exportar pontos para o IBGE (.txt)</button></li>
+                  <li>Envie esse arquivo no serviço do IBGE:{" "}
+                    <a href={IBGE_HGEOHNOR_URL} target="_blank" rel="noopener noreferrer">hgeoHNOR2020 — IBGE (abre em nova aba)</a>.</li>
+                  <li>Importe abaixo o <code>saida.txt</code> devolvido pelo IBGE. Os fatores η são aplicados sem alterar o h original.</li>
+                </ol>
                 <label className="pecas-field"><span>Modelo de conversão</span>
                   <select value={verticalModel} onChange={e=>
                     setVerticalModel(e.target.value as "hgeoHNOR2020"|"MAPGEO2015")}>
@@ -4136,6 +4202,16 @@ export function PecasTecnicasWorkspace({
                 void runAction(async () => {
                   setPs4Status({kind:"info",message:"Salvando peça e traçado no servidor..."});
                   await onSavePiece(editableMemorial.trim() ? editableMemorial : "", draftForSave());
+                  if (constructionMethod !== "PS4" && topconBoundary.some(p => p.derived_calculation)) {
+                    // PA1/PA2/PT8: volta mostrando o perímetro final (M + V) e já aplica a parcela.
+                    const vCount = topconBoundary.filter(p => p.derived_calculation).length;
+                    const applied = topconBoundary.length >= 3 && adoptTopconGeometry();
+                    setPa2Mode(false);setStage(0);setPremiumStep(1);
+                    setSavedPieceNotice(vCount + " vértice(s) V no perímetro" + (replacedByV.size
+                      ? ", no lugar de " + replacedByV.keys().join(", ") : "")
+                      + (applied ? "; parcela atualizada e peça salva." : "; peça salva. Confira a sequência."));
+                    return;
+                  }
                   setPa2Mode(false);setStage(0);setPremiumStep(3);
                   setSavedPieceNotice(constructionMethod === "PS4"
                     ? "Prévia PS4 fechada e rascunho salvo — pendente de acurácia orbital"
@@ -5208,10 +5284,16 @@ export function PecasTecnicasWorkspace({
                                     <select value={chain.side} onChange={(e) => updatePaChain(chain.id, { side: e.target.value as PaChain["side"] })}>
                                       <option value="LEFT">Esquerda</option><option value="RIGHT">Direita</option>
                                     </select></label>
-                                  <label className="pecas-field"><span>Desvio-padrão do afastamento (m)</span>
+                                  <label className="pecas-field"><span title="Incerteza da distância da paralela (ex.: os 25 m). Entra no σ dos V calculados junto com o σ dos pontos P.">Como o afastamento foi obtido?</span>
+                                    <select value={chain.offsetSigma === "0" ? "DOC" : chain.offsetSigma === "" ? "" : "MEDIDO"}
+                                      onChange={(e) => updatePaChain(chain.id, { offsetSigma: e.target.value === "DOC" ? "0" : e.target.value === "MEDIDO" ? "0.10" : "" })}>
+                                      <option value="">Selecione</option>
+                                      <option value="DOC">Definido em lei ou documento (σ = 0)</option>
+                                      <option value="MEDIDO">Medido em campo ou na imagem (informar σ)</option>
+                                    </select></label>
+                                  {chain.offsetSigma !== "" && chain.offsetSigma !== "0" && <label className="pecas-field"><span>σ da medição do afastamento (m)</span>
                                     <input type="number" min="0" step="any" value={chain.offsetSigma}
-                                      placeholder="0 se definido por documento"
-                                      onChange={(e) => updatePaChain(chain.id, { offsetSigma: e.target.value })} /></label>
+                                      onChange={(e) => updatePaChain(chain.id, { offsetSigma: e.target.value })} /></label>}
                                   </>}
                                   <label className="pecas-field"><span>Pontas da paralela</span>
                                     <select value={chain.endMode} onChange={(e) => updatePaChain(chain.id, { endMode: e.target.value as PaChain["endMode"] })}>
