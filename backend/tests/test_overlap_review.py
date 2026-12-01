@@ -82,6 +82,13 @@ class OverlapReviewTests(unittest.TestCase):
         messages = [i["message"] for i in result["items"] if i["category"] == "GLEBA"]
         self.assertTrue(any("2 glebas" in m and "Gleba A" in m and "Gleba B" in m for m in messages))
 
+    def test_protected_and_private_certified_block(self):
+        area = Feature("Q1", "Comunidade quilombola", box(-51.0, 0.0, -51.0 + D / 3, D))
+        for role in ("PROTECTED", "SNCI_CERTIFIED"):
+            result = review_overlaps([parcel()], full_bases(layer(role, area), layer("GLEBA", gleba_covering())))
+            self.assertEqual(self.severities(result, role), [BLOCKS])
+            self.assertTrue(result["blocks_final_ods"])
+
     def test_spu_partial_warns_full_is_info(self):
         spu = Feature("S1", "Terreno marginal", box(-51.0, 0.0, -51.0 + D / 4, D))
         result = review_overlaps([parcel()], full_bases(layer("SPU", spu), layer("GLEBA", gleba_covering())))

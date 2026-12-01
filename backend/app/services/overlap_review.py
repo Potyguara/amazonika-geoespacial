@@ -391,7 +391,10 @@ def review_overlaps(parcels: list[dict], layers: Iterable[Layer], *,
                           "reference_date": layer.reference_date, "feature": _feature_ref(feature)}
                 if overlap > MIN_OVERLAP_M2:
                     pct = 100 * overlap / parcel_area if parcel_area else 0.0
+                    # Decisão do RT (01/12/2026): áreas particulares certificadas, quilombos,
+                    # assentamentos, UCs e terras indígenas impedem a ODS oficial.
                     severity = {"SIGEF_CERTIFIED": BLOCKS if is_certified(feature) else uncertified_severity,
+                                "SNCI_CERTIFIED": BLOCKS, "PROTECTED": BLOCKS,
                                 "CAR": INFO}.get(role, SEVERE)
                     label = ROLE_LABEL.get(role, role)
                     if role == "SIGEF_CERTIFIED" and not is_certified(feature):
