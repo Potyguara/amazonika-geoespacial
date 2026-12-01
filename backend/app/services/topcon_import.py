@@ -207,6 +207,41 @@ def _native_html_tables(raw: bytes) -> dict | None:
     return {"points":points,"observations":observations[:LIMIT_POINTS],"occupations":occupations[:LIMIT_POINTS]}
 
 
+VECTOR_SIGMA_FLOOR_M = 0.001
+
+
+def _vector_sigmas(observations: list[dict], names) -> dict[str, tuple[float, float, list[str]]]:
+    """σ horizontal e vertical de cada ponto a partir dos vetores que chegam nele.
+
+    Sem ajustamento em rede, o Point Summary do TOPCON deixa o desvio padrão em
+    branco; a precisão do ponto irradiado é a do vetor (Horz RMS / Vert RMS).
+    No relatório do Elmer, o ponto que tem os dois valores confirma: σHz = Horz
+    RMS e σu = Vert RMS do vetor. Com mais de um vetor, vale o pior.
+    """
+    known = sorted(names, key=len, reverse=True)
+    result: dict[str, tuple[float, float, list[str]]] = {}
+    for obs in observations:
+        baseline = str(obs.get("baseline") or "")
+        target = None
+        if "\u2212" in baseline:
+            target = _native_point_id(baseline.split("\u2212", 1)[1])
+        else:
+            canon = _native_point_id(baseline)
+            target = next((n for n in known if canon.endswith("-" + n) and len(canon) > len(n) + 1), None)
+        if target not in names:
+            continue
+        try:
+            hz, u = float(obs["horizontal_rms_m"]), float(obs["vertical_rms_m"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if hz < 0 or u < 0:
+            continue
+        old = result.get(target)
+        result[target] = ((max(hz, old[0]), max(u, old[1]), old[2] + [baseline]) if old
+                          else (hz, u, [baseline]))
+    return result
+
+
 def _text(raw: bytes, extension: str) -> str:
     if extension in (".html", ".htm"):
         parser = TopconHTMLParser()
@@ -534,6 +569,7 @@ def parse_topcon_report(raw: bytes, filename: str) -> dict:
     solution = _solution_rows(sections["solution"])
     sessions = _sessions(sections["sessions"])
     observations = []
+    vector_estimates: dict[str, dict] = {}
     if native is not None:
         utm = {name: [p["northing"], p["easting"], p["elevation"]]
                for name, p in native["points"].items()}
@@ -548,6 +584,18 @@ def parse_topcon_report(raw: bytes, filename: str) -> dict:
                     values["n"], values["e"],
                     values.get("hz", math.hypot(values["n"], values["e"])), values["u"],
                 ]
+        controls = {name for name, row in native["points"].items()
+                    if row.get("control") in ("ambos", "both", "horizontal", "vertical", "plano", "altura")}
+        for name, (hz, u, baselines) in _vector_sigmas(observations, set(native["points"])).items():
+            if name in sigma or name in controls:
+                continue
+            # Só sugestão: o RT confirma na tela. σ Latitude = σ Longitude = Horz RMS
+            # (conservador, cada componente <= σHz); σh = Vert RMS. O relatório
+            # arredonda ao milímetro: 0,000 vira 0,001 (o SIGEF exige σ > 0).
+            hz, u = max(hz, VECTOR_SIGMA_FLOOR_M), max(u, VECTOR_SIGMA_FLOOR_M)
+            vector_estimates[name] = {"sigma_lat_m": hz, "sigma_lon_m": hz, "sigma_h_m": u,
+                                      "baselines": baselines,
+                                      "method": "HORZ_RMS_VERT_RMS_DO_VETOR"}
     if not utm or not geographic:
         raise ValueError(
             "Não foram identificadas as tabelas de coordenadas UTM e geográficas. "
@@ -610,6 +658,8 @@ def parse_topcon_report(raw: bytes, filename: str) -> dict:
                           else "UNCLASSIFIED",
             "sigef_vertex_code": None, "sigef_method": None,
             "ellipsoidal_height_m": None, "vertex_order": None,
+            "sigma_source": "POINT_SUMMARY" if name in sigma else None,
+            "sigma_vector_estimate": vector_estimates.get(name),
         }
         if native is not None and name in native["points"]:
             # Campo explicitamente WGS84 no relatório; requer comprovação
@@ -632,12 +682,18 @@ def parse_topcon_report(raw: bytes, filename: str) -> dict:
         available_individual = sum(
             1 for p in points if p["sigma_e_m"] is not None and p["sigma_n_m"] is not None
         )
+        if vector_estimates:
+            warnings.append(
+                f"{len(vector_estimates)} ponto(s) sem desvio padrão no Point Summary (ajustamento ausente). "
+                "Há estimativa pelos vetores GNSS (σ Latitude = σ Longitude = Horz RMS; σh = Vert RMS, "
+                "pior vetor de cada ponto), que só é usada se o RT confirmar. A precisão da base não está somada."
+            )
         if available_individual:
             warnings.append(
                 f"Precisões individuais ajustadas extraídas de Point Summary: {available_individual} ponto(s). "
                 "Conferir referencial, época e qualidade do ajustamento antes de confirmar."
             )
-        if not available_individual:
+        if not available_individual and not vector_estimates:
             warnings.append(
                 "O relatório nativo apresenta RMS dos vetores, não precisões "
             "individuais das coordenadas; preencher σ Longitude/Latitude/h "

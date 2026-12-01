@@ -18,6 +18,7 @@ import { lonLatToSirgasUtm } from "@/lib/utm-sirgas-preview";
 import { estimatePs4NormalAltitudes } from "@/lib/ps4-normal-altitude-preview";
 import { evaluatePs4Controls, type Ps4Quality, type Ps4Control } from "@/lib/ps4-quality";
 import { OfficialOverlapCheck } from "@/components/official-overlap-check";
+import { autoPolygon } from "@/lib/auto-polygon";
 
 export type ProfessionalDocumentProfile = {
   full_name: string;
@@ -96,6 +97,9 @@ type TopconPoint = {
   sigma_u_m: number | null;
   point_role: "CONTROL" | "UNCLASSIFIED";
   ellipsoidal_height_reported_m?: number | null;
+  sigma_source?: string | null;
+  sigma_vector_estimate?: { sigma_lat_m: number; sigma_lon_m: number; sigma_h_m: number;
+    baselines: string[]; method: string } | null;
 };
 export type TopconBoundaryPoint = Omit<TopconPoint, "point_role" | "elevation_reported_m"> & {
   elevation_reported_m: number | null;
@@ -1982,6 +1986,38 @@ export function PecasTecnicasWorkspace({
       return next;
     });
   };
+  const useVectorSigmaEstimates = () => {
+    if (!topconPreview) return;
+    const estimates: Record<string, NonNullable<TopconPoint["sigma_vector_estimate"]>> = {};
+    for (const p of topconPreview.points)
+      if (p.sigma_n_m == null && p.sigma_vector_estimate) estimates[p.name] = p.sigma_vector_estimate;
+    if (!Object.keys(estimates).length) return;
+    setTopconReview(null); setSigefParcelReview(null); setSigefValidatedSignature("");
+    setTopconPreview(old => old && ({...old, points: old.points.map(p => {
+      const est = estimates[p.name];
+      return est ? {...p, sigma_n_m: est.sigma_lat_m, sigma_e_m: est.sigma_lon_m,
+        sigma_hz_m: est.sigma_lat_m, sigma_u_m: est.sigma_h_m, sigma_source: "VETOR_RMS_CONFIRMADO_RT"} : p;
+    })}));
+    setTopconBoundary(current => current.map(p => {
+      const est = estimates[p.name];
+      return est && p.sigma_lat_m == null ? {...p, sigma_lat_m: est.sigma_lat_m, sigma_lon_m: est.sigma_lon_m,
+        sigma_h_m: est.sigma_h_m, sigma_reference_confirmed: false} : p;
+    }));
+  };
+  const [autoPolygonNotice, setAutoPolygonNotice] = useState("");
+  const buildAutoPolygon = () => {
+    const pts = topconBoundary.filter(p => p.latitude != null && p.longitude != null)
+      .map(p => ({ name: p.name, latitude: p.latitude as number, longitude: p.longitude as number }));
+    if (pts.length < 3) { setAutoPolygonNotice("Marque ao menos 3 vértices em Incluir."); return; }
+    const { order, warnings } = autoPolygon(pts);
+    setTopconReview(null); setSigefParcelReview(null); setSigefValidatedSignature("");
+    setTopconBoundary(current => [...current].sort((a, b) => {
+      const ia = order.indexOf(a.name), ib = order.indexOf(b.name);
+      return (ia < 0 ? 1e9 : ia) - (ib < 0 ? 1e9 : ib);
+    }));
+    setAutoPolygonNotice(["Ordem proposta: começa no vértice mais ao norte, sentido horário. Confira no mapa e ajuste com as setas.",
+      ...warnings].join(" "));
+  };
   const [sigmaImportFeedback, setSigmaImportFeedback] = useState("");
   const importAdjustedSigmas = async (file: File) => {
     setSigmaImportFeedback("");
@@ -2689,8 +2725,16 @@ export function PecasTecnicasWorkspace({
                 </div>}
                 {topconPreview&&<div className="pecas-table-wrap"><table className="pecas-table">
                   <thead><tr><th>Ponto</th><th>Função</th><th>h reportada (m)</th><th>σ Latitude (m)</th><th>σ Longitude (m)</th><th>σ h (m)</th></tr></thead>
-                  <tbody>{topconPreview.points.map(p=><tr key={p.name}><td>{p.name}</td><td>{p.point_role==="CONTROL"?"Controle":"A classificar"}</td>{[p.ellipsoidal_height_reported_m,p.sigma_n_m,p.sigma_e_m,p.sigma_u_m].map((v,i)=><td key={i}>{typeof v==="number"&&Number.isFinite(v)?v.toLocaleString("pt-BR",{minimumFractionDigits:3,maximumFractionDigits:3}):"—"}</td>)}</tr>)}</tbody>
-                </table><p className="pecas-note">Valores originais reportados. A base não integra automaticamente o perímetro. Confirme datum e época antes da exportação.</p></div>}
+                  <tbody>{topconPreview.points.map(p=>{const est=p.sigma_n_m==null?p.sigma_vector_estimate:null;
+                    const fmt=(v:number)=>v.toLocaleString("pt-BR",{minimumFractionDigits:3,maximumFractionDigits:3});
+                    return <tr key={p.name}><td>{p.name}</td><td>{p.point_role==="CONTROL"?"Controle":"A classificar"}</td>{[p.ellipsoidal_height_reported_m,p.sigma_n_m,p.sigma_e_m,p.sigma_u_m].map((v,i)=><td key={i}>{typeof v==="number"&&Number.isFinite(v)?fmt(v)
+                      :est&&i>0?<span title={"Estimado pelo vetor "+est.baselines.join(", ")+"; ainda não confirmado"}>~{fmt([0,est.sigma_lat_m,est.sigma_lon_m,est.sigma_h_m][i])} (vetor)</span>:"—"}</td>)}</tr>;})}</tbody>
+                </table><p className="pecas-note">Valores originais reportados. A base não integra automaticamente o perímetro. Confirme datum e época antes da exportação.</p>
+                {topconPreview.points.some(p=>p.sigma_n_m==null&&p.sigma_vector_estimate)&&<div className="pecas-warning" role="status" style={{display:"grid",gap:6}}>
+                  <span>{topconPreview.points.filter(p=>p.sigma_n_m==null&&p.sigma_vector_estimate).length} ponto(s) sem desvio padrão no relatório (o ajustamento não foi exportado).
+                    Os valores com "~" são estimados pelos vetores: σ Latitude = σ Longitude = Horz RMS e σh = Vert RMS do pior vetor; 0,000 vira 0,001. A precisão da base não está somada.</span>
+                  <button type="button" className="pecas-secondary" onClick={useVectorSigmaEstimates}>Usar os σ estimados pelos vetores (confirmo como RT)</button>
+                </div>}</div>}
               </>}
               {premiumStep===1 && <>
                 <h4>Vértices GNSS que compõem o imóvel</h4>
@@ -2742,6 +2786,10 @@ export function PecasTecnicasWorkspace({
                             });}}>↓</button></span>}</td>
                       </tr>;
                     })}</tbody></table></div>}
+                {topconPreview&&<div style={{display:"flex",gap:8,alignItems:"center",flexWrap:"wrap",marginTop:8}}>
+                  <button type="button" className="pecas-secondary" onClick={buildAutoPolygon}>Montar poligonal automaticamente</button>
+                  {autoPolygonNotice&&<span role="status" className="pecas-note">{autoPolygonNotice}</span>}
+                </div>}
                 <p className="geo96-next-step">{topconBoundary.length} marcos na sequência.
                   A pré-validação SIGEF e a edição manual de sigmas são procedimentos
                   separados desta seleção.</p>
