@@ -64,6 +64,27 @@ class VectorZipImportTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "não suportad"):
                 read_vector_zip(archive, assume_crs="EPSG:9999")
 
+    def test_utf8_dbf_without_cpg_is_detected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            shp_dir = folder / "shp"
+            shp_dir.mkdir()
+            frame = gpd.GeoDataFrame({"nome_area": ["Igarapé Da Serra", "RIO MAZAGÃO"]},
+                                     geometry=[box(-51.0, 0.0, -50.9, 0.1), box(-50.9, 0.0, -50.8, 0.1)],
+                                     crs="EPSG:4674")
+            frame.to_file(shp_dir / "spu.shp", encoding="UTF-8")
+            archive = folder / "spu.zip"
+            with zipfile.ZipFile(archive, "w") as z:
+                for item in shp_dir.iterdir():
+                    if item.suffix.lower() != ".cpg":
+                        z.write(item, item.name)
+            names = list(read_vector_zip(archive)["nome_area"])
+            self.assertEqual(names, ["Igarapé Da Serra", "RIO MAZAGÃO"])
+        # Latin-1 sem .cpg continua lido como Latin-1.
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = write_zip(Path(tmp), {"glebas": glebas()}, drop=(".cpg",))
+            self.assertIn("GLEBA AÇAÍ", list(read_vector_zip(archive)["nome_gleba"]))
+
 
 if __name__ == "__main__":
     unittest.main()

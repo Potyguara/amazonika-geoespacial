@@ -292,6 +292,23 @@ def _apply_assumed_crs(frame,assume_crs:str|None):
     return frame
 
 
+def dbf_looks_utf8(dbf:Path,sample_bytes:int=8*1024*1024)->bool:
+    """True quando os registros têm bytes não ASCII e todos formam UTF-8 válido."""
+    import codecs
+    with dbf.open("rb") as handle:
+        header=handle.read(32)
+        if len(header)<32: return False
+        header_size=int.from_bytes(header[8:10],"little")
+        handle.seek(header_size)
+        data=handle.read(sample_bytes)
+    if not any(byte>=0x80 for byte in data): return False
+    try:
+        codecs.getincrementaldecoder("utf-8")().decode(data,final=False)
+    except UnicodeDecodeError:
+        return False
+    return True
+
+
 def read_vector_zip(path:Path,layer_name:str|None=None,assume_crs:str|None=None,encoding:str|None=None):
     """Lê um Shapefile compactado em ZIP, com limites de segurança, codificação e sistema de referência."""
     assume_crs,encoding=_check_import_options(assume_crs,encoding)
@@ -326,6 +343,11 @@ def read_vector_zip(path:Path,layer_name:str|None=None,assume_crs:str|None=None,
         missing=[extension for extension in (".dbf",".shx") if extension not in siblings]
         if missing: raise ValueError(f"Shapefile incompleto: faltando {', '.join(missing)}.")
         # Com .cpg o GDAL usa a codificação declarada; a escolha do usuário prevalece.
+        # Sem .cpg o GDAL supõe ISO-8859-1, e DBF em UTF-8 vira "IgarapÃ©": detectamos.
+        if not encoding and ".cpg" not in siblings:
+            dbf=next(item for item in shapefile.parent.iterdir()
+                     if item.stem.lower()==shapefile.stem.lower() and item.suffix.lower()==".dbf")
+            if dbf_looks_utf8(dbf): encoding="UTF-8"
         frame=gpd.read_file(shapefile,encoding=encoding) if encoding else gpd.read_file(shapefile)
         return _apply_assumed_crs(frame,assume_crs)
 
