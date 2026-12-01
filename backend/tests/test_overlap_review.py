@@ -212,6 +212,13 @@ class OverlapReviewTests(unittest.TestCase):
         for wrong in ("FAZENDA BOA VISTA", "id-interno"):
             self.assertTrue(review_overlaps([parcel()], bases, replaced_parcel_ids=[wrong])["blocks_final_ods"])
 
+    def test_spu_partial_no_duplicate_gleba_warning(self):
+        gleba = Feature("G2", "Gleba Estadual", box(-51.01, -0.01, -51.0 + D / 2, 0.01))
+        spu = Feature("S5", "Marinha", box(-51.0 + D / 2, -0.01, -50.99, 0.01))
+        result = review_overlaps([parcel()], full_bases(layer("SPU", spu), layer("GLEBA", gleba)))
+        self.assertEqual(self.severities(result, "SPU"), [SEVERE])
+        self.assertNotIn(SEVERE, self.severities(result, "GLEBA"))
+
     def test_spu_edge_tolerance(self):
         tiny = Feature("S3", "Marinha", box(-51.0 + D - D / 5000, 0.0, -51.0 + D + 0.01, D))  # ~0,02% dentro
         result = review_overlaps([parcel()], full_bases(layer("SPU", tiny), layer("GLEBA", gleba_covering())))

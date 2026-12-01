@@ -335,6 +335,7 @@ def review_overlaps(parcels: list[dict], layers: Iterable[Layer], *,
     for number, geometry, parcel in parsed:
         parcel_area = area_m2(geometry)
         fully_in_spu = False
+        spu_union = None
         # SPU (decisão do RT em 01/12/2026): a parcela fica 100% em terras da União
         # ou 100% fora delas; só a sobreposição parcial gera aviso. Nunca bloqueia.
         spu_hits = []
@@ -342,8 +343,8 @@ def review_overlaps(parcels: list[dict], layers: Iterable[Layer], *,
             overlap = area_m2(geometry.intersection(feature.geometry))
             if overlap > MIN_OVERLAP_M2:
                 spu_hits.append((layer, feature, overlap))
-        spu_inside = (area_m2(geometry.intersection(unary_union([f.geometry for _, f, _ in spu_hits])))
-                      if spu_hits else 0.0)
+        spu_union = unary_union([f.geometry for _, f, _ in spu_hits]) if spu_hits else None
+        spu_inside = area_m2(geometry.intersection(spu_union)) if spu_union is not None else 0.0
         spu_outside = max(parcel_area - spu_inside, 0.0)
         spu_tolerance = spu_edge_tolerance_m2(parcel_area)
         if spu_hits and spu_inside <= spu_tolerance:
@@ -440,7 +441,17 @@ def review_overlaps(parcels: list[dict], layers: Iterable[Layer], *,
                          for l, f, o in unique.values()]
                 listing = "; ".join(f"{g['name'] or g['id']} ({_fmt_area(g['overlap_m2'])}, {_br(g['overlap_percent'], 2)}%)"
                                     for g in names)
-                if outside > MIN_OUTSIDE_GLEBA_M2:
+                gleba_union = unary_union([f.geometry for _, f, _ in unique.values()])
+                # A parte em SPU já tem o próprio aviso; só conta como fora de gleba o que sobra.
+                outside_free = (area_m2(geometry.difference(unary_union([gleba_union, spu_union])))
+                                if spu_union is not None and outside > MIN_OUTSIDE_GLEBA_M2 else outside)
+                if outside > MIN_OUTSIDE_GLEBA_M2 and outside_free <= MIN_OUTSIDE_GLEBA_M2:
+                    items.append(_item(INFO, "GLEBA",
+                                       f"Parcela {number}: a parte fora de gleba ({_fmt_area(outside)}) está em área "
+                                       f"da União (SPU); veja o aviso de SPU. Glebas: {listing}.",
+                                       outside_m2=round(outside, 2), inside_m2=round(inside, 2), glebas=names, **common))
+                elif outside > MIN_OUTSIDE_GLEBA_M2:
+                    outside = outside_free
                     pct = 100 * outside / parcel_area if parcel_area else 0.0
                     items.append(_item(SEVERE, "GLEBA",
                                        f"Parcela {number} está parcialmente fora de gleba: {_fmt_area(outside)} "
