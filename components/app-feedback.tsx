@@ -13,6 +13,7 @@
 
 import { useEffect, useState, type FormEvent } from "react";
 import { getApiUrl } from "@/lib/api";
+import { setLocalDraftOwner } from "@/lib/local-draft";
 
 type Notice = { id: number; tone: "info" | "success" | "error"; title: string; message: string };
 type Transfer = {
@@ -274,6 +275,8 @@ function SessionDialog({ onRenewed }: { onRenewed: (name: string) => void }) {
         throw new Error(response.status === 401 ? "E-mail ou senha inválidos." : payload?.detail ?? "Não foi possível entrar.");
       }
       setPassword("");
+      // Rascunho local das peças passa a ser de quem entrou agora.
+      if (payload?.user?.id) setLocalDraftOwner(String(payload.user.id));
       onRenewed(payload?.user?.full_name ?? "");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Não foi possível entrar.");

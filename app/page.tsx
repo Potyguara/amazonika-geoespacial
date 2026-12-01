@@ -22,6 +22,7 @@ import { AnalysesModule } from "@/components/analyses-module";
 import { TechnicalPiecesModule, type TechnicalPieceSnapshot } from "@/components/technical-pieces-module";
 import { getApiUrl } from "@/lib/api";
 import { AppFeedbackLayer } from "@/components/app-feedback";
+import { purgeLocalDrafts, setLocalDraftOwner } from "@/lib/local-draft";
 import {
   Activity,
   Database,
@@ -622,7 +623,16 @@ export default function Home() {
     }
   };
 
+  // Rascunhos locais das peças são do usuário logado; vencidos (7 dias) são apagados.
+  useEffect(() => {
+    setLocalDraftOwner(authUser?.id ?? null);
+    if (authUser) purgeLocalDrafts();
+  }, [authUser]);
+
   const handleLogout = async () => {
+    // Sair apaga os rascunhos deste navegador (contêm dados do titular).
+    purgeLocalDrafts({ all: true });
+    setLocalDraftOwner(null);
     try {
       await fetch(`${API_URL}/auth/logout`, {
         method: "POST",

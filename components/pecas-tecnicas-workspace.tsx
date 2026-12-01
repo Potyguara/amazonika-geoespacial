@@ -19,6 +19,7 @@ import { estimatePs4NormalAltitudes } from "@/lib/ps4-normal-altitude-preview";
 import { evaluatePs4Controls, type Ps4Quality, type Ps4Control } from "@/lib/ps4-quality";
 import { OfficialOverlapCheck } from "@/components/official-overlap-check";
 import { autoPolygon } from "@/lib/auto-polygon";
+import { localDraftKey as ownerDraftKey } from "@/lib/local-draft";
 
 export type ProfessionalDocumentProfile = {
   full_name: string;
@@ -1277,7 +1278,8 @@ export function PecasTecnicasWorkspace({
   });
 
   // Rascunho local: protege o trabalho contra F5, fechar a aba ou queda da sessão.
-  const localDraftKey = "amazonika:pecas:rascunho:" + (loadedPieceId || "novo");
+  // Chave do usuário logado (lib/local-draft); sem usuário, nada é gravado.
+  const localDraftKey = () => ownerDraftKey(loadedPieceId);
   const localBaseline = useRef("");
   const localDirty = useRef(false);
   type LocalDraft = {savedAt: string; memorial: string; draft: TopconDraft; data?: Partial<PecasData>};
@@ -1289,18 +1291,23 @@ export function PecasTecnicasWorkspace({
   };
   const readLocalDraft = (): LocalDraft | null => {
     try {
-      const raw = window.localStorage.getItem(localDraftKey);
+      const key = localDraftKey();
+      const raw = key ? window.localStorage.getItem(key) : null;
       const parsed = raw ? JSON.parse(raw) : null;
       return parsed && parsed.draft && parsed.draft.version === 1 ? parsed : null;
     } catch { return null; }
   };
-  const clearLocalDraft = () => { try { window.localStorage.removeItem(localDraftKey); } catch { /* sem armazenamento */ } };
+  const clearLocalDraft = () => {
+    const key = localDraftKey();
+    try { if (key) window.localStorage.removeItem(key); } catch { /* sem armazenamento */ }
+  };
   const onSavePiece = async (memorial: string, draft: TopconDraft) => {
     const id = await onSavePieceRaw(memorial, draft);
     localBaseline.current = draftSignature(editableMemorial, draftForSave());
     localDirty.current = false;
     clearLocalDraft();
-    try { window.localStorage.removeItem("amazonika:pecas:rascunho:novo"); } catch { /* idem */ }
+    const newKey = ownerDraftKey(null);
+    try { if (newKey) window.localStorage.removeItem(newKey); } catch { /* idem */ }
     setLocalRecovery(null);
     return id;
   };
@@ -1317,8 +1324,10 @@ export function PecasTecnicasWorkspace({
     }
     localDirty.current = current !== localBaseline.current;
     if (!localDirty.current || localRecovery) return;
+    const key = localDraftKey();
+    if (!key) return;
     try {
-      window.localStorage.setItem(localDraftKey, JSON.stringify({
+      window.localStorage.setItem(key, JSON.stringify({
         savedAt: new Date().toISOString(), memorial: editableMemorial, draft: draftForSave(), data }));
     } catch { /* cota cheia ou armazenamento bloqueado: segue só o aviso ao sair */ }
   };
