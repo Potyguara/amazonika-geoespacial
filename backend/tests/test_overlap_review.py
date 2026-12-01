@@ -126,6 +126,7 @@ class OverlapReviewTests(unittest.TestCase):
     def test_roles_and_tolerances(self):
         self.assertEqual(role_for("incra-sigef-particular", {}), "SIGEF_CERTIFIED")
         self.assertEqual(role_for("glebas-federais-ap", {}), "GLEBA")
+        self.assertEqual(role_for("incra-imoveis-certificados-publicos", {}), "GLEBA")
         self.assertEqual(role_for("qualquer", {"overlap_role": "SPU"}), "SPU")
         self.assertIsNone(role_for("iphan-sitios", {}))
         self.assertAlmostEqual(vertex_tolerance_m("LA3"), 1.5)

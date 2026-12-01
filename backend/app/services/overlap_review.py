@@ -47,7 +47,8 @@ ROLE_BY_SLUG = {
     "sigef-interno": "SIGEF_CERTIFIED",
     "incra-fundiario": "GEOREFERENCED",
     "incra-imoveis-certificados-privados": "SNCI_CERTIFIED",
-    "incra-imoveis-certificados-publicos": "SNCI_CERTIFIED",
+    # No Amapá as glebas públicas estão nesta camada (ex.: "GLEBA MATAPI - AD01").
+    "incra-imoveis-certificados-publicos": "GLEBA",
     "spu-imoveis-uniao": "SPU",
     "funai-terras-indigenas": "PROTECTED",
     "icmbio-ucs": "PROTECTED",
@@ -59,6 +60,8 @@ ROLE_BY_SLUG = {
 }
 ROLES = {"SIGEF_CERTIFIED", "GEOREFERENCED", "SNCI_CERTIFIED", "SPU", "PROTECTED",
          "EMBARGO", "CAR", "GLEBA", "SIGEF_VERTEX"}
+
+REQUIRED_ROLES = {"SIGEF_CERTIFIED", "GLEBA", "SPU", "SIGEF_VERTEX"}
 
 ROLE_LABEL = {
     "SIGEF_CERTIFIED": "parcela SIGEF certificada",
@@ -344,7 +347,7 @@ def review_overlaps(parcels: list[dict], layers: Iterable[Layer], *,
 MAX_FEATURES_PER_LAYER = 1000
 VERTEX_CODE_KEYS = ("code", "codigo", "cod_vertice", "codigo_vertice", "vertice", "cod_vert")
 VERTEX_PARCEL_KEYS = ("parcela", "parcela_codigo", "parcela_co", "cod_parcela", "codigo_parcela")
-NAME_KEYS = ("nome_area", "denominacao", "nome", "name", "nm_gleba", "gleba", "codigo_imo", "parcela_co")
+NAME_KEYS = ("nome_imove", "nome_imovel", "nome_area", "denominacao", "nome", "name", "nm_gleba", "gleba", "codigo_imo", "parcela_co")
 
 
 def _first(properties: dict, keys: tuple[str, ...]) -> str:
@@ -385,10 +388,14 @@ def load_layers(db, parcels: list[dict], *, uf: str | None, near_m: float = 3.0,
                     for p in parcels for v in (p.get("vertices") or []) if v.get("sigef_vertex_code")})
 
     layers: list[Layer] = []
-    for source in db.scalars(select(Source).where(Source.is_active.is_(True))).all():
+    for source in db.scalars(select(Source)).all():
         metadata = dict(source.metadata_json or {})
         role = role_for(source.slug, metadata)
         if role is None:
+            continue
+        # SIGEF, gleba, SPU e vértices são sempre conferidos, mesmo com a camada
+        # desligada no catálogo; as demais seguem a escolha do catálogo.
+        if not source.is_active and role not in REQUIRED_ROLES:
             continue
         layer = Layer(role=role, source_name=source.name, slug=source.slug)
         version = None
