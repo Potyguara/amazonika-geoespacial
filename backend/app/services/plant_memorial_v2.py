@@ -44,6 +44,9 @@ class Parcel:
     altitudes: list[float | None]
     normal_altitudes: list[float | None] = field(default_factory=list)
     mdt_altitudes: list[float | None] = field(default_factory=list)
+    # True quando a HN foi interpolada entre marcos (V sem h); False quando
+    # vem do modelo oficial (HN = h - eta) na posição do próprio vértice.
+    normal_altitude_interpolated: list[bool] = field(default_factory=list)
     metrics_method: str = 'GEODESIC_PRELIMINARY'
     azimuth_method: str = "PUISSANT"
 
@@ -81,6 +84,15 @@ def prepare_parcels(raw: list[dict]) -> list[Parcel]:
         altitudes = data.get("altitudes_m") or [None] * len(points)
         normal_altitudes = data.get("normal_altitudes_m") or [None] * len(points)
         mdt_altitudes = data.get("mdt_altitudes_m") or [None] * len(points)
+        interpolated = data.get("normal_altitudes_interpolated")
+        if interpolated is None:
+            # Compatibilidade: sem a marcação, só é interpolada a HN de um V sem h.
+            interpolated = [
+                "-V-" in names[j].upper() and altitudes[j] is None
+                for j in range(len(points))
+            ]
+        if len(interpolated) != len(points):
+            raise ValueError(f"Área {index + 1}: marcação de HN interpolada não corresponde aos vértices.")
         if len(mdt_altitudes)!=len(points): raise ValueError("Cotas MDT não correspondem aos vértices.")
         if (len(confrontants) != len(points) or len(altitudes) != len(points)
                 or len(normal_altitudes) != len(points)):
@@ -117,6 +129,7 @@ def prepare_parcels(raw: list[dict]) -> list[Parcel]:
             altitudes=[float(item) if item is not None else None for item in altitudes],
             normal_altitudes=[float(item) if item is not None else None for item in normal_altitudes],
             mdt_altitudes=[float(item) if item is not None else None for item in mdt_altitudes],
+            normal_altitude_interpolated=[bool(item) for item in interpolated],
         ))
     return output
 
@@ -142,6 +155,14 @@ def _azimuth_minutes(degrees: float) -> str:
     return f"{degree:02d}°{minute:02d}'"
 
 
+def hn_interpolated(parcel: Parcel, index: int) -> bool:
+    flags = parcel.normal_altitude_interpolated
+    if index < len(flags):
+        return bool(flags[index])
+    h = parcel.altitudes[index] if index < len(parcel.altitudes) else None
+    return "-V-" in parcel.names[index].upper() and h is None
+
+
 def _display_altitude(parcel: Parcel, index: int) -> str:
     """Preserve h as primary and identify complementary HN separately."""
     h = parcel.altitudes[index]
@@ -150,7 +171,8 @@ def _display_altitude(parcel: Parcel, index: int) -> str:
     if h is not None:
         parts.append(f"Altitude geométrica (h): {_br_number(h, 2)} m")
     if hn is not None:
-        label = "HN estimada" if "-V-" in parcel.names[index].upper() else "Altitude normal (HN)"
+        label = ("HN estimada (interpolação M–V–M)" if hn_interpolated(parcel, index)
+                 else "Altitude normal (HN)")
         parts.append(f"{label}: {_br_number(hn, 2)} m")
     z = parcel.mdt_altitudes[index] if index < len(parcel.mdt_altitudes) else None
     if z is not None:

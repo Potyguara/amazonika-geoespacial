@@ -1,4 +1,4 @@
-"""Regressão: quadro cartográfico sempre usa HN, nunca a h GNSS."""
+"""Regressão: quadro mostra h (SIGEF) e HN complementar em colunas separadas."""
 import unittest
 from io import BytesIO
 from pypdf import PdfReader
@@ -30,9 +30,9 @@ class TestPs4PdfNormalAltitudes(unittest.TestCase):
         rows = _rows(parcel, transformer)
         self.assertEqual(len(rows), 4)
         self.assertEqual([row[5] for row in rows],
+                         ["-17,70", "—", "—", "-20,88"])
+        self.assertEqual([row[6] for row in rows],
                          ["5,86", "5,59~", "5,40~", "2,64"])
-        self.assertNotIn("-17,70", str(rows))
-        self.assertNotIn("-20,88", str(rows))
 
     def test_all_thirteen_vertices_from_homologation_pdf(self):
         # Coordenadas e HN do PDF de teste fornecido pelo operador.
@@ -65,13 +65,14 @@ class TestPs4PdfNormalAltitudes(unittest.TestCase):
         actual = _rows(parcel, transformer)
         self.assertEqual(len(actual), 13)
         self.assertEqual(
-            [row[5] for row in actual],
+            [row[6] for row in actual],
             [f"{value:.2f}".replace(".", ",") + ("~" if 1 <= index <= 8 else "")
              for index, value in enumerate(hn)],
         )
-        self.assertTrue(all("-" not in row[5] for row in actual))
+        self.assertTrue(all("-" not in row[6] for row in actual))
+        self.assertEqual([row[5] for row in actual][9:], ["-20,88", "-18,12", "-22,07", "-20,80"])
 
-    def test_pdf_moderno_memorial_e_quadro_nao_imprimem_h_elipsoidal(self):
+    def test_pdf_moderno_memorial_e_quadro_imprimem_h_e_hn(self):
         parcel = prepare_parcels([{
             "name": "Teste HN PDF",
             "geometry": {"type": "Polygon", "coordinates": [[
@@ -94,11 +95,12 @@ class TestPs4PdfNormalAltitudes(unittest.TestCase):
         content = "\n".join(page.extract_text() or ""
                             for page in PdfReader(BytesIO(pdf)).pages)
         self.assertIn("QUADRO DE COORDENADAS E SEGMENTOS", content)
+        self.assertIn("h (m)", content)
         self.assertIn("HN (m)", content)
-        for value in ("5,86", "5,59~", "5,40~", "2,64"):
+        for value in ("5,86", "5,59~", "5,40~", "2,64", "-17,70", "-20,88"):
             self.assertIn(value, content)
-        for wrong in ("-17,70", "-20,88"):
-            self.assertNotIn(wrong, content)
+        self.assertIn("(h): -17,70 m", content)
+        self.assertIn("HN estimada (interpolação M–V–M): 5,59 m", content)
 
     def test_missing_normal_is_not_replaced_by_ellipsoidal_height(self):
         raw = [{
@@ -115,7 +117,26 @@ class TestPs4PdfNormalAltitudes(unittest.TestCase):
         transformer = Transformer.from_crs("EPSG:4326", "EPSG:32622",
                                            always_xy=True)
         rows = _rows(parcel, transformer)
-        self.assertEqual([row[5] for row in rows], ["—", "—", "—"])
+        self.assertEqual([row[6] for row in rows], ["—", "—", "—"])
+        self.assertEqual([row[5] for row in rows], ["-22,00", "—", "-18,00"])
+
+
+    def test_v_com_h_tem_hn_do_modelo_sem_til(self):
+        # V calculado por PA1/PA2 tem h; a HN vem do modelo na posição do V.
+        parcel = prepare_parcels([{
+            "name": "PA",
+            "geometry": {"type": "Polygon", "coordinates": [[
+                [-50.876, 0.407], [-50.875, 0.406],
+                [-50.874, 0.404], [-50.876, 0.407]
+            ]]},
+            "vertex_names": ["M-1", "ABCD-V-0001", "M-2"],
+            "altitudes_m": [-22.0, -20.0, -18.0],
+            "normal_altitudes_m": [1.0, 3.0, 5.0],
+        }])
+        transformer = Transformer.from_crs("EPSG:4326", "EPSG:32622",
+                                           always_xy=True)
+        rows = _rows(parcel, transformer)
+        self.assertEqual([row[6] for row in rows], ["1,00", "3,00", "5,00"])
 
 
 if __name__ == "__main__":

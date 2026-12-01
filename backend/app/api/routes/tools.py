@@ -46,6 +46,7 @@ class MemorialParcel(BaseModel):
     altitudes_m: list[float | None] | None = None
     normal_altitudes_m: list[float | None] | None = None
     mdt_altitudes_m: list[float | None] | None = None
+    normal_altitudes_interpolated: list[bool] | None = None
     is_preliminary: bool = False
 
 
