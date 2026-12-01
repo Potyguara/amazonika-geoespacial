@@ -70,7 +70,9 @@ ROLE_BY_SLUG_PREFIX = (("incra-assentamentos", "PROTECTED"), ("incra-quilombolas
                        ("incra-sigef-", "SIGEF_CERTIFIED"))
 
 NATURE_KEYS = ("natureza", "natureza_area", "natureza_a")
-STATUS_KEYS = ("situacao", "situacao_i", "situacao_p", "situacao_parcela", "status")
+# Situação da PARCELA (CERTIFICADA, REGISTRADA, em titulação...). "situacao_i" é a situação
+# do imóvel (NAO_TITULADA, TITULADA_NAO_REGISTRADA) e não serve para isto.
+STATUS_KEYS = ("status", "situacao_parcela", "situacao_p", "situacao")
 CERTIFIED_STATUSES = {"CERTIFICADA", "REGISTRADA", "CERTIFICADO", "REGISTRADO"}
 
 

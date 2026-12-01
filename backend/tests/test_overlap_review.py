@@ -173,6 +173,16 @@ class OverlapReviewTests(unittest.TestCase):
         self.assertFalse(result["blocks_final_ods"])
         self.assertTrue(any(i["category"] == "GLEBA" and "OIAPOQUE" in i["message"] for i in result["items"]))
 
+    def test_parcel_status_not_property_status(self):
+        # Combinações reais da mensal do AP: status da parcela + situação do imóvel.
+        cover = box(-51.01, -0.01, -50.99, 0.01)
+        for imovel in ("NAO_TITULADA", "TITULADA_NAO_REGISTRADA", ""):
+            for status, blocks in (("CERTIFICADA", True), ("REGISTRADA", True), ("EM TITULACAO", False)):
+                feature = Feature("P", "GLEBA SAO JOSE", cover,
+                                  {"natureza": "Particular", "status": status, "situacao_i": imovel})
+                result = review_overlaps([parcel()], full_bases(layer("SIGEF_CERTIFIED", feature)))
+                self.assertEqual(result["blocks_final_ods"], blocks, (imovel, status))
+
     def test_production_slugs(self):
         self.assertEqual(role_for("incra-snci-certificados-publicos", {}), "GLEBA")
         self.assertEqual(role_for("incra-snci-certificados-privados", {}), "SNCI_CERTIFIED")
