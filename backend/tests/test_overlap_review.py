@@ -107,6 +107,20 @@ class OverlapReviewTests(unittest.TestCase):
         self.assertFalse(result["blocks_final_ods"])
         self.assertIn(UNVERIFIED, self.severities(result, "BASE"))
 
+    def test_apa_and_embargo_only_warn(self):
+        geom = box(-51.0, 0.0, -51.0 + D / 3, D)
+        apa = Feature("U1", "APA DO RIO CURIAÚ", geom, {"categoria": "Área de Proteção Ambiental"})
+        result = review_overlaps([parcel()], full_bases(layer("PROTECTED", apa), layer("GLEBA", gleba_covering())))
+        self.assertEqual(self.severities(result, "PROTECTED"), [SEVERE])
+        self.assertFalse(result["blocks_final_ods"])
+        rebio = Feature("U2", "RESERVA BIOLÓGICA DO PARAZINHO", geom, {"categoria": "Reserva Biológica"})
+        result = review_overlaps([parcel()], full_bases(layer("PROTECTED", rebio), layer("GLEBA", gleba_covering())))
+        self.assertTrue(result["blocks_final_ods"])
+        embargo = Feature("E1", "Embargo 123", geom)
+        result = review_overlaps([parcel()], full_bases(layer("EMBARGO", embargo), layer("GLEBA", gleba_covering())))
+        self.assertEqual(self.severities(result, "EMBARGO"), [SEVERE])
+        self.assertFalse(result["blocks_final_ods"])
+
     def test_spu_partial_warns_full_is_info(self):
         spu = Feature("S1", "Terreno marginal", box(-51.0, 0.0, -51.0 + D / 4, D))
         result = review_overlaps([parcel()], full_bases(layer("SPU", spu), layer("GLEBA", gleba_covering())))

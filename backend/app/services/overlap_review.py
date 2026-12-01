@@ -111,6 +111,20 @@ def _is_replaced(feature, replaced: set[str]) -> bool:
     return bool(candidates & replaced)
 
 
+APA_KEYS = ("categoria", "categoria_uc", "cat_uc", "sigla_cate", "sigla_categoria", "categ", "tipo")
+
+
+def is_apa(feature) -> bool:
+    """Área de Proteção Ambiental (UC de uso sustentável que admite área privada)."""
+    values = [_prop(feature, (key,)) for key in APA_KEYS] + [_plain(feature.name)]
+    for value in values:
+        if not value:
+            continue
+        if value == "APA" or "AREA DE PROTECAO AMBIENTAL" in value or value.startswith("APA "):
+            return True
+    return False
+
+
 def is_certified(feature) -> bool:
     """Sem campo de situação, a camada é tratada como certificada."""
     status = _prop(feature, STATUS_KEYS)
@@ -393,8 +407,10 @@ def review_overlaps(parcels: list[dict], layers: Iterable[Layer], *,
                     pct = 100 * overlap / parcel_area if parcel_area else 0.0
                     # Decisão do RT (01/12/2026): áreas particulares certificadas, quilombos,
                     # assentamentos, UCs e terras indígenas impedem a ODS oficial.
+                    # APA admite área privada: só aviso. Embargo IBAMA: só aviso.
                     severity = {"SIGEF_CERTIFIED": BLOCKS if is_certified(feature) else uncertified_severity,
-                                "SNCI_CERTIFIED": BLOCKS, "PROTECTED": BLOCKS,
+                                "SNCI_CERTIFIED": BLOCKS,
+                                "PROTECTED": SEVERE if is_apa(feature) else BLOCKS,
                                 "CAR": INFO}.get(role, SEVERE)
                     label = ROLE_LABEL.get(role, role)
                     if role == "SIGEF_CERTIFIED" and not is_certified(feature):
