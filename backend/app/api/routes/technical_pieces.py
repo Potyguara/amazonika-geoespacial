@@ -362,6 +362,8 @@ class ReviewedSigefOdsInput(BaseModel):
     # Parcelas SIGEF que esta peça substitui (retificação/reenvio), informadas pelo RT.
     replaced_parcel_ids: list[str] = Field(default_factory=list, max_length=20)
     replaced_justification: str = Field(default="", max_length=1000)
+    # Justificativa do RT quando o SIGEF Brasil do INCRA não pôde ser consultado.
+    sigef_unverified_justification: str = Field(default="", max_length=1000)
     identification: dict = Field(default_factory=dict)
     parcels: list[dict] = Field(default_factory=list, max_length=50)
     neighbors: list[dict] = Field(default_factory=list, max_length=200)
@@ -477,27 +479,45 @@ def export_reviewed_sigef_ods(
                 approved_pb1 = decision.get("generated") or []
     # Sobreposição avançada: o que BLOQUEIA impede a ODS final (gleba, SPU e
     # demais avisos não impedem). Base indisponível fica "não verificada".
-    from app.services.overlap_review import final_ods_blockers
+    from app.services.overlap_review import final_ods_check
     replacement = _replacement_note(payload.replaced_parcel_ids, payload.replaced_justification, user)
-    blockers = final_ods_blockers(db, payload.parcels, uf=payload.uf,
-                                  replaced_parcel_ids=payload.replaced_parcel_ids)
+    check = final_ods_check(db, payload.parcels, uf=payload.uf,
+                            replaced_parcel_ids=payload.replaced_parcel_ids)
+    blockers = check["blockers"]
     if blockers:
         raise HTTPException(422, "ODS final bloqueada pela análise de sobreposição: " + " ".join(blockers[:5])
                             + (f" (+{len(blockers) - 5} outro(s))" if len(blockers) > 5 else ""))
+    unverified_note = None
+    if check["sigef_unverified"]:
+        # INCRA fora do ar: a ODS sai só com a justificativa do RT, registrada.
+        text = " ".join(payload.sigef_unverified_justification.split())
+        if len(text) < 15:
+            raise HTTPException(422, "O SIGEF Brasil do INCRA não pôde ser consultado ("
+                                + check["sigef_unverified"] + "). Para gerar a ODS final, informe a "
+                                "justificativa do RT (ex.: conferido manualmente no SIGEF em dd/mm).")
+        from datetime import datetime, timezone
+        unverified_note = {"reason": check["sigef_unverified"], "justification": text,
+                           "informed_by": getattr(user, "full_name", None) or getattr(user, "email", None),
+                           "informed_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
     try:
         data = build_reviewed_sigef_ods(payload.model_dump(), approved_ps1_vertices=approved, approved_pb1_vertices=approved_pb1)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
+    owned = (_owned(payload.piece_id, db, user)
+             if payload.piece_id is not None and (replacement or unverified_note) else None)
+    entity = {"entity_type": "technical_piece" if payload.piece_id else None,
+              "entity_id": str(payload.piece_id) if payload.piece_id else None}
     if replacement:
         # Registro permanente, só com a ODS montada: auditoria e snapshot da peça
         # (preservado nos salvamentos por _validated_snapshot).
-        write_audit(db, action="SIGEF_PARCELA_SUBSTITUIDA", user_id=user.id,
-                    entity_type="technical_piece" if payload.piece_id else None,
-                    entity_id=str(payload.piece_id) if payload.piece_id else None,
-                    details=replacement)
-        if payload.piece_id is not None:
-            owned = _owned(payload.piece_id, db, user)
+        write_audit(db, action="SIGEF_PARCELA_SUBSTITUIDA", user_id=user.id, details=replacement, **entity)
+        if owned is not None:
             owned.snapshot = {**(owned.snapshot or {}), "sigef_replacement": replacement}
+    if unverified_note:
+        write_audit(db, action="SIGEF_NAO_VERIFICADO", user_id=user.id, details=unverified_note, **entity)
+        if owned is not None:
+            owned.snapshot = {**(owned.snapshot or {}), "sigef_unverified": unverified_note}
+    if replacement or unverified_note:
         db.commit()
     return Response(
         content=data,
@@ -547,9 +567,10 @@ def _validated_snapshot(
     # PS1: somente anexos e aprovação produzidos pelo servidor são confiáveis.
     prior = (piece.snapshot or {}) if piece else {}
     # Registro de parcela substituída é do servidor: o cliente não grava nem apaga.
-    snapshot.pop("sigef_replacement", None)
-    if prior.get("sigef_replacement"):
-        snapshot["sigef_replacement"] = prior["sigef_replacement"]
+    for key in ("sigef_replacement", "sigef_unverified"):
+        snapshot.pop(key, None)
+        if prior.get(key):
+            snapshot[key] = prior[key]
     previous_ps1 = prior.get("ps1") or {}
     snapshot["ps1"] = {"assets": previous_ps1.get("assets", {})}
     if ((snapshot.get("topcon") or {}).get("boundary") ==

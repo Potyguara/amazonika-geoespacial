@@ -107,6 +107,24 @@ class OverlapReviewTests(unittest.TestCase):
         self.assertFalse(result["blocks_final_ods"])
         self.assertIn(UNVERIFIED, self.severities(result, "BASE"))
 
+    def test_final_ods_check_flags_sigef_brasil_unverified(self):
+        from unittest.mock import patch
+        from app.services import overlap_review as orv
+        p = parcel()
+        def run(layers):
+            with patch.object(orv, "parcels_with_geometry", lambda ps: ps), \
+                 patch.object(orv, "load_layers", lambda db, ps, uf: layers):
+                return orv.final_ods_check(None, [p], uf="AP")
+        gleba = layer("GLEBA", gleba_covering())
+        live = orv.Layer(role="SIGEF_CERTIFIED", source_name="SIGEF Brasil", slug=orv.SIGEF_BRASIL_SLUG)
+        self.assertIsNone(run(full_bases(live, gleba))["sigef_unverified"])
+        down = orv.Layer(role="SIGEF_CERTIFIED", source_name="SIGEF Brasil", slug=orv.SIGEF_BRASIL_SLUG,
+                         status="FALHOU", message="timeout")
+        checked = run(full_bases(down, gleba))
+        self.assertEqual(checked["blockers"], [])
+        self.assertIn("FALHOU", checked["sigef_unverified"])
+        self.assertIn("não está cadastrado", run(full_bases(gleba))["sigef_unverified"])
+
     def test_monthly_internal_base_is_only_informative(self):
         self.assertEqual(role_for("sigef-interno", {}), "SIGEF_INTERNAL")
         own = Feature("m1", "FAZENDA Y", box(-51.0, 0.0, -51.0 + D / 2, D), {"status": "CERTIFICADA"})

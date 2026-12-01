@@ -1107,7 +1107,7 @@ export function PecasTecnicasWorkspace({
   const [overlapReview, setOverlapReview] = useState<{
     status: string; blocks_final_ods: boolean; complete: boolean;
     counts: Record<string, number>; items: OverlapItem[];
-    layers: Array<{ source: string; role: string; status: string; reference_date: string|null; feature_count: number; message: string|null }>;
+    layers: Array<{ source: string; slug?: string; role: string; status: string; reference_date: string|null; feature_count: number; message: string|null }>;
     note: string; signature: string; replaced: string[]; justification: string;
   } | null>(null);
   const [replacedParcelsText, setReplacedParcelsText] = useState("");
@@ -1117,6 +1117,11 @@ export function PecasTecnicasWorkspace({
     && overlapReview.replaced.join("|")===replacedParcelIds().join("|")
     && overlapReview.justification===replacedJustification.trim();
   const [overlapBusy, setOverlapBusy] = useState(false);
+  // SIGEF Brasil do INCRA sem resposta completa: a ODS final exige justificativa do RT (decisão de 01/12/2026).
+  const [sigefUnverifiedJustification, setSigefUnverifiedJustification] = useState("");
+  const sigefBrasilUnverified = !!overlapReview
+    && !overlapReview.layers.some(l=>l.slug==="incra-sigef-brasil"&&l.status==="CONSULTADO");
+  const sigefUnverifiedMissing = sigefBrasilUnverified && sigefUnverifiedJustification.trim().replace(/\s+/g," ").length<15;
   const [overlapError, setOverlapError] = useState("");
   const [sigefValidatedSignature, setSigefValidatedSignature] = useState("");
   const [reviewedOdsBusy, setReviewedOdsBusy] = useState(false);
@@ -1516,6 +1521,10 @@ export function PecasTecnicasWorkspace({
       setReviewedOdsError("ODS final bloqueada: resolva os itens que impedem o lançamento na análise de sobreposição.");
       return;
     }
+    if (sigefUnverifiedMissing) {
+      setReviewedOdsError("O SIGEF Brasil do INCRA não foi consultado: informe a justificativa do RT para gerar a ODS final.");
+      return;
+    }
     setReviewedOdsBusy(true);
     setReviewedOdsError("");
     setReviewedOdsNotice("");
@@ -1541,6 +1550,7 @@ export function PecasTecnicasWorkspace({
           uf: municipalityUF.toLowerCase(),
           replaced_parcel_ids: overlapReview.replaced,
           replaced_justification: overlapReview.justification,
+          sigef_unverified_justification: sigefBrasilUnverified ? sigefUnverifiedJustification.trim() : "",
         }),
       }, "Gerando a ODS revisada");
       if (!response.ok) {
@@ -3985,9 +3995,15 @@ export function PecasTecnicasWorkspace({
                     <tbody>{overlapReview.layers.map((l,k)=><tr key={k}><td>{l.source}</td><td>{l.status}{l.message?` — ${l.message}`:""}</td><td>{l.reference_date??"—"}</td><td>{l.feature_count}</td></tr>)}</tbody></table></div>
                   </details>
                   <small>{overlapReview.note}</small>
+                  {sigefBrasilUnverified&&!overlapReview.blocks_final_ods&&<label style={{display:"grid",gap:4}}>
+                    <span style={{color:"#8a5a00",fontWeight:600}}>O SIGEF Brasil do INCRA não respondeu por completo. A ODS final só sai com a justificativa do RT.</span>
+                    <textarea value={sigefUnverifiedJustification} onChange={e=>setSigefUnverifiedJustification(e.target.value)} rows={2}
+                      placeholder="Ex.: conferido manualmente no SIGEF em 01/12/2026, sem sobreposição com parcelas certificadas" />
+                    <small>Fica registrada na auditoria e na peça, com o usuário e a data. Se possível, analise de novo mais tarde.</small>
+                  </label>}
                 </div>}
               </section>
-              <button type="button" className="pecas-primary" disabled={reviewedOdsBusy||sigefParcelReview?.status!=="PREVALIDATED"||sigefValidatedSignature!==sigefSignature()||!overlapReview||!overlapReviewCurrent()||overlapReview.blocks_final_ods} onClick={()=>void downloadReviewedOds()}>{reviewedOdsBusy?"Gerando…":"Gerar ODS revisada"}</button>
+              <button type="button" className="pecas-primary" disabled={reviewedOdsBusy||sigefParcelReview?.status!=="PREVALIDATED"||sigefValidatedSignature!==sigefSignature()||!overlapReview||!overlapReviewCurrent()||overlapReview.blocks_final_ods||sigefUnverifiedMissing} onClick={()=>void downloadReviewedOds()}>{reviewedOdsBusy?"Gerando…":"Gerar ODS revisada"}</button>
               {reviewedOdsError&&<p role="alert" className="pecas-warning">{reviewedOdsError}</p>}
               {reviewedOdsNotice&&<p role="status">{reviewedOdsNotice}</p>}
             </section>

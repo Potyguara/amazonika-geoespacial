@@ -740,15 +740,34 @@ def parcels_with_geometry(parcels: list[dict]) -> list[dict]:
     return output
 
 
-def final_ods_blockers(db, parcels: list[dict], *, uf: str | None,
-                       replaced_parcel_ids: Iterable[str] = ()) -> list[str]:
-    """Mensagens que impedem a ODS final; base indisponível não bloqueia (fica não verificada)."""
+def final_ods_check(db, parcels: list[dict], *, uf: str | None,
+                    replaced_parcel_ids: Iterable[str] = ()) -> dict:
+    """Bloqueios da ODS final e se o SIGEF Brasil (referência oficial) foi consultado.
+
+    Base indisponível não bloqueia sozinha; quando é o SIGEF Brasil que não
+    respondeu por completo, a rota exige a justificativa do RT (decisão de 01/12/2026).
+    """
     prepared = parcels_with_geometry(parcels)
     if not prepared:
-        return []
+        return {"blockers": [], "sigef_unverified": None}
     try:
         layers = load_layers(db, prepared, uf=uf)
         result = review_overlaps(prepared, layers, replaced_parcel_ids=replaced_parcel_ids)
     except ValueError:
-        return []  # geometria inválida é reprovada pela própria validação da ODS
-    return [item["message"] for item in result["items"] if item["severity"] == BLOCKS]
+        # geometria inválida é reprovada pela própria validação da ODS
+        return {"blockers": [], "sigef_unverified": None}
+    sigef = [layer for layer in layers if layer.slug == SIGEF_BRASIL_SLUG]
+    if not sigef:
+        unverified = "SIGEF Brasil não está cadastrado como fonte"
+    elif sigef[0].status != "CONSULTADO":
+        unverified = f"SIGEF Brasil: {sigef[0].status}" + (f" ({sigef[0].message})" if sigef[0].message else "")
+    else:
+        unverified = None
+    return {"blockers": [item["message"] for item in result["items"] if item["severity"] == BLOCKS],
+            "sigef_unverified": unverified}
+
+
+def final_ods_blockers(db, parcels: list[dict], *, uf: str | None,
+                       replaced_parcel_ids: Iterable[str] = ()) -> list[str]:
+    """Mensagens que impedem a ODS final; base indisponível não bloqueia (fica não verificada)."""
+    return final_ods_check(db, parcels, uf=uf, replaced_parcel_ids=replaced_parcel_ids)["blockers"]

@@ -76,3 +76,11 @@ class SigefReplacementSnapshotTests(TestCase):
         self.assertEqual(saved["sigef_replacement"], record)
         forged = _validated_snapshot({"sigef_replacement": {"codes": ["x"]}}, None, user)
         self.assertNotIn("sigef_replacement", forged)
+
+    def test_registro_sigef_nao_verificado_sobrevive_e_nao_e_forjado(self):
+        user = SimpleNamespace(id=uuid4())
+        record = {"reason": "SIGEF Brasil: FALHOU", "justification": "Conferido manualmente no SIGEF."}
+        piece = SimpleNamespace(id=uuid4(), snapshot={"sigef_unverified": record})
+        self.assertEqual(_validated_snapshot({"topcon": {}}, piece, user)["sigef_unverified"], record)
+        forged = _validated_snapshot({"sigef_unverified": {"reason": "x"}}, None, user)
+        self.assertNotIn("sigef_unverified", forged)
