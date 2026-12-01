@@ -134,3 +134,42 @@ class OffsetPolylineTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PerPointOffsetTest(unittest.TestCase):
+    """Afastamento medido em cada ponto P (decisão do RT em 01/12/2026)."""
+    def run_l(self, offsets, sigmas=None, **kw):
+        return offset_polyline(L, method="PA1", side="LEFT", offsets_m=offsets,
+                               offset_sigmas_m=sigmas, **KW, **kw)
+
+    def test_equal_values_match_uniform_parallel(self):
+        r = self.run_l([5, 5, 5], [0.01, 0.01, 0.01])
+        u = offset_polyline(L, method="PA1", offset_m=5, side="LEFT", offset_sigma_m=0.01, **KW)
+        self.assertEqual(xy(r), xy(u))
+        for a, b in zip(r["vertices"], u["vertices"]):
+            self.assertAlmostEqual(a["sigma_horizontal_m"], b["sigma_horizontal_m"], places=4)
+        self.assertFalse(any("não é paralela" in w for w in r["warnings"]))
+
+    def test_each_vertex_uses_its_own_offset(self):
+        r = self.run_l([4, 5, 6], [0.01, 0.01, 0.01])
+        # p1: 4 m ao norte; p2 (canto): 5 m de cada segmento; p3: 6 m a oeste.
+        self.assertEqual(xy(r), [(0, 4), (95, 5), (94, 100)])
+        self.assertEqual(r["offsets_m"], [4.0, 5.0, 6.0])
+        self.assertTrue(any("não é paralela" in w for w in r["warnings"]))
+
+    def test_offset_sigma_enters_only_its_vertex(self):
+        small = self.run_l([5, 5, 5], [0.0, 0.0, 0.0])
+        big = self.run_l([5, 5, 5], [0.0, 0.5, 0.0])
+        self.assertAlmostEqual(big["vertices"][0]["sigma_horizontal_m"], small["vertices"][0]["sigma_horizontal_m"], places=4)
+        self.assertGreater(big["vertices"][1]["sigma_horizontal_m"], 0.5)
+
+    def test_missing_offset_sigma_is_reported(self):
+        r = self.run_l([5, 5, 5], [0.01, None, 0.01])
+        self.assertIsNone(r["vertices"][0]["sigma_horizontal_m"])
+        self.assertTrue(any("p2" in w and "afastamento" in w for w in r["warnings"]))
+
+    def test_rejects_missing_or_zero_offset(self):
+        with self.assertRaises(ValueError):
+            self.run_l([5, 0, 5], [0.01] * 3)
+        with self.assertRaises(ValueError):
+            self.run_l([5, 5], [0.01] * 2)

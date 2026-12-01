@@ -150,6 +150,8 @@ type PaChain = {
   id: string; points: string[]; offset: string; side: "LEFT" | "RIGHT"; offsetSigma: string;
   /** Como o afastamento foi obtido: documento (σ 0) ou medição (σ informado pelo RT). */
   offsetSource?: "" | "DOC" | "MEDIDO";
+  /** Afastamento medido em cada ponto (desmarcado "mesmo valor para todos"), com o σ de cada medição. */
+  offsetPerPoint?: boolean; offsets?: Record<string, string>; offsetSigmas?: Record<string, string>;
   endMode: "PERPENDICULAR" | "NONE"; replace: boolean;
   /** Afastamento tirado do marco M da ponta (START/END) em vez de digitado. */
   offsetFrom?: "" | "START" | "END";
@@ -1907,12 +1909,25 @@ export function PecasTecnicasWorkspace({
       const offset = num(chain.offset);
       if (chain.points.length < 2) throw new Error("Clique em pelo menos dois pontos P em sequência no mapa.");
       const fromMark = chain.offsetFrom || "";
-      if (!fromMark && (offset == null || !Number.isFinite(offset) || offset <= 0)) throw new Error("Informe o afastamento da paralela em metros.");
+      const perPoint = !fromMark && Boolean(chain.offsetPerPoint);
       const source = chain.offsetSource ?? (chain.offsetSigma.trim() === "0" ? "DOC" : chain.offsetSigma.trim() ? "MEDIDO" : "");
       if (!fromMark && !source) throw new Error("Informe como o afastamento foi obtido (documento ou medição): sem isso os V ficam sem σ e a ODS é recusada.");
-      if (!fromMark && source === "MEDIDO") {
-        const sd = num(chain.offsetSigma);
-        if (sd == null || !Number.isFinite(sd) || sd <= 0) throw new Error("Informe o σ da medição do afastamento (m), maior que zero.");
+      const lastIdx = chain.points.length - 1;
+      const anchoredAt = (i: number) => (i === 0 || i === lastIdx) && isCornerMark(chain.points[i]);
+      let offsetsList: Array<number | null> | null = null, sigmasList: Array<number | null> | null = null;
+      if (perPoint) {
+        offsetsList = chain.points.map((name, i) => anchoredAt(i) ? null : num(chain.offsets?.[name] ?? ""));
+        const bad = chain.points.filter((name, i) => !anchoredAt(i) && !(Number.isFinite(offsetsList![i] as number) && (offsetsList![i] as number) > 0));
+        if (bad.length) throw new Error("Informe o afastamento medido (maior que zero) em: " + bad.join(", ") + ".");
+        sigmasList = chain.points.map((name, i) => anchoredAt(i) ? null : source === "DOC" ? 0 : num(chain.offsetSigmas?.[name] ?? ""));
+        const noSigma = chain.points.filter((name, i) => !anchoredAt(i) && !(Number.isFinite(sigmasList![i] as number) && (sigmasList![i] as number) > 0));
+        if (source === "MEDIDO" && noSigma.length) throw new Error("Informe o σ da medição (maior que zero) em: " + noSigma.join(", ") + ".");
+      } else {
+        if (!fromMark && (offset == null || !Number.isFinite(offset) || offset <= 0)) throw new Error("Informe o afastamento da paralela em metros.");
+        if (!fromMark && source === "MEDIDO") {
+          const sd = num(chain.offsetSigma);
+          if (sd == null || !Number.isFinite(sd) || sd <= 0) throw new Error("Informe o σ da medição do afastamento (m), maior que zero.");
+        }
       }
       const points = chain.points.map((name) => {
         const p = topconPreview.points.find((item) => item.name === name);
@@ -1932,7 +1947,9 @@ export function PecasTecnicasWorkspace({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           method: constructionMethod, points,
-          ...(fromMark ? { offset_from: fromMark } : { offset_m: offset, side: chain.side, offset_sigma_m: num(chain.offsetSigma) }),
+          ...(fromMark ? { offset_from: fromMark }
+            : perPoint ? { side: chain.side, offsets_m: offsetsList, offset_sigmas_m: sigmasList }
+            : { offset_m: offset, side: chain.side, offset_sigma_m: num(chain.offsetSigma) }),
           end_mode: chain.endMode,
           anchor_start: corners[0], anchor_end: corners[corners.length - 1],
           utm_zone: topconPreview.project.utm_zone, hemisphere: topconPreview.project.hemisphere,
@@ -5316,9 +5333,17 @@ export function PecasTecnicasWorkspace({
                                   {" "}(distância perpendicular ao alinhamento {r.offset_from_mark.line.join("–")})</p>}
                                 <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(180px,1fr))",gap:8}}>
                                   {!chain.offsetFrom && <>
-                                  <label className="pecas-field"><span>Afastamento (m)</span>
+                                  <label className="pecas-check" style={{gridColumn:"1/-1"}}>
+                                    <input type="checkbox" checked={!chain.offsetPerPoint}
+                                      onChange={(e) => updatePaChain(chain.id, e.target.checked ? { offsetPerPoint: false }
+                                        : { offsetPerPoint: true,
+                                            offsets: Object.fromEntries(chain.points.map((n) => [n, chain.offsets?.[n] ?? chain.offset])),
+                                            offsetSigmas: Object.fromEntries(chain.points.map((n) => [n, chain.offsetSigmas?.[n] ?? (chain.offsetSigma === "0" ? "" : chain.offsetSigma)])) })} />
+                                    Mesmo afastamento para todos os pontos (desmarque se cada ponto tem a sua medida)
+                                  </label>
+                                  {!chain.offsetPerPoint && <label className="pecas-field"><span>Afastamento (m)</span>
                                     <input type="number" min="0" step="any" value={chain.offset}
-                                      onChange={(e) => updatePaChain(chain.id, { offset: e.target.value })} /></label>
+                                      onChange={(e) => updatePaChain(chain.id, { offset: e.target.value })} /></label>}
                                   <label className="pecas-field"><span>Lado (no sentido dos cliques)</span>
                                     <select value={chain.side} onChange={(e) => updatePaChain(chain.id, { side: e.target.value as PaChain["side"] })}>
                                       <option value="LEFT">Esquerda</option><option value="RIGHT">Direita</option>
@@ -5331,9 +5356,32 @@ export function PecasTecnicasWorkspace({
                                       <option value="DOC">Definido em lei ou documento (σ = 0)</option>
                                       <option value="MEDIDO">Medido em campo ou na imagem (informar σ)</option>
                                     </select></label>
-                                  {(chain.offsetSource ?? (chain.offsetSigma !== "" && chain.offsetSigma !== "0" ? "MEDIDO" : "")) === "MEDIDO" && <label className="pecas-field"><span>σ da medição do afastamento (m) — obrigatório</span>
+                                  {!chain.offsetPerPoint && (chain.offsetSource ?? (chain.offsetSigma !== "" && chain.offsetSigma !== "0" ? "MEDIDO" : "")) === "MEDIDO" && <label className="pecas-field"><span>σ da medição do afastamento (m) — obrigatório</span>
                                     <input type="number" min="0" step="any" value={chain.offsetSigma} placeholder="ex.: precisão da trena ou da imagem"
                                       onChange={(e) => updatePaChain(chain.id, { offsetSigma: e.target.value })} /></label>}
+                                  {chain.offsetPerPoint && (() => {
+                                    const measured = (chain.offsetSource ?? "") === "MEDIDO";
+                                    const last = chain.points.length - 1;
+                                    const rows = chain.points.filter((n, i) => !((i === 0 || i === last) && isCornerMark(n)));
+                                    const first = rows[0];
+                                    return <div style={{gridColumn:"1/-1",display:"grid",gap:6}}>
+                                      <div className="pecas-table-wrap"><table className="pecas-table">
+                                        <thead><tr><th>Ponto</th><th>Afastamento medido (m)</th>{measured && <th>σ da medição (m)</th>}</tr></thead>
+                                        <tbody>{rows.map((n) => <tr key={n}><td>{n}</td>
+                                          <td><input type="number" min="0" step="any" aria-label={"Afastamento em " + n} value={chain.offsets?.[n] ?? ""}
+                                            onChange={(e) => updatePaChain(chain.id, { offsets: { ...(chain.offsets ?? {}), [n]: e.target.value } })} /></td>
+                                          {measured && <td><input type="number" min="0" step="any" aria-label={"σ do afastamento em " + n} value={chain.offsetSigmas?.[n] ?? ""}
+                                            onChange={(e) => updatePaChain(chain.id, { offsetSigmas: { ...(chain.offsetSigmas ?? {}), [n]: e.target.value } })} /></td>}
+                                        </tr>)}</tbody></table></div>
+                                      {first && <button type="button" className="pecas-secondary" style={{justifySelf:"start"}}
+                                        onClick={() => updatePaChain(chain.id, {
+                                          offsets: Object.fromEntries(rows.map((n) => [n, chain.offsets?.[first] ?? ""])),
+                                          offsetSigmas: Object.fromEntries(rows.map((n) => [n, chain.offsetSigmas?.[first] ?? ""])) })}>
+                                        Usar o valor de {first} em todos os pontos</button>}
+                                      <small>Cada V fica à distância medida no seu ponto, perpendicular aos segmentos que chegam a ele.
+                                        Com valores diferentes a linha não é paralela: justifique o código de posicionamento no relatório.</small>
+                                    </div>;
+                                  })()}
                                   </>}
                                   <label className="pecas-field"><span>Pontas da paralela</span>
                                     <select value={chain.endMode} onChange={(e) => updatePaChain(chain.id, { endMode: e.target.value as PaChain["endMode"] })}>
@@ -5342,7 +5390,7 @@ export function PecasTecnicasWorkspace({
                                     </select></label>
                                 </div>
                                 <button type="button" className="pecas-primary"
-                                  disabled={paChainBusy === chain.id || chain.points.length < 2 || (!chain.offsetFrom && !chain.offset.trim())}
+                                  disabled={paChainBusy === chain.id || chain.points.length < 2 || (!chain.offsetFrom && !chain.offsetPerPoint && !chain.offset.trim())}
                                   onClick={() => void calculatePaChain(chain)}>
                                   {paChainBusy === chain.id ? "Calculando..." : "Calcular V da paralela (" + constructionMethod + ")"}
                                 </button>

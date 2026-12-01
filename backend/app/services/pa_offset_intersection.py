@@ -446,13 +446,16 @@ SPIKE_TURN_DEG = 120.0
 def _chain_vertices(values: list[float], n: int, sign: float, end_mode: str, start_mode: str | None = None):
     """Vértices da paralela a uma poligonal aberta de n pontos (plano do SGL).
 
-    values = [e0, n0, ..., e(n-1), n(n-1), d]. Nos pontos internos o vértice é
-    a interseção das paralelas aos dois segmentos que chegam ao ponto (fórmula
-    da esquadria: P + d·(n1+n2)/(1+n1·n2)). Nas pontas, afastamento
-    perpendicular ao segmento extremo (PERPENDICULAR) ou nenhum vértice (NONE).
+    values = [e0, n0, ..., e(n-1), n(n-1), d] (mesmo afastamento) ou
+    [..., d0, ..., d(n-1)] (afastamento medido em cada ponto). Nos pontos
+    internos o vértice fica à distância d do ponto, medida perpendicularmente
+    aos dois segmentos que chegam a ele (fórmula da esquadria:
+    P + d·(n1+n2)/(1+n1·n2)). Nas pontas, afastamento perpendicular ao
+    segmento extremo (PERPENDICULAR) ou nenhum vértice (NONE).
     Devolve (índice do apoio, e, n, deflexão, fator, índices de referência).
     """
-    d = values[2 * n]
+    dvals = values[2 * n:]
+    per_point = len(dvals) == n and n > 1
     pts = [(values[2 * i], values[2 * i + 1]) for i in range(n)]
     normals = []
     for i in range(n - 1):
@@ -464,8 +467,10 @@ def _chain_vertices(values: list[float], n: int, sign: float, end_mode: str, sta
     start_mode = end_mode if start_mode is None else start_mode
     out = []
     if start_mode == "PERPENDICULAR":
+        d = dvals[0]
         out.append((0, pts[0][0] + normals[0][0] * d, pts[0][1] + normals[0][1] * d, 0.0, 1.0, (0, 1)))
     for k in range(1, n - 1):
+        d = dvals[k] if per_point else dvals[0]
         n1, n2 = normals[k - 1], normals[k]
         dot = n1[0] * n2[0] + n1[1] * n2[1]
         denom = 1.0 + dot
@@ -479,6 +484,7 @@ def _chain_vertices(values: list[float], n: int, sign: float, end_mode: str, sta
                     turn, factor, (k - 1, k, k + 1)))
     if end_mode == "PERPENDICULAR":
         last = n - 1
+        d = dvals[last] if per_point else dvals[0]
         out.append((last, pts[last][0] + normals[-1][0] * d, pts[last][1] + normals[-1][1] * d, 0.0, 1.0,
                     (last - 1, last)))
     return out
@@ -505,6 +511,8 @@ def offset_polyline(
     offset_sigma_m: float | None = None,
     end_mode: str = "PERPENDICULAR",
     offset_from: str | None = None,
+    offsets_m: list | None = None,
+    offset_sigmas_m: list | None = None,
     anchor_start: bool = False,
     anchor_end: bool = False,
     utm_zone: int | None = None,
@@ -532,7 +540,27 @@ def offset_polyline(
         raise ValueError("Com uma ponta ancorada ou sem vértice, a cadeia precisa de pelo menos três pontos.")
     if offset_from not in (None, "START", "END"):
         raise ValueError("Origem do afastamento inválida.")
-    if offset_from is None:
+    per_point = offsets_m is not None
+    if per_point and offset_from is not None:
+        raise ValueError("Afastamento por ponto não se combina com afastamento tirado do marco.")
+    if per_point:
+        # Afastamento medido em cada ponto (pontas ancoradas não recebem V: valor ignorado).
+        if not isinstance(offsets_m, list) or len(offsets_m) != len(points):
+            raise ValueError("Informe um afastamento para cada ponto da cadeia.")
+        ds = []
+        for i, raw in enumerate(offsets_m):
+            anchored = (i == 0 and anchor_start) or (i == len(points) - 1 and anchor_end)
+            try:
+                value = 0.0 if anchored and raw in (None, "") else float(raw)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"Afastamento inválido no ponto {i + 1}.") from exc
+            if not math.isfinite(value) or (not anchored and value <= 0):
+                raise ValueError(f"Informe um afastamento maior que zero no ponto {i + 1}.")
+            ds.append(0.0 if anchored else value)
+        d = max(ds)
+        if side not in ("LEFT", "RIGHT"):
+            raise ValueError("Indique o lado da paralela (esquerdo/direito no sentido do caminhamento).")
+    elif offset_from is None:
         try:
             d = float(offset_m)
         except (TypeError, ValueError) as exc:
@@ -588,9 +616,24 @@ def offset_polyline(
         mark_info = {"mark": names[m_i], "line": [names[a_i], names[b_i]], "offset_m": round(d, 4),
                      "offset_sigma_m": None if sd is None else round(sd, 4), "side": side}
     sign = 1.0 if side == "LEFT" else -1.0
-    values: list[float] = coords + [d]
+    values: list[float] = coords + (ds if per_point else [d])
     od = None
-    if offset_from is not None:
+    od_list: list | None = None
+    if per_point:
+        # σ de cada afastamento: lista por ponto ou um único valor para todos.
+        raw_sig = offset_sigmas_m if isinstance(offset_sigmas_m, list) else [offset_sigma_m] * n
+        if len(raw_sig) != n:
+            raise ValueError("Informe o σ do afastamento de cada ponto.")
+        od_list = []
+        for i, raw in enumerate(raw_sig):
+            anchored = (i == 0 and anchor_start) or (i == n - 1 and anchor_end)
+            try:
+                v = 0.0 if anchored else float(raw)
+            except (TypeError, ValueError):
+                v = None
+            od_list.append(v if v is not None and math.isfinite(v) and v >= 0 else None)
+        od = None if any(v is None for v in od_list) else max(od_list)
+    elif offset_from is not None:
         od = 0.0  # o afastamento é função das coordenadas: propagado pela jacobiana completa
     elif offset_sigma_m not in (None, ""):
         try:
@@ -599,7 +642,7 @@ def offset_polyline(
             od = None
         if od is not None and (not math.isfinite(od) or od < 0):
             od = None
-    sigmas = [s for r in refs for s in (r["sigma_e"], r["sigma_n"])] + [od]
+    sigmas = [s for r in refs for s in (r["sigma_e"], r["sigma_n"])] + (od_list if per_point else [od])
 
     base = _chain_vertices(values, n, sign, last_mode, start_mode)
 
@@ -610,13 +653,14 @@ def offset_polyline(
         vx, vy = base[i + 1][1] - base[i][1], base[i + 1][2] - base[i][2]
         if ox * vx + oy * vy <= 0:
             raise ValueError(
-                f"O afastamento de {d:g} m inverte o trecho {names[a]}→{names[b]}: reduza o afastamento ou retire pontos muito próximos."
+                f"O afastamento {'informado' if per_point else f'de {d:g} m'} inverte o trecho {names[a]}→{names[b]}: reduza o afastamento ou retire pontos muito próximos."
             )
 
     missing = any(s is None for s in sigmas)
     missing_what = [r["name"] for r in refs if r["sigma_e"] is None or r["sigma_n"] is None]
     if od is None:
-        missing_what.append("desvio-padrão do afastamento")
+        missing_what.append("desvio-padrão do afastamento"
+                            + (" em " + ", ".join(names[i] for i, v in enumerate(od_list) if v is None) if od_list else ""))
     jac: list[list[tuple[float, float]]] = [[(0.0, 0.0)] * len(values) for _ in base]
     if not missing:
         step = 1e-4
@@ -677,6 +721,13 @@ def offset_polyline(
            f"{mark_info['offset_m']:.3f} m"
            + (f", σ = {mark_info['offset_sigma_m']:.3f} m propagado dos σ do marco e dos dois pontos (NTGIR 2.8)." if mark_info['offset_sigma_m'] is not None else ".")
            + " A correlação entre o afastamento e os pontos entra na propagação dos V."] if mark_info else []),
+        *(["Afastamento medido em cada ponto: cada V fica à distância informada do seu ponto de apoio, medida "
+            "perpendicularmente aos segmentos que chegam a ele; o σ de cada afastamento entra só no seu V. Valores: "
+            + ", ".join(f"{names[i]} {ds[i]:.3f} m" for i in range(n) if ds[i] > 0) + "."] if per_point else []),
+        *(["Afastamentos diferentes entre os pontos: a linha resultante não é paralela (MTGIR 3.3.1 define PA1 com "
+           "afastamento constante entre as linhas). O enquadramento do código de posicionamento é decisão do RT e "
+           "deve ser justificado no relatório técnico."]
+          if per_point and len({round(v, 3) for v in ds if v > 0}) > 1 else []),
         "Altitude elipsoidal de cada V = média das altitudes dos vértices de referência dos segmentos que o definem (MTGIR 3.3). Se houver medição ou modelo de terreno, prefira esse valor.",
         "O enquadramento como PA1 ou PA2 é declaração do responsável técnico e deve constar do relatório técnico.",
     ]
@@ -697,8 +748,10 @@ def offset_polyline(
         "operation": "OFFSET_POLYLINE",
         "vertex_type": "V",
         "offset_m": d,
+        "offsets_m": ds if per_point else None,
         "side": side,
         "offset_sigma_m": od,
+        "offset_sigmas_m": od_list,
         "end_mode": end_mode,
         "offset_from_mark": mark_info,
         "anchor_start": names[0] if anchor_start else None,

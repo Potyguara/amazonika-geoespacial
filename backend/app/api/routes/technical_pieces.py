@@ -249,6 +249,9 @@ class OffsetPolylineInput(BaseModel):
     offset_sigma_m: float | None = None
     end_mode: str = "PERPENDICULAR"
     offset_from: str | None = None
+    # Afastamento medido em cada ponto da cadeia (mesma ordem de points) e seus σ.
+    offsets_m: list[float | None] | None = Field(default=None, max_length=200)
+    offset_sigmas_m: list[float | None] | None = Field(default=None, max_length=200)
     anchor_start: bool = False
     anchor_end: bool = False
     utm_zone: int | None = None
@@ -271,6 +274,8 @@ def calculate_offset_polyline(
             offset_sigma_m=payload.offset_sigma_m,
             end_mode=payload.end_mode,
             offset_from=payload.offset_from,
+            offsets_m=payload.offsets_m,
+            offset_sigmas_m=payload.offset_sigmas_m,
             anchor_start=payload.anchor_start,
             anchor_end=payload.anchor_end,
             utm_zone=payload.utm_zone,
