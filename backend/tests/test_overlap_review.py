@@ -1,0 +1,137 @@
+import unittest
+
+from shapely.geometry import Point, box
+
+from app.services.overlap_review import (
+    BLOCKS, INFO, SEVERE, UNVERIFIED, Feature, Layer, review_overlaps, role_for, vertex_tolerance_m,
+)
+
+# ~111 m por 0,001 grau perto do equador (Amapá).
+D = 0.001
+
+
+def parcel(number="1", x0=-51.0, y0=0.0, size=D, vertices=None):
+    geom = box(x0, y0, x0 + size, y0 + size)
+    return {"number": number, "geometry": geom.__geo_interface__, "vertices": vertices or []}
+
+
+def layer(role, *features, status="CONSULTADO", name=None):
+    return Layer(role=role, source_name=name or role, status=status, reference_date="2026-11-01",
+                 features=list(features))
+
+
+def full_bases(*extra):
+    """Todas as bases obrigatórias presentes e vazias, mais as camadas indicadas."""
+    roles = {l.role for l in extra}
+    base = [layer(r) for r in ("SIGEF_CERTIFIED", "GLEBA", "SPU", "SIGEF_VERTEX") if r not in roles]
+    return base + list(extra)
+
+
+def gleba_covering():
+    return Feature("G1", "Gleba Matapi", box(-51.01, -0.01, -50.99, 0.01))
+
+
+class OverlapReviewTests(unittest.TestCase):
+    def severities(self, result, category=None):
+        return [i["severity"] for i in result["items"] if category is None or i["category"] == category]
+
+    def test_clean_parcel_inside_gleba(self):
+        result = review_overlaps([parcel()], full_bases(layer("GLEBA", gleba_covering())))
+        self.assertEqual(result["status"], "SEM_PENDENCIAS")
+        self.assertFalse(result["blocks_final_ods"])
+        self.assertEqual(self.severities(result, "GLEBA"), [INFO])
+
+    def test_sigef_overlap_blocks(self):
+        neighbor = Feature("P-123", "Fazenda Vizinha", box(-51.0 + D / 2, 0.0, -51.0 + 2 * D, D))
+        result = review_overlaps([parcel()], full_bases(layer("SIGEF_CERTIFIED", neighbor),
+                                                        layer("GLEBA", gleba_covering())))
+        self.assertEqual(result["status"], "BLOQUEADO")
+        self.assertTrue(result["blocks_final_ods"])
+        item = [i for i in result["items"] if i["category"] == "SIGEF_CERTIFIED"][0]
+        self.assertEqual(item["severity"], BLOCKS)
+        self.assertAlmostEqual(item["overlap_percent"], 50.0, delta=0.5)
+        self.assertEqual(item["feature"]["id"], "P-123")
+
+    def test_sigef_neighbor_near_without_touching_is_info(self):
+        gap = 2 / 111320  # ~2 m
+        neighbor = Feature("P-9", "Vizinho", box(-51.0 + D + gap, 0.0, -51.0 + 2 * D, D))
+        result = review_overlaps([parcel()], full_bases(layer("SIGEF_CERTIFIED", neighbor),
+                                                        layer("GLEBA", gleba_covering())), near_m=3)
+        item = [i for i in result["items"] if i["category"] == "SIGEF_CERTIFIED"][0]
+        self.assertEqual(item["severity"], INFO)
+        self.assertAlmostEqual(item["distance_m"], 2.0, delta=0.1)
+        self.assertFalse(result["blocks_final_ods"])
+
+    def test_outside_and_partially_outside_gleba(self):
+        result = review_overlaps([parcel()], full_bases(layer("GLEBA", Feature("G2", "Longe", box(-50.5, 0.5, -50.4, 0.6)))))
+        self.assertEqual(self.severities(result, "GLEBA"), [SEVERE])
+        self.assertIn("fora de qualquer gleba", result["items"][0]["message"])
+        half = Feature("G3", "Gleba Metade", box(-51.01, -0.01, -51.0 + D / 2, 0.01))
+        result = review_overlaps([parcel()], full_bases(layer("GLEBA", half)))
+        item = [i for i in result["items"] if i["category"] == "GLEBA"][0]
+        self.assertEqual(item["severity"], SEVERE)
+        self.assertAlmostEqual(item["outside_m2"] / (item["outside_m2"] + item["inside_m2"]), 0.5, delta=0.01)
+        self.assertEqual(item["glebas"][0]["name"], "Gleba Metade")
+        self.assertEqual(result["status"], "COM_AVISOS")
+        self.assertFalse(result["blocks_final_ods"])
+
+    def test_two_glebas_listed(self):
+        a = Feature("GA", "Gleba A", box(-51.01, -0.01, -51.0 + D / 2, 0.01))
+        b = Feature("GB", "Gleba B", box(-51.0 + D / 2, -0.01, -50.99, 0.01))
+        result = review_overlaps([parcel()], full_bases(layer("GLEBA", a, b)))
+        messages = [i["message"] for i in result["items"] if i["category"] == "GLEBA"]
+        self.assertTrue(any("2 glebas" in m and "Gleba A" in m and "Gleba B" in m for m in messages))
+
+    def test_spu_severity_configurable(self):
+        spu = Feature("S1", "Terreno marginal", box(-51.0, 0.0, -51.0 + D / 4, D))
+        bases = full_bases(layer("SPU", spu), layer("GLEBA", gleba_covering()))
+        self.assertEqual(self.severities(review_overlaps([parcel()], bases), "SPU"), [SEVERE])
+        self.assertEqual(self.severities(review_overlaps([parcel()], bases, spu_severity=BLOCKS), "SPU"), [BLOCKS])
+
+    def test_vertex_same_code_within_and_beyond_tolerance(self):
+        x, y = -51.0, 0.0
+        one_m = 1 / 111320
+        verts = [
+            {"sigef_vertex_code": "ABCD-M-0001", "longitude": x, "latitude": y, "boundary_type": "LA1"},
+            {"sigef_vertex_code": "ABCD-M-0002", "longitude": x + D, "latitude": y, "boundary_type": "LA1"},
+            {"sigef_vertex_code": "ABCD-V-0003", "longitude": x + D, "latitude": y + D, "boundary_type": "LN1"},
+        ]
+        certified = layer("SIGEF_VERTEX",
+                          Feature("1", "ABCD-M-0001", Point(x, y), {"code": "ABCD-M-0001"}),
+                          Feature("2", "ABCD-M-0002", Point(x + D + one_m, y), {"code": "ABCD-M-0002"}),
+                          Feature("3", "ABCD-V-0003", Point(x + D + 5 * one_m, y + D), {"code": "ABCD-V-0003"}))
+        result = review_overlaps([parcel(vertices=verts)], full_bases(certified, layer("GLEBA", gleba_covering())))
+        by_vertex = {i["vertex"]: i for i in result["items"] if i["category"] == "VERTICE"}
+        self.assertEqual(by_vertex["ABCD-M-0001"]["severity"], INFO)
+        self.assertEqual(by_vertex["ABCD-M-0002"]["severity"], SEVERE)   # 1 m <= 1,5 m (LA)
+        self.assertEqual(by_vertex["ABCD-V-0003"]["severity"], SEVERE)   # 5 m <= 9 m (LN)
+        verts[1]["longitude"] = x + D - one_m  # agora 2 m > 1,5 m
+        result = review_overlaps([parcel(vertices=verts)], full_bases(certified, layer("GLEBA", gleba_covering())))
+        by_vertex = {i["vertex"]: i for i in result["items"] if i["category"] == "VERTICE"}
+        self.assertEqual(by_vertex["ABCD-M-0002"]["severity"], BLOCKS)
+        self.assertTrue(result["blocks_final_ods"])
+
+    def test_missing_or_failed_base_is_unverified_not_clean(self):
+        result = review_overlaps([parcel()], [layer("SIGEF_CERTIFIED", status="FALHOU")])
+        self.assertEqual(result["status"], "INCOMPLETO")
+        self.assertFalse(result["complete"])
+        self.assertGreaterEqual(result["counts"][UNVERIFIED], 4)
+
+    def test_lot_parcels_overlap_blocks(self):
+        result = review_overlaps([parcel("1"), parcel("2", x0=-51.0 + D / 2)],
+                                 full_bases(layer("GLEBA", gleba_covering())))
+        self.assertTrue(result["blocks_final_ods"])
+        self.assertEqual(self.severities(result, "LOTE"), [BLOCKS])
+
+    def test_roles_and_tolerances(self):
+        self.assertEqual(role_for("incra-sigef-particular", {}), "SIGEF_CERTIFIED")
+        self.assertEqual(role_for("glebas-federais-ap", {}), "GLEBA")
+        self.assertEqual(role_for("qualquer", {"overlap_role": "SPU"}), "SPU")
+        self.assertIsNone(role_for("iphan-sitios", {}))
+        self.assertAlmostEqual(vertex_tolerance_m("LA3"), 1.5)
+        self.assertAlmostEqual(vertex_tolerance_m("LN2"), 9.0)
+        self.assertAlmostEqual(vertex_tolerance_m("LN2", "Limite inacessível"), 22.5)
+
+
+if __name__ == "__main__":
+    unittest.main()

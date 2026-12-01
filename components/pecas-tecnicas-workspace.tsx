@@ -1097,6 +1097,16 @@ export function PecasTecnicasWorkspace({
     notice:string;signature:string;
   }|null>(null);
   const [sigefParcelBusy, setSigefParcelBusy] = useState(false);
+  type OverlapItem = { severity: "BLOQUEIA"|"AVISO_GRAVE"|"NAO_VERIFICADO"|"INFORMATIVO"; category: string;
+    message: string; parcel?: string; source?: string; reference_date?: string|null };
+  const [overlapReview, setOverlapReview] = useState<{
+    status: string; blocks_final_ods: boolean; complete: boolean;
+    counts: Record<string, number>; items: OverlapItem[];
+    layers: Array<{ source: string; role: string; status: string; reference_date: string|null; feature_count: number; message: string|null }>;
+    note: string; signature: string;
+  } | null>(null);
+  const [overlapBusy, setOverlapBusy] = useState(false);
+  const [overlapError, setOverlapError] = useState("");
   const [sigefValidatedSignature, setSigefValidatedSignature] = useState("");
   const [reviewedOdsBusy, setReviewedOdsBusy] = useState(false);
   const [workingOdsBusy,setWorkingOdsBusy] = useState(false);
@@ -1414,6 +1424,14 @@ export function PecasTecnicasWorkspace({
       setReviewedOdsError("Dados alterados: refaça a pré-validação SIGEF antes da exportação.");
       return;
     }
+    if (!overlapReview || overlapReview.signature !== sigefSignature()) {
+      setReviewedOdsError("Execute a análise de sobreposição da parcela atual antes da ODS final.");
+      return;
+    }
+    if (overlapReview.blocks_final_ods) {
+      setReviewedOdsError("ODS final bloqueada: resolva os itens que impedem o lançamento na análise de sobreposição.");
+      return;
+    }
     setReviewedOdsBusy(true);
     setReviewedOdsError("");
     setReviewedOdsNotice("");
@@ -1436,6 +1454,7 @@ export function PecasTecnicasWorkspace({
           parcels: current,
           piece_id: exportPieceId,
           neighbors: [],
+          uf: municipalityUF.toLowerCase(),
         }),
       }, "Gerando a ODS revisada");
       if (!response.ok) {
@@ -1451,6 +1470,35 @@ export function PecasTecnicasWorkspace({
       setReviewedOdsError(error instanceof Error ? error.message : "Falha no download ODS.");
     } finally {
       setReviewedOdsBusy(false);
+    }
+  };
+
+  const runOverlapReview = async () => {
+    let current:ReturnType<typeof parcelsForOds>;
+    try{current=parcelsForOds();}catch(e){setOverlapError(e instanceof Error?e.message:"Parcela inválida.");return;}
+    const signature=sigefSignature();
+    setOverlapBusy(true); setOverlapError(""); setOverlapReview(null);
+    try {
+      const response = await trackedFetch(`${getApiUrl()}/technical-pieces/sigef/overlap-review`, {
+        method: "POST", credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          uf: municipalityUF.toLowerCase(),
+          parcels: current.map(({number,name,vertices})=>{
+            const ring=vertices.map(v=>[v.longitude,v.latitude]);
+            return {number,name,geometry:{type:"Polygon",coordinates:[[...ring,ring[0]]]},
+              vertices:vertices.map(v=>({sigef_vertex_code:v.sigef_vertex_code,longitude:v.longitude,latitude:v.latitude,
+                boundary_type:v.boundary_type}))};
+          }),
+        }),
+      }, "Analisando sobreposições");
+      const payload = await response.json().catch(() => null);
+      if (!response.ok) throw new Error(typeof payload?.detail === "string" ? payload.detail : "A análise de sobreposição não foi concluída.");
+      setOverlapReview({...payload, signature});
+    } catch (error) {
+      setOverlapError(error instanceof Error ? error.message : "Falha na análise de sobreposição.");
+    } finally {
+      setOverlapBusy(false);
     }
   };
 
@@ -3763,7 +3811,36 @@ export function PecasTecnicasWorkspace({
                   </details>
                   <small>{pb1OdsAudit.notice}</small>
                 </div>}
-              <button type="button" className="pecas-primary" disabled={reviewedOdsBusy||sigefParcelReview?.status!=="PREVALIDATED"||sigefValidatedSignature!==sigefSignature()} onClick={()=>void downloadReviewedOds()}>{reviewedOdsBusy?"Gerando…":"Gerar ODS revisada"}</button>
+              <section aria-label="Análise de sobreposição" className="pecas-card" style={{display:"grid",gap:8}}>
+                <h4 style={{margin:0}}>Análise de sobreposição</h4>
+                <p style={{margin:0}}>Compara a parcela com as parcelas SIGEF certificadas, glebas, SPU, áreas protegidas, CAR
+                  e os vértices SIGEF já cadastrados ({municipalityUF}). O que <strong>impede o lançamento</strong> bloqueia a ODS final;
+                  os avisos não impedem, mas podem levar ao indeferimento da análise.</p>
+                <button type="button" className="pecas-secondary" disabled={overlapBusy} onClick={()=>void runOverlapReview()}>
+                  {overlapBusy?"Analisando…":"Analisar sobreposições"}</button>
+                {overlapError&&<p role="alert" className="pecas-warning">{overlapError}</p>}
+                {overlapReview&&overlapReview.signature!==sigefSignature()&&<p className="pecas-warning">A parcela mudou: analise de novo.</p>}
+                {overlapReview&&<div role="status" style={{display:"grid",gap:6}}>
+                  <strong>{({BLOQUEADO:"Há itens que impedem a ODS final",COM_AVISOS:"Sem impedimentos, com avisos graves",
+                    SEM_PENDENCIAS:"Sem sobreposições nas bases consultadas",INCOMPLETO:"Verificação incompleta: há bases não consultadas"} as Record<string,string>)[overlapReview.status]??overlapReview.status}</strong>
+                  {([["BLOQUEIA","Impede o lançamento","#8d4437"],["AVISO_GRAVE","Aviso grave (não impede, pode indeferir a análise)","#8a5a00"],
+                     ["NAO_VERIFICADO","Não verificado","#555"],["INFORMATIVO","Informativo","#2f5d50"]] as const).map(([level,label,color])=>{
+                    const rows=overlapReview.items.filter(i=>i.severity===level);
+                    if(!rows.length)return null;
+                    return <details key={level} open={level!=="INFORMATIVO"}>
+                      <summary style={{cursor:"pointer",fontWeight:600,color}}>{label} ({rows.length})</summary>
+                      <ul style={{margin:"4px 0",paddingLeft:18}}>{rows.map((i,k)=><li key={k} style={{color}}>{i.message}
+                        {i.source&&<small style={{color:"#666"}}> · {i.source}{i.reference_date?` (${i.reference_date})`:""}</small>}</li>)}</ul>
+                    </details>;
+                  })}
+                  <details><summary style={{cursor:"pointer"}}>Bases consultadas</summary>
+                    <div className="pecas-table-wrap"><table className="pecas-table"><thead><tr><th>Base</th><th>Situação</th><th>Data</th><th>Feições próximas</th></tr></thead>
+                    <tbody>{overlapReview.layers.map((l,k)=><tr key={k}><td>{l.source}</td><td>{l.status}{l.message?` — ${l.message}`:""}</td><td>{l.reference_date??"—"}</td><td>{l.feature_count}</td></tr>)}</tbody></table></div>
+                  </details>
+                  <small>{overlapReview.note}</small>
+                </div>}
+              </section>
+              <button type="button" className="pecas-primary" disabled={reviewedOdsBusy||sigefParcelReview?.status!=="PREVALIDATED"||sigefValidatedSignature!==sigefSignature()||!overlapReview||overlapReview.signature!==sigefSignature()||overlapReview.blocks_final_ods} onClick={()=>void downloadReviewedOds()}>{reviewedOdsBusy?"Gerando…":"Gerar ODS revisada"}</button>
               {reviewedOdsError&&<p role="alert" className="pecas-warning">{reviewedOdsError}</p>}
               {reviewedOdsNotice&&<p role="status">{reviewedOdsNotice}</p>}
             </section>
