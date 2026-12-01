@@ -89,6 +89,24 @@ class OverlapReviewTests(unittest.TestCase):
             self.assertEqual(self.severities(result, role), [BLOCKS])
             self.assertTrue(result["blocks_final_ods"])
 
+    def test_live_sigef_brasil_layer(self):
+        from app.services.overlap_review import Layer as L, _live_sigef_layer
+        feat = {"id": "sigef_geo.1", "geometry": box(-51.0, 0.0, -51.0 + D / 2, D).__geo_interface__,
+                "properties": {"status": "CERTIFICADA", "parcela_codigo": "abc", "nome_area": "FAZENDA X"}}
+        ok = _live_sigef_layer(L(role="SIGEF_CERTIFIED", source_name="SIGEF Brasil"), "ap",
+                               (-51.1, -0.1, -50.9, 0.1), True, fetch=lambda uf, b: [feat])
+        self.assertEqual(ok.status, "CONSULTADO")
+        result = review_overlaps([parcel()], full_bases(ok, layer("GLEBA", gleba_covering())))
+        self.assertTrue(result["blocks_final_ods"])
+        def down(uf, b):
+            raise OSError("timeout")
+        failed = _live_sigef_layer(L(role="SIGEF_CERTIFIED", source_name="SIGEF Brasil"), "ap",
+                                   (-51.1, -0.1, -50.9, 0.1), True, fetch=down)
+        self.assertEqual(failed.status, "FALHOU")
+        result = review_overlaps([parcel()], full_bases(failed, layer("GLEBA", gleba_covering())))
+        self.assertFalse(result["blocks_final_ods"])
+        self.assertIn(UNVERIFIED, self.severities(result, "BASE"))
+
     def test_spu_partial_warns_full_is_info(self):
         spu = Feature("S1", "Terreno marginal", box(-51.0, 0.0, -51.0 + D / 4, D))
         result = review_overlaps([parcel()], full_bases(layer("SPU", spu), layer("GLEBA", gleba_covering())))

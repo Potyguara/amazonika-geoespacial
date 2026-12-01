@@ -558,6 +558,34 @@ def _is_stale(source, version, role: str | None = None) -> bool:
     return reference is None or reference < date.today() - timedelta(days=int(days))
 
 
+SIGEF_BRASIL_SLUG = "incra-sigef-brasil"
+
+
+def _live_sigef_layer(layer: Layer, uf: str | None, bounds, on_demand: bool, fetch=None) -> Layer:
+    """SIGEF Brasil ao vivo; falha ou consulta incompleta vira "não verificado"."""
+    from datetime import date
+    if not on_demand:
+        layer.status, layer.message = "SEM_BASE", "consulta ao vivo desligada"
+        return layer
+    if fetch is None:
+        from app.services.sigef_geonode import fetch_bbox as fetch
+    try:
+        features = fetch(uf or "", bounds)
+    except Exception as exc:  # serviço do INCRA fora do ar não derruba a análise
+        layer.status, layer.message = "FALHOU", str(exc).splitlines()[0][:200] if str(exc) else type(exc).__name__
+        return layer
+    layer.reference_date = date.today().isoformat()
+    for item in features:
+        try:
+            geometry = shape(item["geometry"])
+        except Exception:
+            continue
+        properties = item.get("properties") or {}
+        name = properties.get("nome_area") or properties.get("parcela_codigo") or item["id"]
+        layer.features.append(Feature(id=item["id"], name=str(name), geometry=geometry, properties=properties))
+    return layer
+
+
 def load_layers(db, parcels: list[dict], *, uf: str | None, near_m: float = 3.0,
                 on_demand: bool = True) -> list[Layer]:
     """Monta as camadas com as feições próximas das parcelas, por papel da fonte."""
@@ -588,6 +616,11 @@ def load_layers(db, parcels: list[dict], *, uf: str | None, near_m: float = 3.0,
         if not source.is_active and role not in REQUIRED_ROLES:
             continue
         layer = Layer(role=role, source_name=source.name, slug=source.slug)
+        if source.slug == SIGEF_BRASIL_SLUG:
+            # Referência oficial: consulta ao vivo no GeoNode do INCRA, só em memória.
+            # A cópia vetorial antiga desta fonte nunca é usada.
+            layers.append(_live_sigef_layer(layer, uf, bounds, on_demand))
+            continue
         version = None
         try:
             if on_demand and ((metadata.get("wfs_on_demand") and uf) or metadata.get("arcgis_on_demand")):
