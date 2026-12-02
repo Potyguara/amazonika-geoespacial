@@ -471,7 +471,7 @@ function geoRings(g: GeoJsonArea | null | undefined): Array<Array<[number, numbe
 /** Desenho da sobreposição: parcela (verde), outra área (cinza), área sobreposta (vermelho) e vértices envolvidos. */
 function OverlapSketch({ item, parcels }: {
   item: { overlap_geometry?: GeoJsonArea | null; other_geometry?: GeoJsonArea | null; vertex_hints?: VertexHint[];
-    overlap_m2?: number; extent?: string };
+    overlap_m2?: number; extent?: string; other_certified?: boolean };
   parcels: Array<Array<{ code: string; lon: number; lat: number }>>;
 }) {
   const [whole, setWhole] = useState(false);
@@ -519,11 +519,13 @@ function OverlapSketch({ item, parcels }: {
       <thead><tr><th>Vértice</th><th>Situação</th><th>Até a divisa</th><th>Até o vértice vizinho</th><th>Tolerância</th><th>Como resolver</th></tr></thead>
       <tbody>{hints.map((h, k) => {
         const gnss = /^PG/.test(h.method) || (!h.method && /-[MP]-/.test(h.vertex));
-        const adopt = h.nearest_vertex_m != null && h.nearest_vertex_m <= h.tolerance_m;
+        const near = h.nearest_vertex_m != null && h.nearest_vertex_m <= h.tolerance_m;
+        const adopt = near && item.other_certified === true;
         const how = adopt
           ? `Vértice vizinho a ${h.nearest_vertex_m!.toLocaleString("pt-BR", { maximumFractionDigits: 2 })} m, dentro da tolerância: adotar o vértice e o código do vizinho (MTGIR 2.3.1), com aceite do RT.`
           : gnss
-            ? "Ponto medido em GNSS: não mover sem nova medição. Remeça ou, se o vizinho estiver errado, siga pelo pedido de cancelamento/retificação dele."
+            ? (near ? "Vértice vizinho dentro da tolerância, mas a outra parcela não é certificada: não adote o vértice dela. " : "")
+              + "Ponto medido em GNSS: não mover sem nova medição. Remeça ou, se o vizinho estiver errado, siga pelo pedido de cancelamento/retificação dele."
             : "Vértice calculado: ajuste o parâmetro do cálculo (afastamento, alinhamento) e recalcule.";
         return <tr key={k}><td>{h.vertex}</td><td>{h.inside ? "dentro da outra área" : "fora, perto da divisa"}</td>
           <td>{h.to_boundary_m.toLocaleString("pt-BR", { maximumFractionDigits: 2 })} m</td>
@@ -1208,7 +1210,7 @@ export function PecasTecnicasWorkspace({
   type OverlapItem = { severity: "BLOQUEIA"|"AVISO_GRAVE"|"NAO_VERIFICADO"|"INFORMATIVO"; category: string;
     message: string; parcel?: string; source?: string; reference_date?: string|null;
     extent?: "QUASE_TOTAL"|"GRANDE"|"PEQUENA"; overlap_m2?: number; overlap_percent?: number;
-    overlap_geometry?: GeoJsonArea|null; other_geometry?: GeoJsonArea|null; vertex_hints?: VertexHint[] };
+    overlap_geometry?: GeoJsonArea|null; other_geometry?: GeoJsonArea|null; vertex_hints?: VertexHint[]; other_certified?: boolean };
   const [overlapReview, setOverlapReview] = useState<{
     status: string; blocks_final_ods: boolean; complete: boolean;
     counts: Record<string, number>; items: OverlapItem[];
