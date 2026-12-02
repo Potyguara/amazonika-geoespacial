@@ -574,6 +574,8 @@ class SimulatedCorrectionInput(BaseModel):
     margin_m: float = Field(default=0.0, ge=0, le=5)
     other_certified: bool = False
     other_label: str = Field(default="", max_length=300)
+    # Código do vértice vizinho adotado (o SIGEF exige o mesmo código para a mesma coordenada).
+    adopted_codes: dict[str, str] = Field(default_factory=dict, max_length=200)
 
 
 class SimulatedSigefOdsInput(ReviewedSigefOdsInput):
@@ -595,6 +597,15 @@ def apply_overlap_correction(parcels: list[dict], correction: dict) -> tuple[lis
     if not result["valid"]:
         raise ValueError("A geometria corrigida ficou inválida (cruzamento); revise antes de simular.")
     moved = {m["vertex"]: m for m in result["vertices"]}
+    import re as _re
+    codes = {}
+    for own, code in (correction.get("adopted_codes") or {}).items():
+        code = str(code or "").strip().upper()
+        if not code or own not in moved or moved[own]["rule"] != "ADOTAR_VIZINHO":
+            continue
+        if not _re.fullmatch(r"[A-Z0-9]{3,6}-[MPV]-[A-Z0-9]{4,5}", code):
+            raise ValueError(f"Código do vértice vizinho inválido: {code}.")
+        codes[own] = code
     out = []
     for parcel in parcels:
         if parcel is not target[0]:
@@ -603,7 +614,13 @@ def apply_overlap_correction(parcels: list[dict], correction: dict) -> tuple[lis
         vertices = []
         for v in parcel.get("vertices") or []:
             m = moved.get(str(v.get("sigef_vertex_code") or v.get("name") or ""))
-            vertices.append({**v, "longitude": m["proposed"]["longitude"], "latitude": m["proposed"]["latitude"]} if m else v)
+            own = str(v.get("sigef_vertex_code") or v.get("name") or "")
+            if m:
+                v = {**v, "longitude": m["proposed"]["longitude"], "latitude": m["proposed"]["latitude"]}
+                if own in codes:
+                    v["sigef_vertex_code"] = codes[own]
+                    m["adopted_code"] = codes[own]
+            vertices.append(v)
         out.append({**parcel, "vertices": vertices})
     return out, result
 
@@ -637,7 +654,8 @@ def export_simulated_sigef_ods(
                "overlap_before_m2": result["overlap_before_m2"], "overlap_after_m2": result["overlap_after_m2"],
                "local_blockers": len(check["blockers"]),
                "vertices": [{"vertex": m["vertex"], "displacement_m": m["displacement_m"], "azimuth_deg": m["azimuth_deg"],
-                             "rule": m["rule"], "proposed": m["proposed"]} for m in result["vertices"]]}
+                             "rule": m["rule"], "proposed": m["proposed"], "adopted_code": m.get("adopted_code")}
+                            for m in result["vertices"]]}
     write_audit(db, action="SIGEF_ODS_SIMULADA", user_id=user.id, details=details,
                 entity_type="technical_piece" if payload.piece_id else None,
                 entity_id=str(payload.piece_id) if payload.piece_id else None)

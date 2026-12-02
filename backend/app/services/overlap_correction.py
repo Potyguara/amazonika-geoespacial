@@ -33,6 +33,69 @@ def _azimuth(dx: float, dy: float) -> float:
     return (math.degrees(math.atan2(dx, dy)) + 360) % 360
 
 
+def _line_intersection(p1, p2, p3, p4):
+    """Interseção das retas p1-p2 e p3-p4 (None se quase paralelas, < ~10°)."""
+    d1 = (p2[0] - p1[0], p2[1] - p1[1])
+    d2 = (p4[0] - p3[0], p4[1] - p3[1])
+    cross = d1[0] * d2[1] - d1[1] * d2[0]
+    n1, n2 = math.hypot(*d1), math.hypot(*d2)
+    if n1 < 1e-9 or n2 < 1e-9 or abs(cross) / (n1 * n2) < math.sin(math.radians(10)):
+        return None
+    t = ((p3[0] - p1[0]) * d2[1] - (p3[1] - p1[1]) * d2[0]) / cross
+    return (p1[0] + t * d1[0], p1[1] + t * d1[1])
+
+
+def _retreat_sides(coords, other, margin_m, rules, max_iter=12):
+    """Recua, paralelamente, os lados da parcela invadidos pela outra área até zerar a sobreposição."""
+    from shapely.geometry import LineString
+    coords = list(coords)
+    n = len(coords)
+    for _ in range(max_iter):
+        poly = Polygon(coords)
+        if not poly.is_valid:
+            break
+        inter = poly.intersection(other)
+        if inter.area <= 0.01:
+            break
+        pieces = [g for g in getattr(inter, "geoms", [inter]) if g.geom_type == "Polygon" and g.area > 0.01]
+        changed = False
+        for piece in sorted(pieces, key=lambda g: -g.area):
+            # Lado desta parcela que delimita a área sobreposta.
+            best, best_len = None, 0.0
+            for k in range(n):
+                a, b = coords[k], coords[(k + 1) % n]
+                seg = LineString([a, b])
+                shared = piece.exterior.intersection(seg.buffer(0.01)).length
+                if shared > best_len:
+                    best, best_len = k, shared
+            if best is None:
+                continue
+            a, b = coords[best], coords[(best + 1) % n]
+            ex, ey = b[0] - a[0], b[1] - a[1]
+            L = math.hypot(ex, ey)
+            if L < 1e-6:
+                continue
+            nx, ny = -ey / L, ex / L
+            mid = ((a[0] + b[0]) / 2, (a[1] + b[1]) / 2)
+            if not poly.contains(Point(mid[0] + nx * 0.01, mid[1] + ny * 0.01)):
+                nx, ny = -nx, -ny  # normal para dentro desta parcela
+            depth = max(((x - a[0]) * nx + (y - a[1]) * ny) for x, y in piece.exterior.coords)
+            d = depth + max(margin_m, 0.01)
+            a2 = (a[0] + nx * d, a[1] + ny * d)
+            b2 = (b[0] + nx * d, b[1] + ny * d)
+            ia, ib = (best - 1) % n, (best + 1) % n
+            prev, nxt = coords[ia], coords[(best + 2) % n]
+            new_a = _line_intersection(prev, a, a2, b2) or a2
+            new_b = _line_intersection(b, nxt, a2, b2) or b2
+            coords[best], coords[ib] = new_a, new_b
+            rules[best] = rules[ib] = "PROPRIO"
+            changed = True
+            break  # recalcula a sobreposição a cada lado recuado
+        if not changed:
+            break
+    return coords
+
+
 def propose_correction(vertices: list[dict], other_geometry: dict, *, strategy: str = "PROPRIO",
                        margin_m: float = 0.0, near_m: float = 0.5, other_certified: bool = False) -> dict:
     if strategy not in ("ADOTAR_VIZINHO", "PROPRIO"):
@@ -62,47 +125,60 @@ def propose_correction(vertices: list[dict], other_geometry: dict, *, strategy: 
     before = Polygon(xy)
     overlap_before = before.intersection(other).area
 
-    moved = []
     new_xy = list(xy)
+    rules: dict[int, str] = {}
+    meta: dict[int, dict] = {}
     for i, (code, lon, lat, btype, bdetail, method) in enumerate(pts):
         p = Point(xy[i])
         inside = other.contains(p)
         to_div = other.boundary.distance(p)
-        if not inside and to_div > near_m:
-            continue
         tol = vertex_tolerance_m(btype, bdetail)
         corner = min(corners, key=lambda c: (c[0] - p.x) ** 2 + (c[1] - p.y) ** 2) if corners else None
         corner_d = math.dist(corner, (p.x, p.y)) if corner else None
+        meta[i] = {"inside": inside, "tolerance_m": tol, "corner_d": corner_d}
+        if not inside and to_div > near_m:
+            continue
         if strategy == "ADOTAR_VIZINHO" and corner is not None and corner_d <= tol:
-            target, rule = corner, "ADOTAR_VIZINHO"
+            new_xy[i], rules[i] = corner, "ADOTAR_VIZINHO"
+            continue
+        if not inside and margin_m <= to_div:
+            continue  # já fora e com folga suficiente
+        q = nearest_points(p, other.boundary)[1]
+        dx, dy = q.x - p.x, q.y - p.y
+        length = math.hypot(dx, dy)
+        if length < 1e-6:
+            # Sobre a divisa: afasta para fora pela normal aproximada (do centroide da outra área).
+            cx, cy = other.centroid.x, other.centroid.y
+            length = math.hypot(p.x - cx, p.y - cy)
+            ux, uy = (p.x - cx) / length, (p.y - cy) / length
         else:
-            if not inside and margin_m <= to_div:
-                continue  # já fora e com folga suficiente
-            q = nearest_points(p, other.boundary)[1]
-            dx, dy = q.x - p.x, q.y - p.y
-            length = math.hypot(dx, dy)
-            if length < 1e-6:
-                # Sobre a divisa: afasta para fora pela normal aproximada (do centroide da outra área).
-                cx, cy = other.centroid.x, other.centroid.y
-                dx, dy, length = p.x - cx, p.y - cy, math.hypot(p.x - cx, p.y - cy)
-                ux, uy = dx / length, dy / length
-            else:
-                sign = 1.0 if inside else -1.0  # de dentro para a divisa; de fora, para longe dela
-                ux, uy = sign * dx / length, sign * dy / length
-            target = (q.x + ux * margin_m, q.y + uy * margin_m)
-            rule = "PROPRIO"
-        new_xy[i] = target
+            sign = 1.0 if inside else -1.0  # de dentro para a divisa; de fora, para longe dela
+            ux, uy = sign * dx / length, sign * dy / length
+        new_xy[i], rules[i] = (q.x + ux * margin_m, q.y + uy * margin_m), "PROPRIO"
+
+    if strategy == "PROPRIO":
+        # A divisa vizinha pode entrar na parcela ENTRE dois marcos (curva/vértice dela).
+        # Recua o lado inteiro, paralelo a si mesmo, até sair da outra área: os dois
+        # marcos deslizam sobre os lados vizinhos (que mantêm a direção).
+        new_xy = _retreat_sides(new_xy, other, margin_m, rules)
+
+    moved = []
+    for i, (code, lon, lat, btype, bdetail, method) in enumerate(pts):
+        target = new_xy[i]
+        ddx, ddy = target[0] - xy[i][0], target[1] - xy[i][1]
+        if math.hypot(ddx, ddy) < 1e-4:
+            continue
         dlon, dlat = inv.transform(*target)
-        ddx, ddy = target[0] - p.x, target[1] - p.y
+        m = meta[i]
         moved.append({
-            "vertex": code, "method": method, "rule": rule, "inside": inside,
-            "original": {"longitude": lon, "latitude": lat, "easting_m": round(p.x, 3), "northing_m": round(p.y, 3)},
+            "vertex": code, "method": method, "rule": rules.get(i, "PROPRIO"), "inside": m["inside"],
+            "original": {"longitude": lon, "latitude": lat, "easting_m": round(xy[i][0], 3), "northing_m": round(xy[i][1], 3)},
             "proposed": {"longitude": round(dlon, 9), "latitude": round(dlat, 9),
                          "easting_m": round(target[0], 3), "northing_m": round(target[1], 3)},
             "displacement_m": round(math.hypot(ddx, ddy), 3),
             "azimuth_deg": round(_azimuth(ddx, ddy), 4),
-            "tolerance_m": tol,
-            "neighbor_vertex_m": None if corner_d is None else round(corner_d, 3),
+            "tolerance_m": m["tolerance_m"],
+            "neighbor_vertex_m": None if m["corner_d"] is None else round(m["corner_d"], 3),
         })
     after = Polygon(new_xy)
     valid = after.is_valid

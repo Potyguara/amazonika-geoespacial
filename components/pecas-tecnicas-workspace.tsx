@@ -496,6 +496,7 @@ function OverlapCorrectionPanel({ item, vertices, onResult, simulationBody }: {
   simulationBody?: () => Record<string, unknown>;
 }) {
   const [simBusy, setSimBusy] = useState(false);
+  const [adoptedCodes, setAdoptedCodes] = useState<Record<string, string>>({});
   const [sim, setSim] = useState<{ ok: boolean; text: string } | null>(null);
   const [option, setOption] = useState<"CERTIFICADOS" | "NAO_CERTIFICADOS" | "PROPRIOS">(item.other_certified ? "CERTIFICADOS" : "PROPRIOS");
   const [margin, setMargin] = useState("0,10");
@@ -530,7 +531,8 @@ function OverlapCorrectionPanel({ item, vertices, onResult, simulationBody }: {
         body: JSON.stringify({ ...base, correction: {
           parcel_number: String(vertices[0]?.parcel_number ?? "1"), other_geometry: item.other_geometry,
           strategy: result.strategy, margin_m: result.margin_m, other_certified: Boolean(item.other_certified),
-          other_label: String(item.message ?? "").slice(0, 300) } }),
+          other_label: String(item.message ?? "").slice(0, 300),
+          adopted_codes: Object.fromEntries(Object.entries(adoptedCodes).filter(([, c]) => c.trim())) } }),
       });
       if (!res.ok) {
         const info = await res.json().catch(() => null);
@@ -575,10 +577,11 @@ function OverlapCorrectionPanel({ item, vertices, onResult, simulationBody }: {
         {busy ? "Calculando..." : "Corrigir sobreposição"}</button>
     </div>
     <small>{option === "PROPRIOS"
-      ? "Vértice próprio: cada vértice vai para o ponto mais próximo da divisa da outra área, mais o afastamento de segurança para fora dela."
+      ? "Vértices próprios: os seus marcos saem da outra área (até a divisa dela, mais o afastamento de segurança). Se a divisa vizinha entrar entre dois marcos, o lado inteiro recua paralelo até não sobrar sobreposição. Nenhum vértice da vizinha é adotado."
       : item.other_certified
         ? "A outra parcela é certificada: quando o vértice dela estiver dentro da tolerância, adote coordenadas e código dela com concordância em campo (MTGIR 2.3.1, responsabilidade solidária). Fora da tolerância, o sistema usa vértice próprio."
         : "A outra parcela é apenas georreferenciada: adote o vértice dela se concordar em campo; havendo divergência, use vértice próprio (MTGIR 2.3.1). Fora da tolerância, o sistema usa vértice próprio."}
+      {option !== "PROPRIOS" && " Ao adotar, o vértice precisa levar o código do vizinho (o SIGEF informa qual na simulação); com o código da sua parcela o SIGEF recusa."}
       {mismatch && <strong style={{ color: "#8d4437" }}> Atenção: a outra parcela {item.other_certified ? "é" : "não é"} certificada.</strong>}</small>
     {error && <small style={{ color: "#8d4437" }}>{error}</small>}
     {result && <>
@@ -587,7 +590,10 @@ function OverlapCorrectionPanel({ item, vertices, onResult, simulationBody }: {
         : <div className="pecas-table-wrap"><table className="pecas-table">
           <thead><tr><th>Vértice</th><th>Regra</th><th>Original E / N</th><th>Final E / N</th><th>Final latitude / longitude</th><th>Deslocamento</th><th>Azimute</th></tr></thead>
           <tbody>{result.vertices.map(v => <tr key={v.vertex}>
-            <td>{v.vertex}</td><td>{v.rule === "ADOTAR_VIZINHO" ? "Adotar vértice vizinho" : "Vértice próprio"}</td>
+            <td>{v.vertex}</td><td>{v.rule === "ADOTAR_VIZINHO" ? <>Adotar vértice vizinho
+              <input aria-label={"Código do vértice vizinho para " + v.vertex} placeholder="código do vizinho (ex.: CB7-M-9921)"
+                value={adoptedCodes[v.vertex] ?? ""} style={{ display: "block", width: 190, marginTop: 4 }}
+                onChange={e => setAdoptedCodes(old => ({ ...old, [v.vertex]: e.target.value.toUpperCase() }))} /></> : "Vértice próprio"}</td>
             <td>{fmtN(v.original.easting_m)}<br />{fmtN(v.original.northing_m)}</td>
             <td><strong>{fmtN(v.proposed.easting_m)}<br />{fmtN(v.proposed.northing_m)}</strong></td>
             <td>{dms(v.proposed.latitude, "N", "S")}<br />{dms(v.proposed.longitude, "E", "W")}</td>
