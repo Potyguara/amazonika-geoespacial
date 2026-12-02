@@ -350,6 +350,28 @@ def overlap_review_route(
         raise HTTPException(422, str(exc)) from exc
 
 
+class OverlapCorrectionInput(BaseModel):
+    vertices: list[dict] = Field(min_length=3, max_length=2000)
+    other_geometry: dict
+    strategy: Literal["ADOTAR_VIZINHO", "PROPRIO"] = "PROPRIO"
+    margin_m: float = Field(default=0.0, ge=0, le=5)
+    other_certified: bool = False
+
+
+@router.post("/sigef/overlap-correction")
+def overlap_correction_route(
+    payload: OverlapCorrectionInput,
+    user: User = Depends(get_current_user),
+):
+    """Proposta de novas coordenadas para eliminar sobreposição pequena (não altera a peça)."""
+    from app.services.overlap_correction import propose_correction
+    try:
+        return propose_correction(payload.vertices, payload.other_geometry, strategy=payload.strategy,
+                                  margin_m=payload.margin_m, other_certified=payload.other_certified)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
 class VerticalConversionInput(BaseModel):
     points: list[dict] = Field(default_factory=list, max_length=5000)
     model: str = "hgeoHNOR2020"

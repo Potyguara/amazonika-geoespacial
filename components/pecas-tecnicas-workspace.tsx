@@ -468,13 +468,112 @@ function geoRings(g: GeoJsonArea | null | undefined): Array<Array<[number, numbe
   return [];
 }
 
+type CorrectionPoint = { longitude: number; latitude: number; easting_m: number; northing_m: number };
+type OverlapCorrection = { utm_zone: number; hemisphere: string; strategy: string; margin_m: number;
+  vertices: Array<{ vertex: string; method: string; rule: string; inside: boolean; original: CorrectionPoint; proposed: CorrectionPoint;
+    displacement_m: number; azimuth_deg: number; tolerance_m: number; neighbor_vertex_m: number | null }>;
+  area_before_m2: number; area_after_m2: number | null; overlap_before_m2: number; overlap_after_m2: number | null;
+  valid: boolean; notes: string[]; applied_to_piece: boolean };
+
+const fmtN = (v: number, d = 3) => v.toLocaleString("pt-BR", { minimumFractionDigits: d, maximumFractionDigits: d });
+const dms = (deg: number, pos: string, neg: string) => {
+  const a = Math.abs(deg); const g = Math.floor(a); const m = Math.floor((a - g) * 60); const sec = ((a - g) * 60 - m) * 60;
+  return `${g}°${String(m).padStart(2, "0")}'${sec.toFixed(4).padStart(7, "0")}" ${deg < 0 ? neg : pos}`;
+};
+const azDms = (az: number) => { const g = Math.floor(az); const m = Math.floor((az - g) * 60); const sec = Math.round(((az - g) * 60 - m) * 60);
+  return `${g}°${String(m).padStart(2, "0")}'${String(sec).padStart(2, "0")}"`; };
+
+/** Corrigir sobreposição: propõe novas coordenadas para relocar marcos em campo (não altera a peça). */
+function OverlapCorrectionPanel({ item, vertices, onResult }: {
+  item: { other_geometry?: GeoJsonArea | null; other_certified?: boolean; message?: string };
+  vertices: Array<Record<string, unknown>>;
+  onResult: (r: OverlapCorrection | null) => void;
+}) {
+  const [option, setOption] = useState<"CERTIFICADOS" | "NAO_CERTIFICADOS" | "PROPRIOS">(item.other_certified ? "CERTIFICADOS" : "PROPRIOS");
+  const [margin, setMargin] = useState("0,10");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [result, setResult] = useState<OverlapCorrection | null>(null);
+  const adopt = option !== "PROPRIOS";
+  const mismatch = (option === "CERTIFICADOS" && !item.other_certified) || (option === "NAO_CERTIFICADOS" && item.other_certified);
+  const run = async () => {
+    setBusy(true); setError(""); setResult(null); onResult(null);
+    try {
+      const m = Number(margin.replace(",", "."));
+      if (!Number.isFinite(m) || m < 0 || m > 5) throw new Error("Informe o afastamento de segurança entre 0 e 5 m.");
+      const res = await fetch(`${getApiUrl()}/technical-pieces/sigef/overlap-correction`, {
+        method: "POST", credentials: "include", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ vertices, other_geometry: item.other_geometry, strategy: adopt ? "ADOTAR_VIZINHO" : "PROPRIO",
+          margin_m: m, other_certified: Boolean(item.other_certified) }),
+      });
+      const body = await res.json().catch(() => null);
+      if (!res.ok) throw new Error(typeof body?.detail === "string" ? body.detail : "Não foi possível calcular a correção.");
+      setResult(body); onResult(body);
+    } catch (e) { setError(e instanceof Error ? e.message : "Falha no cálculo."); }
+    finally { setBusy(false); }
+  };
+  const csv = () => {
+    if (!result) return;
+    const head = "vertice;regra;E_original;N_original;lat_original;lon_original;E_proposto;N_proposto;lat_proposta;lon_proposta;deslocamento_m;azimute";
+    const rows = result.vertices.map(v => [v.vertex, v.rule === "ADOTAR_VIZINHO" ? "adotar vertice vizinho" : "vertice proprio",
+      fmtN(v.original.easting_m), fmtN(v.original.northing_m), v.original.latitude.toFixed(9), v.original.longitude.toFixed(9),
+      fmtN(v.proposed.easting_m), fmtN(v.proposed.northing_m), v.proposed.latitude.toFixed(9), v.proposed.longitude.toFixed(9),
+      fmtN(v.displacement_m), azDms(v.azimuth_deg)].join(";"));
+    const text = [`# Proposta de relocação de marcos - UTM ${result.utm_zone}${result.hemisphere} SIRGAS 2000`,
+      `# ${item.message ?? ""}`.replace(/\s+/g, " "), "# A peça não foi alterada. Meça os novos pontos em campo antes de usá-los.", head, ...rows].join("\r\n");
+    downloadBlob(new Blob(["﻿" + text], { type: "text/csv;charset=utf-8" }), "correcao_sobreposicao.csv");
+  };
+  return <div style={{ display: "grid", gap: 8, padding: 10, border: "1px solid #e3c9a0", borderRadius: 8, background: "#fffaf0" }}>
+    <strong>Corrigir sobreposição</strong>
+    <small>O sistema afasta os vértices desta parcela que entram na outra área e mostra as coordenadas finais, para relocar os marcos em campo. A peça não é alterada.</small>
+    <div style={{ display: "flex", flexWrap: "wrap", gap: 12, alignItems: "end" }}>
+      <label style={{ display: "grid", gap: 4 }}>Como corrigir
+        <select value={option} onChange={e => { setOption(e.target.value as typeof option); setResult(null); onResult(null); }}>
+          <option value="CERTIFICADOS">Usar vértices certificados</option>
+          <option value="NAO_CERTIFICADOS">Usar vértices não certificados</option>
+          <option value="PROPRIOS">Utilizar vértices próprios</option>
+        </select></label>
+      <label style={{ display: "grid", gap: 4 }}>Afastamento de segurança da divisa (m)
+        <input inputMode="decimal" value={margin} onChange={e => setMargin(e.target.value)} style={{ width: 110 }} /></label>
+      <button type="button" className="pecas-primary" disabled={busy || !item.other_geometry || vertices.length < 3} onClick={run}>
+        {busy ? "Calculando..." : "Corrigir sobreposição"}</button>
+    </div>
+    <small>{option === "PROPRIOS"
+      ? "Vértice próprio: cada vértice vai para o ponto mais próximo da divisa da outra área, mais o afastamento de segurança para fora dela."
+      : item.other_certified
+        ? "A outra parcela é certificada: quando o vértice dela estiver dentro da tolerância, adote coordenadas e código dela com concordância em campo (MTGIR 2.3.1, responsabilidade solidária). Fora da tolerância, o sistema usa vértice próprio."
+        : "A outra parcela é apenas georreferenciada: adote o vértice dela se concordar em campo; havendo divergência, use vértice próprio (MTGIR 2.3.1). Fora da tolerância, o sistema usa vértice próprio."}
+      {mismatch && <strong style={{ color: "#8d4437" }}> Atenção: a outra parcela {item.other_certified ? "é" : "não é"} certificada.</strong>}</small>
+    {error && <small style={{ color: "#8d4437" }}>{error}</small>}
+    {result && <>
+      {result.vertices.length === 0
+        ? <small>Nenhum vértice desta parcela está dentro da outra área ou encostado na divisa dela. A sobreposição vem do traçado entre vértices: inclua um vértice intermediário.</small>
+        : <div className="pecas-table-wrap"><table className="pecas-table">
+          <thead><tr><th>Vértice</th><th>Regra</th><th>Original E / N</th><th>Final E / N</th><th>Final latitude / longitude</th><th>Deslocamento</th><th>Azimute</th></tr></thead>
+          <tbody>{result.vertices.map(v => <tr key={v.vertex}>
+            <td>{v.vertex}</td><td>{v.rule === "ADOTAR_VIZINHO" ? "Adotar vértice vizinho" : "Vértice próprio"}</td>
+            <td>{fmtN(v.original.easting_m)}<br />{fmtN(v.original.northing_m)}</td>
+            <td><strong>{fmtN(v.proposed.easting_m)}<br />{fmtN(v.proposed.northing_m)}</strong></td>
+            <td>{dms(v.proposed.latitude, "N", "S")}<br />{dms(v.proposed.longitude, "E", "W")}</td>
+            <td>{fmtN(v.displacement_m, 2)} m</td><td>{azDms(v.azimuth_deg)}</td></tr>)}</tbody></table></div>}
+      <small>UTM {result.utm_zone}{result.hemisphere}, SIRGAS 2000. Área: {fmtN(result.area_before_m2, 2)} m² → {result.area_after_m2 == null ? "—" : fmtN(result.area_after_m2, 2) + " m²"}.
+        Sobreposição: {fmtN(result.overlap_before_m2, 2)} m² → {result.overlap_after_m2 == null ? "—" : fmtN(result.overlap_after_m2, 2) + " m²"}.
+        No desenho, a linha laranja tracejada é a parcela proposta.</small>
+      <ul style={{ margin: 0, paddingLeft: 18 }}>{result.notes.map((n, k) => <li key={k}><small>{n}</small></li>)}</ul>
+      {result.vertices.length > 0 && <div><button type="button" className="pecas-secondary" onClick={csv}>Baixar lista para campo (CSV)</button></div>}
+    </>}
+  </div>;
+}
+
 /** Desenho da sobreposição: parcela (verde), outra área (cinza), área sobreposta (vermelho) e vértices envolvidos. */
-function OverlapSketch({ item, parcels }: {
+function OverlapSketch({ item, parcels, odsVertices = [] }: {
   item: { overlap_geometry?: GeoJsonArea | null; other_geometry?: GeoJsonArea | null; vertex_hints?: VertexHint[];
-    overlap_m2?: number; extent?: string; other_certified?: boolean };
+    overlap_m2?: number; extent?: string; other_certified?: boolean; message?: string };
   parcels: Array<Array<{ code: string; lon: number; lat: number }>>;
+  odsVertices?: Array<Array<Record<string, unknown>>>;
 }) {
   const [whole, setWhole] = useState(false);
+  const [correction, setCorrection] = useState<OverlapCorrection | null>(null);
   const overlap = geoRings(item.overlap_geometry);
   const other = geoRings(item.other_geometry);
   const hints = item.vertex_hints ?? [];
@@ -482,6 +581,14 @@ function OverlapSketch({ item, parcels }: {
     ? parcels.flat().map(v => [v.lon, v.lat] as [number, number])
     : [...overlap.flat(), ...hints.flatMap(h => [h.boundary_point, ...(h.nearest_vertex ? [h.nearest_vertex] : [])])];
   if (!focus.length) return null;
+  const hintCodes = new Set(hints.map(h => h.vertex));
+  const target = odsVertices.reduce<Array<Record<string, unknown>>>((best, pc) =>
+    pc.filter(v => hintCodes.has(String(v.sigef_vertex_code ?? ""))).length > best.filter(v => hintCodes.has(String(v.sigef_vertex_code ?? ""))).length ? pc : best,
+    odsVertices[0] ?? []);
+  const proposed = correction ? target.map(v => {
+    const m = correction.vertices.find(c => c.vertex === String(v.sigef_vertex_code ?? v.name ?? ""));
+    return [m ? m.proposed.longitude : Number(v.longitude), m ? m.proposed.latitude : Number(v.latitude)] as [number, number];
+  }) : [];
   const lat0 = focus.reduce((a, p) => a + p[1], 0) / focus.length;
   const kx = 111320 * Math.cos(lat0 * Math.PI / 180), ky = 110540;
   const xs = focus.map(p => p[0] * kx), ys = focus.map(p => p[1] * ky);
@@ -499,6 +606,11 @@ function OverlapSketch({ item, parcels }: {
       {other.map((r, k) => <path key={"o" + k} d={path(r)} fill="#e9e9e9" stroke="#777" strokeWidth={1.2} />)}
       {parcels.map((pc, k) => <path key={"p" + k} d={path(pc.map(v => [v.lon, v.lat] as [number, number]))} fill="#2f5d5022" stroke="#1d6b4f" strokeWidth={2} />)}
       {overlap.map((r, k) => <path key={"x" + k} d={path(r)} fill="#c0392b88" stroke="#a5281b" strokeWidth={1.5} />)}
+      {proposed.length >= 3 && <path d={path(proposed)} fill="none" stroke="#d9822b" strokeWidth={2} strokeDasharray="6 4" />}
+      {correction?.vertices.map((c, k) => <g key={"c" + k}>
+        <line x1={X(c.original.longitude)} y1={Y(c.original.latitude)} x2={X(c.proposed.longitude)} y2={Y(c.proposed.latitude)} stroke="#d9822b" strokeWidth={1.5} />
+        <rect x={X(c.proposed.longitude) - 4} y={Y(c.proposed.latitude) - 4} width={8} height={8} fill="#d9822b" />
+      </g>)}
       {hints.map((h, k) => { const v = parcels.flat().find(p => p.code === h.vertex); if (!v) return null;
         return <g key={"h" + k}>
           <line x1={X(v.lon)} y1={Y(v.lat)} x2={X(h.boundary_point[0])} y2={Y(h.boundary_point[1])} stroke="#a5281b" strokeDasharray="4 3" />
@@ -514,7 +626,7 @@ function OverlapSketch({ item, parcels }: {
     </svg>
     <label className="pecas-check"><input type="checkbox" checked={whole} onChange={e => setWhole(e.target.checked)} /> Mostrar a parcela inteira</label>
     <small>Verde: esta parcela. Cinza: a outra área. Vermelho: área sobreposta{item.overlap_m2 != null ? ` (${item.overlap_m2.toLocaleString("pt-BR", { maximumFractionDigits: 2 })} m²)` : ""}.
-      Linha tracejada: menor distância do vértice até a divisa da outra área.</small>
+      Linha tracejada vermelha: menor distância do vértice até a divisa da outra área.</small>
     {hints.length > 0 && <div className="pecas-table-wrap"><table className="pecas-table">
       <thead><tr><th>Vértice</th><th>Situação</th><th>Até a divisa</th><th>Até o vértice vizinho</th><th>Tolerância</th><th>Como resolver</th></tr></thead>
       <tbody>{hints.map((h, k) => {
@@ -537,6 +649,7 @@ function OverlapSketch({ item, parcels }: {
           <td>{h.tolerance_m.toLocaleString("pt-BR", { maximumFractionDigits: 2 })} m</td>
           <td style={{ whiteSpace: "normal", minWidth: 220 }}>{how}</td></tr>;
       })}</tbody></table></div>}
+    {item.other_geometry && target.length >= 3 && <OverlapCorrectionPanel item={item} vertices={target} onResult={setCorrection} />}
   </div>;
 }
 
@@ -2995,7 +3108,8 @@ export function PecasTecnicasWorkspace({
                         {i.source&&<small style={{color:"#666"}}> · {i.source}{i.reference_date?` (${i.reference_date})`:""}</small>}
                         {i.overlap_geometry&&<button type="button" className="pecas-secondary" style={{marginLeft:8,padding:"2px 8px"}}
                           onClick={()=>setSketchItem(sketchItem===idx?-1:idx)}>{sketchItem===idx?"Fechar desenho":"Ver no desenho"}</button>}
-                        {sketchItem===idx&&i.overlap_geometry&&<OverlapSketch item={i} parcels={(()=>{try{return parcelsForOds().map(pc=>pc.vertices.map(v=>({code:String(v.sigef_vertex_code||""),lon:Number(v.longitude),lat:Number(v.latitude)})));}catch{return [];}})()}/>}
+                        {sketchItem===idx&&i.overlap_geometry&&<OverlapSketch item={i} parcels={(()=>{try{return parcelsForOds().map(pc=>pc.vertices.map(v=>({code:String(v.sigef_vertex_code||""),lon:Number(v.longitude),lat:Number(v.latitude)})));}catch{return [];}})()}
+                          odsVertices={(()=>{try{return parcelsForOds().map(pc=>pc.vertices.map(v=>({sigef_vertex_code:v.sigef_vertex_code,name:v.name,longitude:v.longitude,latitude:v.latitude,boundary_type:v.boundary_type,sigef_method:v.sigef_method})));}catch{return [];}})()}/>}
                       </li>;})}</ul>
                     </details>;
                   })}
