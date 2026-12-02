@@ -497,7 +497,7 @@ def review_overlaps(parcels: list[dict], layers: Iterable[Layer], *,
                         other_percent=round(other_pct, 4), overlap_geometry=_overlap_geojson(intersection),
                         other_geometry=_overlap_geojson(feature.geometry) if extent == "PEQUENA" else None,
                         vertex_hints=vertex_hints(parcel, feature.geometry, near_m=max(near_m, 3.0)) if extent == "PEQUENA" else [],
-                        # Adotar vértice do vizinho só vale para parcela certificada (MTGIR 2.3.1).
+                        # MTGIR 2.3.1 trata diferente parcela certificada e apenas georreferenciada.
                         other_certified=bool(role in ("SIGEF_CERTIFIED", "SNCI_CERTIFIED") and is_certified(feature)),
                         **common))
                 elif role in ("SIGEF_CERTIFIED", "SNCI_CERTIFIED") and near_m > 0:

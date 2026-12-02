@@ -520,12 +520,16 @@ function OverlapSketch({ item, parcels }: {
       <tbody>{hints.map((h, k) => {
         const gnss = /^PG/.test(h.method) || (!h.method && /-[MP]-/.test(h.vertex));
         const near = h.nearest_vertex_m != null && h.nearest_vertex_m <= h.tolerance_m;
-        const adopt = near && item.other_certified === true;
-        const how = adopt
-          ? `Vértice vizinho a ${h.nearest_vertex_m!.toLocaleString("pt-BR", { maximumFractionDigits: 2 })} m, dentro da tolerância: adotar o vértice e o código do vizinho (MTGIR 2.3.1), com aceite do RT.`
+        const dist = h.nearest_vertex_m == null ? "" : h.nearest_vertex_m.toLocaleString("pt-BR", { maximumFractionDigits: 2 });
+        // MTGIR 2.3.1: certificada → concordância permite adotar (responsabilidade solidária); divergência acima
+        // da tolerância leva ao cancelamento dela. Apenas georreferenciada → adota se concordar no campo;
+        // havendo divergência, pode usar vértice próprio.
+        const how = near && item.other_certified
+          ? `Vértice da parcela certificada a ${dist} m, dentro da tolerância: confira no campo e, havendo concordância, adote coordenadas e código dela (MTGIR 2.3.1; responsabilidade solidária).`
+          : near
+            ? `Vértice da outra parcela (apenas georreferenciada) a ${dist} m: confira no campo marcos, cercas ou muros. Havendo concordância, adote coordenadas e código dela; havendo divergência, pode manter vértice próprio (MTGIR 2.3.1).`
           : gnss
-            ? (near ? "Vértice vizinho dentro da tolerância, mas a outra parcela não é certificada: não adote o vértice dela. " : "")
-              + "Ponto medido em GNSS: não mover sem nova medição. Remeça ou, se o vizinho estiver errado, siga pelo pedido de cancelamento/retificação dele."
+            ? "Ponto medido em GNSS e sem vértice vizinho dentro da tolerância: não mover sem nova medição. Confira no campo; se a divisa da outra parcela estiver errada, siga pelo pedido de cancelamento ou retificação dela."
             : "Vértice calculado: ajuste o parâmetro do cálculo (afastamento, alinhamento) e recalcule.";
         return <tr key={k}><td>{h.vertex}</td><td>{h.inside ? "dentro da outra área" : "fora, perto da divisa"}</td>
           <td>{h.to_boundary_m.toLocaleString("pt-BR", { maximumFractionDigits: 2 })} m</td>
