@@ -484,11 +484,14 @@ const azDms = (az: number) => { const g = Math.floor(az); const m = Math.floor((
   return `${g}°${String(m).padStart(2, "0")}'${String(sec).padStart(2, "0")}"`; };
 
 /** Corrigir sobreposição: propõe novas coordenadas para relocar marcos em campo (não altera a peça). */
-function OverlapCorrectionPanel({ item, vertices, onResult }: {
+function OverlapCorrectionPanel({ item, vertices, onResult, simulationBody }: {
   item: { other_geometry?: GeoJsonArea | null; other_certified?: boolean; message?: string };
   vertices: Array<Record<string, unknown>>;
   onResult: (r: OverlapCorrection | null) => void;
+  simulationBody?: () => Record<string, unknown>;
 }) {
+  const [simBusy, setSimBusy] = useState(false);
+  const [sim, setSim] = useState<{ ok: boolean; text: string } | null>(null);
   const [option, setOption] = useState<"CERTIFICADOS" | "NAO_CERTIFICADOS" | "PROPRIOS">(item.other_certified ? "CERTIFICADOS" : "PROPRIOS");
   const [margin, setMargin] = useState("0,10");
   const [busy, setBusy] = useState(false);
@@ -497,7 +500,7 @@ function OverlapCorrectionPanel({ item, vertices, onResult }: {
   const adopt = option !== "PROPRIOS";
   const mismatch = (option === "CERTIFICADOS" && !item.other_certified) || (option === "NAO_CERTIFICADOS" && item.other_certified);
   const run = async () => {
-    setBusy(true); setError(""); setResult(null); onResult(null);
+    setBusy(true); setError(""); setResult(null); onResult(null); setSim(null);
     try {
       const m = Number(margin.replace(",", "."));
       if (!Number.isFinite(m) || m < 0 || m > 5) throw new Error("Informe o afastamento de segurança entre 0 e 5 m.");
@@ -511,6 +514,34 @@ function OverlapCorrectionPanel({ item, vertices, onResult }: {
       setResult(body); onResult(body);
     } catch (e) { setError(e instanceof Error ? e.message : "Falha no cálculo."); }
     finally { setBusy(false); }
+  };
+  const simulate = async () => {
+    if (!result || !simulationBody) return;
+    setSimBusy(true); setSim(null);
+    try {
+      const base = simulationBody();
+      const res = await fetch(`${getApiUrl()}/technical-pieces/sigef/simulated-ods`, {
+        method: "POST", credentials: "include", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ...base, correction: {
+          parcel_number: String(vertices[0]?.parcel_number ?? "1"), other_geometry: item.other_geometry,
+          strategy: result.strategy, margin_m: result.margin_m, other_certified: Boolean(item.other_certified),
+          other_label: String(item.message ?? "").slice(0, 300) } }),
+      });
+      if (!res.ok) {
+        const info = await res.json().catch(() => null);
+        throw new Error(typeof info?.detail === "string" ? info.detail : "Não foi possível gerar a ODS simulada (HTTP " + res.status + ").");
+      }
+      const blockers = Number(res.headers.get("X-Local-Blockers") ?? "0");
+      const detail = decodeURIComponent(res.headers.get("X-Local-Blockers-Detail") ?? "");
+      const unverified = decodeURIComponent(res.headers.get("X-Sigef-Unverified") ?? "");
+      downloadBlob(await res.blob(), "SIMULACAO_CORRECAO_SOBREPOSICAO_NAO_CERTIFICAR.ods");
+      setSim(blockers > 0
+        ? { ok: false, text: `ODS simulada baixada, mas a análise local ainda encontra ${blockers} bloqueio(s) com as coordenadas corrigidas: ${detail}` }
+        : { ok: true, text: "ODS simulada baixada. A análise local com as coordenadas corrigidas não encontrou bloqueio"
+            + (unverified ? ` (atenção: ${unverified}).` : ".")
+            + " Agora valide a planilha no SIGEF, sem protocolar requerimento, para confirmar." });
+    } catch (e) { setSim({ ok: false, text: e instanceof Error ? e.message : "Falha na ODS simulada." }); }
+    finally { setSimBusy(false); }
   };
   const csv = () => {
     if (!result) return;
@@ -560,17 +591,25 @@ function OverlapCorrectionPanel({ item, vertices, onResult }: {
         Sobreposição: {fmtN(result.overlap_before_m2, 2)} m² → {result.overlap_after_m2 == null ? "—" : fmtN(result.overlap_after_m2, 2) + " m²"}.
         No desenho, a linha laranja tracejada é a parcela proposta.</small>
       <ul style={{ margin: 0, paddingLeft: 18 }}>{result.notes.map((n, k) => <li key={k}><small>{n}</small></li>)}</ul>
-      {result.vertices.length > 0 && <div><button type="button" className="pecas-secondary" onClick={csv}>Baixar lista para campo (CSV)</button></div>}
+      {result.vertices.length > 0 && <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+        <button type="button" className="pecas-secondary" onClick={csv}>Baixar lista para campo (CSV)</button>
+        {simulationBody && <button type="button" className="pecas-secondary" disabled={simBusy || !result.valid} onClick={simulate}>
+          {simBusy ? "Gerando..." : "Gerar ODS simulada com as coordenadas corrigidas"}</button>}
+      </div>}
+      {result.vertices.length > 0 && simulationBody && <small>A ODS simulada é a planilha da peça com só esses vértices deslocados, montada e conferida pelo servidor.
+        Use-a para validar no SIGEF se a sobreposição some. Não protocole com ela: depois de relocar os marcos, meça de novo e gere a ODS final com a nova medição.</small>}
+      {sim && <small style={{ color: sim.ok ? "#1d6b4f" : "#8d4437", fontWeight: 600 }}>{sim.text}</small>}
     </>}
   </div>;
 }
 
 /** Desenho da sobreposição: parcela (verde), outra área (cinza), área sobreposta (vermelho) e vértices envolvidos. */
-function OverlapSketch({ item, parcels, odsVertices = [] }: {
+function OverlapSketch({ item, parcels, odsVertices = [], simulationBody }: {
   item: { overlap_geometry?: GeoJsonArea | null; other_geometry?: GeoJsonArea | null; vertex_hints?: VertexHint[];
     overlap_m2?: number; extent?: string; other_certified?: boolean; message?: string };
   parcels: Array<Array<{ code: string; lon: number; lat: number }>>;
   odsVertices?: Array<Array<Record<string, unknown>>>;
+  simulationBody?: () => Record<string, unknown>;
 }) {
   const [whole, setWhole] = useState(false);
   const [correction, setCorrection] = useState<OverlapCorrection | null>(null);
@@ -649,7 +688,7 @@ function OverlapSketch({ item, parcels, odsVertices = [] }: {
           <td>{h.tolerance_m.toLocaleString("pt-BR", { maximumFractionDigits: 2 })} m</td>
           <td style={{ whiteSpace: "normal", minWidth: 220 }}>{how}</td></tr>;
       })}</tbody></table></div>}
-    {item.other_geometry && target.length >= 3 && <OverlapCorrectionPanel item={item} vertices={target} onResult={setCorrection} />}
+    {item.other_geometry && target.length >= 3 && <OverlapCorrectionPanel item={item} vertices={target} onResult={setCorrection} simulationBody={simulationBody} />}
   </div>;
 }
 
@@ -3109,7 +3148,10 @@ export function PecasTecnicasWorkspace({
                         {i.overlap_geometry&&<button type="button" className="pecas-secondary" style={{marginLeft:8,padding:"2px 8px"}}
                           onClick={()=>setSketchItem(sketchItem===idx?-1:idx)}>{sketchItem===idx?"Fechar desenho":"Ver no desenho"}</button>}
                         {sketchItem===idx&&i.overlap_geometry&&<OverlapSketch item={i} parcels={(()=>{try{return parcelsForOds().map(pc=>pc.vertices.map(v=>({code:String(v.sigef_vertex_code||""),lon:Number(v.longitude),lat:Number(v.latitude)})));}catch{return [];}})()}
-                          odsVertices={(()=>{try{return parcelsForOds().map(pc=>pc.vertices.map(v=>({sigef_vertex_code:v.sigef_vertex_code,name:v.name,longitude:v.longitude,latitude:v.latitude,boundary_type:v.boundary_type,sigef_method:v.sigef_method})));}catch{return [];}})()}/>}
+                          odsVertices={(()=>{try{return parcelsForOds().map(pc=>pc.vertices.map(v=>({sigef_vertex_code:v.sigef_vertex_code,name:v.name,longitude:v.longitude,latitude:v.latitude,boundary_type:v.boundary_type,sigef_method:v.sigef_method,parcel_number:pc.number})));}catch{return [];}})()}
+                          simulationBody={()=>({identification:makeSigefIdentity(),parcels:parcelsForOds(),piece_id:loadedPieceId||undefined,neighbors:[],
+                            uf:municipalityUF.toLowerCase(),replaced_parcel_ids:overlapReview.replaced,replaced_justification:overlapReview.justification,
+                            replaced_kind:overlapReview.kind,sigef_unverified_justification:sigefUnverifiedJustification.trim()})}/>}
                       </li>;})}</ul>
                     </details>;
                   })}

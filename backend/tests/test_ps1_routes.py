@@ -75,3 +75,40 @@ class PS1RouteTests(unittest.TestCase):
                 routes.finalize_ps1(self.piece.id,self.input,self.request,self.db,self.user)
         self.assertEqual(ctx.exception.status_code,422)
         self.db.commit.assert_not_called()
+
+
+class SimulatedOdsRouteTest(unittest.TestCase):
+    def test_ods_simulada_usa_coordenadas_recalculadas_no_servidor(self):
+        user = SimpleNamespace(id=uuid4(), professional_profile_json={"crea": "TESTE", "art": "TESTE"})
+        case = payload()
+        # Vizinha a leste: TEST-M-0002 (-51.39, 0.39) fica ~5 m dentro dela.
+        e = 5 / 111320
+        other = {"type": "Polygon", "coordinates": [[[-51.39 - e, 0.385], [-51.38, 0.385], [-51.38, 0.395],
+                                                     [-51.39 - e, 0.395], [-51.39 - e, 0.385]]]}
+        case["correction"] = {"parcel_number": "1", "other_geometry": other, "strategy": "PROPRIO", "margin_m": 0.1}
+        db = MagicMock()
+        with patch.object(routes, "write_audit") as audit, \
+             patch("app.services.overlap_review.final_ods_check", return_value={"blockers": [], "sigef_unverified": None}):
+            res = routes.export_simulated_sigef_ods(routes.SimulatedSigefOdsInput(**case), db, user)
+        self.assertEqual(res.headers["X-Sigef-Validation"], "SIMULACAO_CORRECAO")
+        self.assertIn("SIMULACAO", res.headers["Content-Disposition"])
+        self.assertEqual(res.headers["X-Local-Blockers"], "0")
+        details = audit.call_args.kwargs["details"]
+        self.assertEqual(audit.call_args.kwargs["action"], "SIGEF_ODS_SIMULADA")
+        moved = {m["vertex"]: m for m in details["vertices"]}
+        self.assertIn("TEST-M-0002", moved)
+        self.assertAlmostEqual(moved["TEST-M-0002"]["displacement_m"], 5.1, delta=0.1)
+        parsed = parse_sigef_ods(res.body)
+        feat = parsed["features"][0]
+        i = feat["properties"]["vertexNames"].index("TEST-M-0002")
+        lon = feat["geometry"]["coordinates"][0][i][0]
+        self.assertLess(lon, -51.39 - e)  # a ODS traz a coordenada deslocada, fora da vizinha
+
+    def test_ods_simulada_sem_vertice_a_deslocar(self):
+        user = SimpleNamespace(id=uuid4(), professional_profile_json={})
+        case = payload()
+        far = {"type": "Polygon", "coordinates": [[[-50, 1], [-49.9, 1], [-49.9, 1.1], [-50, 1.1], [-50, 1]]]}
+        case["correction"] = {"parcel_number": "1", "other_geometry": far}
+        with self.assertRaises(HTTPException) as ctx:
+            routes.export_simulated_sigef_ods(routes.SimulatedSigefOdsInput(**case), MagicMock(), user)
+        self.assertEqual(ctx.exception.status_code, 422)

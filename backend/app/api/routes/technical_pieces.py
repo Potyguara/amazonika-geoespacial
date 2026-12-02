@@ -567,6 +567,98 @@ def export_reviewed_sigef_ods(
     )
 
 
+class SimulatedCorrectionInput(BaseModel):
+    parcel_number: str = Field(min_length=1, max_length=20)
+    other_geometry: dict
+    strategy: Literal["ADOTAR_VIZINHO", "PROPRIO"] = "PROPRIO"
+    margin_m: float = Field(default=0.0, ge=0, le=5)
+    other_certified: bool = False
+    other_label: str = Field(default="", max_length=300)
+
+
+class SimulatedSigefOdsInput(ReviewedSigefOdsInput):
+    correction: SimulatedCorrectionInput
+
+
+def apply_overlap_correction(parcels: list[dict], correction: dict) -> tuple[list[dict], dict]:
+    """Recalcula a correção no servidor e devolve as parcelas com as coordenadas propostas."""
+    from app.services.overlap_correction import propose_correction
+    target = [p for p in parcels if str(p.get("number")) == str(correction["parcel_number"])]
+    if len(target) != 1:
+        raise ValueError("Parcela da correção não encontrada.")
+    result = propose_correction(target[0].get("vertices") or [], correction["other_geometry"],
+                                strategy=correction.get("strategy", "PROPRIO"),
+                                margin_m=float(correction.get("margin_m") or 0),
+                                other_certified=bool(correction.get("other_certified")))
+    if not result["vertices"]:
+        raise ValueError("Nenhum vértice a deslocar: a simulação seria igual à ODS atual.")
+    if not result["valid"]:
+        raise ValueError("A geometria corrigida ficou inválida (cruzamento); revise antes de simular.")
+    moved = {m["vertex"]: m for m in result["vertices"]}
+    out = []
+    for parcel in parcels:
+        if parcel is not target[0]:
+            out.append(parcel)
+            continue
+        vertices = []
+        for v in parcel.get("vertices") or []:
+            m = moved.get(str(v.get("sigef_vertex_code") or v.get("name") or ""))
+            vertices.append({**v, "longitude": m["proposed"]["longitude"], "latitude": m["proposed"]["latitude"]} if m else v)
+        out.append({**parcel, "vertices": vertices})
+    return out, result
+
+
+@router.post("/sigef/simulated-ods")
+def export_simulated_sigef_ods(
+    payload: SimulatedSigefOdsInput,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """ODS simulada com os vértices deslocados pelo "Corrigir sobreposição".
+
+    Serve para o credenciado validar no SIGEF se a sobreposição deixa de existir.
+    Não é a ODS da peça: os marcos precisam ser relocados e medidos de novo em campo.
+    """
+    from urllib.parse import quote
+    from app.services.overlap_review import final_ods_check
+    body = payload.model_dump()
+    try:
+        corrected, result = apply_overlap_correction(body["parcels"], body["correction"])
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    body["parcels"] = corrected
+    check = final_ods_check(db, corrected, uf=payload.uf, replaced_parcel_ids=payload.replaced_parcel_ids)
+    try:
+        data = build_reviewed_sigef_ods(body)
+    except ValueError as exc:
+        raise HTTPException(422, "Simulação: " + str(exc)) from exc
+    details = {"parcel_number": payload.correction.parcel_number, "other": payload.correction.other_label,
+               "strategy": result["strategy"], "margin_m": result["margin_m"],
+               "overlap_before_m2": result["overlap_before_m2"], "overlap_after_m2": result["overlap_after_m2"],
+               "local_blockers": len(check["blockers"]),
+               "vertices": [{"vertex": m["vertex"], "displacement_m": m["displacement_m"], "azimuth_deg": m["azimuth_deg"],
+                             "rule": m["rule"], "proposed": m["proposed"]} for m in result["vertices"]]}
+    write_audit(db, action="SIGEF_ODS_SIMULADA", user_id=user.id, details=details,
+                entity_type="technical_piece" if payload.piece_id else None,
+                entity_id=str(payload.piece_id) if payload.piece_id else None)
+    db.commit()
+    blockers = check["blockers"]
+    return Response(
+        content=data,
+        media_type="application/vnd.oasis.opendocument.spreadsheet",
+        headers={
+            "Content-Disposition": 'attachment; filename="SIMULACAO_CORRECAO_SOBREPOSICAO_NAO_CERTIFICAR.ods"',
+            "Cache-Control": "no-store",
+            "X-Sigef-Validation": "SIMULACAO_CORRECAO",
+            "X-Overlap-After-M2": "" if result["overlap_after_m2"] is None else str(result["overlap_after_m2"]),
+            "X-Local-Blockers": str(len(blockers)),
+            "X-Local-Blockers-Detail": quote(" ".join(blockers[:3])[:600]),
+            "X-Sigef-Unverified": quote(check["sigef_unverified"] or ""),
+            "Access-Control-Expose-Headers": "X-Overlap-After-M2, X-Local-Blockers, X-Local-Blockers-Detail, X-Sigef-Unverified",
+        },
+    )
+
+
 @router.post("/import-sigef-ods")
 def import_sigef_ods(
     file: UploadFile = File(...),
