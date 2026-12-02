@@ -6757,3 +6757,7 @@ button[data-busy="true"]::after {
 @keyframes app-fade { from { opacity: 0; } }
 @keyframes app-pop { from { opacity: 0; transform: translateY(8px) scale(.98); } }
 .app-spinner { display: inline-block; width: 16px; height: 16px; border-radius: 50%; border: 2px solid #0b7a55; border-right-color: transparent; animation: app-spin .7s linear infinite; vertical-align: -3px; margin-right: 8px; }
+
+/* Áreas e vértices: tabela de vértices em largura total; situação abaixo. */
+.pecas-workspace .geo96-content > .pecas-main .pecas-data-layout.pecas-layout-wide,
+.pecas-data-layout.pecas-layout-wide { grid-template-columns: minmax(0, 1fr); }

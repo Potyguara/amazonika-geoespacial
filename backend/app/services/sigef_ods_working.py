@@ -14,7 +14,7 @@ from zipfile import ZipFile, ZipInfo, ZIP_STORED, ZIP_DEFLATED
 from app.services.sigef_ods import (
     TABLE, OFFICE, TEXT, _sheet, _template_path,
     _expand_row_cells, _set_identification_value,
-    _set_number, _set_string, _decimal_to_dms,
+    _set_number, _set_string, _decimal_to_dms, serialize_ods_content,
 )
 
 
@@ -162,7 +162,8 @@ def build_working_sigef_ods(payload: dict) -> bytes:
     if not path.is_file():
         raise ValueError("Modelo SIGEF ODS não disponível.")
     with ZipFile(path) as original:
-        root = ET.fromstring(original.read("content.xml"))
+        original_xml = original.read("content.xml")
+        root = ET.fromstring(original_xml)
         _write_identification_draft(_sheet(root, "identificacao"), identity)
         first = _sheet(root, "perimetro_1")
         parent = next((part for part in root.iter() if first in list(part)), None)
@@ -180,7 +181,7 @@ def build_working_sigef_ods(payload: dict) -> bytes:
             _write_draft_perimeter(current, parcel, index + 1)
         _add_disclaimer_sheet(root)
         _add_pb1_preliminary_sheet(root, payload.get("preliminary_height_rows") or [])
-        content = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+        content = serialize_ods_content(root, original_xml)
         result = BytesIO()
         with ZipFile(result, "w") as target:
             for entry in original.infolist():

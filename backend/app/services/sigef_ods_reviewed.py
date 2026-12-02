@@ -15,7 +15,7 @@ from shapely.geometry import shape
 
 from app.services.sigef_ods import (
     TABLE, _template_path, _sheet, _expand_row_cells, _set_identification_value,
-    _set_number, _set_string, _decimal_to_dms,
+    _set_number, _set_string, _decimal_to_dms, serialize_ods_content, compact_row,
 )
 from app.services.sigef_parcel_review import review_sigef_parcels
 from app.services.topcon_perimeter_review import review_topcon_perimeter
@@ -65,13 +65,17 @@ def _write_identification(sheet, identity: dict) -> None:
         raise ValueError("Modelo SIGEF sem linha de municípios.")
     row = rows[16]
     cells = _expand_row_cells(row)
-    municipalities = identity.get("municipalities") or []
-    while len(cells) < len(municipalities):
+    municipalities = [str(m).strip() for m in (identity.get("municipalities") or []) if str(m).strip()]
+    # Como a macro do modelo: A17 é a caixa de seleção (1º município) e a lista
+    # lida pelo SIGEF começa em B17 (B17, C17, ...).
+    values = municipalities[:1] + municipalities
+    while len(cells) < len(values):
         fresh = deepcopy(cells[-1])
         row.append(fresh)
         cells.append(fresh)
     for index, cell in enumerate(cells):
-        _set_string(cell, municipalities[index] if index < len(municipalities) else "")
+        _set_string(cell, values[index] if index < len(values) else "")
+    compact_row(row)
 
 
 def _write_perimeter(sheet, parcel: dict) -> None:
@@ -202,7 +206,8 @@ def build_reviewed_sigef_ods(payload: dict, *, approved_ps1_vertices: list[dict]
     if not template.is_file():
         raise ValueError("Modelo ODS SIGEF não disponível no backend.")
     with ZipFile(template) as source:
-        root = ET.fromstring(source.read("content.xml"))
+        original_xml = source.read("content.xml")
+        root = ET.fromstring(original_xml)
         _write_identification(_sheet(root, "identificacao"), identity)
         first = _sheet(root, "perimetro_1")
         parent = next((p for p in root.iter() if first in list(p)), None)
@@ -216,7 +221,7 @@ def build_reviewed_sigef_ods(payload: dict, *, approved_ps1_vertices: list[dict]
             if pos > 0:
                 parent.insert(index + pos, current)
             _write_perimeter(current, parcel)
-        data = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+        data = serialize_ods_content(root, original_xml)
         result = io.BytesIO()
         with ZipFile(result, "w") as target:
             for entry in source.infolist():

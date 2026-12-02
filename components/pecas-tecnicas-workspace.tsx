@@ -243,6 +243,7 @@ export type TopconDraft = {
   sncr?:string;
   stage: number;
   premium_step?:number;
+  step_order?:number;
   ps4_closure?: { start: string; confirmed: boolean; signature?: string };
   ps4_selected_scene?: string;
   construction_skipped?: boolean;
@@ -431,14 +432,18 @@ const premiumSteps = [
   { title: "Vértices do divisor", detail: "Seleção e ordenamento", stage: 0, target: "geo96-vertices" },
   { title: "Conversão altimétrica", detail: "Resultado oficial do IBGE", stage: 0, target: "geo96-altimetry" },
   { title: "Construção de vértices", detail: "PB1 base oficial ou PS4 orbital", stage: 0, target: "geo96-ps4" },
-  { title: "Sobreposições SIGEF", detail: "SIGEF Mensais e Brasil", stage: 0, target: "geo97-overlaps" },
   { title: "Áreas e vértices", detail: "Parcela M–V consolidada", stage: 1, target: "" },
   { title: "Identificação jurídica", detail: "Titular, matrícula e situação", stage: 4, target: "geo97-legal" },
+  { title: "Sobreposições SIGEF", detail: "SIGEF Mensais e Brasil", stage: 0, target: "geo97-overlaps" },
   { title: "Memorial", detail: "Conferência dos segmentos", stage: 2, target: "" },
   { title: "Planta", detail: "Prévia e elementos", stage: 3, target: "" },
   { title: "Revisão e exportação", detail: "Documentos preliminares", stage: 4, target: "geo97-export" },
 ] as const;
 
+
+// Índices das etapas (Áreas e vértices e Identificação vêm antes das Sobreposições:
+// a ODS simulada precisa de método, tipo de limite, confrontantes e titular preenchidos).
+const STEP_AREAS = 4, STEP_LEGAL = 5, STEP_OVERLAPS = 6;
 
 const IBGE_HGEOHNOR_URL = "https://www.ibge.gov.br/geociencias/informacoes-sobre-posicionamento-geodesico/servicos-para-posicionamento-geodesico/31283-hgeohnor2020-modeloconversaoaltitudesgeometricasgnss-datumverticalsgb.html";
 
@@ -711,7 +716,7 @@ export function PecasTecnicasWorkspace({
   const [workflowNotice, setWorkflowNotice] = useState("");
   const jumpToWorkflow = (index: number) => {
     setShowAllTasks(false);
-    if (index >= 5 && index <= 8 && selectedIds.length === 0 && !ps4Ready && topconBoundary.length >= 3) {
+    if (index >= STEP_AREAS && index <= 8 && selectedIds.length === 0 && !ps4Ready && topconBoundary.length >= 3) {
       // Perímetro pronto (M, P e V calculados por qualquer método): aplica a parcela sozinho
       // em vez de voltar ao passo 2 sem explicar.
       if (!adoptTopconGeometry()) {
@@ -724,7 +729,7 @@ export function PecasTecnicasWorkspace({
       setWorkflowNotice(`Parcela montada com os ${topconBoundary.length} vértices da sequência. Confira áreas e vértices.`);
       return;
     }
-    if (index >= 5 && index <= 8 && selectedIds.length === 0) {
+    if (index >= STEP_AREAS && index <= 8 && selectedIds.length === 0) {
       setPremiumStep(ps4Ready ? 3 : 1);
       setStage(0);
       setWorkflowNotice(ps4Ready
@@ -1489,8 +1494,12 @@ export function PecasTecnicasWorkspace({
     setSigefCns(d.cns);
     setSigefRegistration(d.registration);
     setAreaNature(d.area_nature??"");setSncr(d.sncr??"");
-    setStage(d.stage >= 0 && d.stage <= 4 ? d.stage : 0);
-    setPremiumStep(d.premium_step??(d.stage>0?[0,5,7,8,9][d.stage]:(d.pb1_closure?.confirmed||d.ps4_closure?.confirmed)?3:0));
+    // step_order 2: Áreas (4) e Identificação (5) antes das Sobreposições (6). Rascunhos antigos: 4→6, 5→4, 6→5.
+    const savedStep = d.premium_step == null ? null
+      : d.step_order === 2 ? d.premium_step : ({4: STEP_OVERLAPS, 5: STEP_AREAS, 6: STEP_LEGAL} as Record<number, number>)[d.premium_step] ?? d.premium_step;
+    const restoredStep = savedStep ?? (d.stage>0?[0,STEP_AREAS,7,8,9][d.stage]:(d.pb1_closure?.confirmed||d.ps4_closure?.confirmed)?3:0);
+    setStage(premiumSteps[restoredStep]?.stage ?? (d.stage >= 0 && d.stage <= 4 ? d.stage : 0));
+    setPremiumStep(restoredStep);
     setTopconReview(null);
     setSigefParcelReview(null);
     setPb1OdsAudit(null);
@@ -1534,7 +1543,7 @@ export function PecasTecnicasWorkspace({
     vertical_calculated: verticalCalculated,
     municipalities: sigefMunicipalities, situation: sigefSituation,
     cns: sigefCns, registration: sigefRegistration,
-    area_nature:areaNature, sncr, stage, premium_step:premiumStep,
+    area_nature:areaNature, sncr, stage, premium_step:premiumStep, step_order:2,
     construction: {
       method: constructionMethod, pa2_variant: pa2Variant, pa_lines: paLines, pa_chains: paChains,
       witnesses: pa2Witnesses, distance: constructionDistance,
@@ -1675,8 +1684,8 @@ export function PecasTecnicasWorkspace({
           confrontant_cns:p.confrontant_cns??"",confrontant_registration:p.confrontant_registration??""};
       });
       setTopconBoundary(merged);onAdoptTopconParcels(groupTopconParcels(merged,data.title));
-      await onSavePiece(editableMemorial.trim(),{...draftForSave(),boundary:merged,stage:1,premium_step:5});
-      setPa2Mode(false);setStage(1);setPremiumStep(5);
+      await onSavePiece(editableMemorial.trim(),{...draftForSave(),boundary:merged,stage:1,premium_step:STEP_AREAS,step_order:2});
+      setPa2Mode(false);setStage(1);setPremiumStep(STEP_AREAS);
       setSavedPieceNotice("Vértices PS1 calculados e incorporados. Confira a parcela.");
     }catch(e){setPs1Notice(e instanceof Error?e.message:"Falha na conclusão PS1.");}
     finally{setPs1Busy(false);}
@@ -2714,7 +2723,7 @@ export function PecasTecnicasWorkspace({
           const northern=vertices.reduce((best,v,i)=>Number(v.latitude)>Number(vertices[best].latitude)||(Number(v.latitude)===Number(vertices[best].latitude)&&Number(v.longitude)<Number(vertices[best].longitude))?i:best,0);
           return [...vertices.slice(northern),...vertices.slice(0,northern)];
         })()}]);
-      await onSavePiece("",{...draftForSave(),pb1_closure:{start:pb1Start,confirmed:true,signature:pb1Signature},stage:0,premium_step:3});
+      await onSavePiece("",{...draftForSave(),pb1_closure:{start:pb1Start,confirmed:true,signature:pb1Signature},stage:0,premium_step:3,step_order:2});
       if(finish){setPb1ConfirmedSignature(pb1Signature);setPb1ClosureConfirmed(true);}
       onDataChange("plantHeading","PLANTA PRELIMINAR PB1 — NÃO CERTIFICADA");
       onDataChange("memorialHeading","MEMORIAL PRELIMINAR PB1 — NÃO CERTIFICADO");
@@ -2845,7 +2854,7 @@ export function PecasTecnicasWorkspace({
       setMemorialSaved(false);
       setMemorialDirty(false);
       setPdfBlob(null);setPdfUrl(null);lastPdfKey.current="";
-      setStage(1);setPremiumStep(5);
+      setStage(1);setPremiumStep(STEP_AREAS);
       setSavedPieceNotice("Parcela preliminar M–V transferida: "+vertices.length+
         " vértices. Regere memorial e planta; SIGEF permanece pendente.");
       setWorkflowNotice("Parcela M–V aplicada ao mapa. Confira áreas e vértices, depois regere o memorial.");
@@ -3231,7 +3240,7 @@ export function PecasTecnicasWorkspace({
           <Check size={16}/><span>{workflowNotice}</span>
           <button type="button" onClick={() => setWorkflowNotice("")} aria-label="Fechar orientação">×</button>
         </div>}
-        {stage === 0 && !showAllTasks && premiumStep === 4 && <div className="pecas-card geo96-main-card geo97-focused-card" id="geo97-overlaps">
+        {stage === 0 && !showAllTasks && premiumStep === STEP_OVERLAPS && <div className="pecas-card geo96-main-card geo97-focused-card" id="geo97-overlaps">
           <div className="geo96-section-heading">
             <small>PASSO 5 DE {premiumSteps.length} · FLUXO GUIADO</small>
             <h3>Sobreposições</h3>
@@ -3242,12 +3251,12 @@ export function PecasTecnicasWorkspace({
             ? <div className="geo96-next-step" role="status" style={{display:"grid",gap:8}}>
                 <span>A análise usa a parcela montada com a sequência do passo 2 ({topconBoundary.length} vértices).</span>
                 <button type="button" className="pecas-primary" disabled={topconBoundary.length<3}
-                  onClick={()=>{if(adoptTopconGeometry()){setStage(0);setPremiumStep(4);setWorkflowNotice("Parcela montada. Agora clique em Analisar sobreposições.");}}}>
+                  onClick={()=>{if(adoptTopconGeometry()){setStage(0);setPremiumStep(STEP_OVERLAPS);setWorkflowNotice("Parcela montada. Agora clique em Analisar sobreposições.");}}}>
                   Montar a parcela com os {topconBoundary.length} vértices</button>
               </div>
             : overlapSection}
         </div>}
-        {stage === 0 && !showAllTasks && premiumStep !== 4 && (
+        {stage === 0 && !showAllTasks && premiumStep !== STEP_OVERLAPS && (
           <div className={`pecas-data-layout geo97-focus-layout ${premiumStep===1?"geo115-order-layout":""}`}>
             <div className="pecas-card geo96-main-card geo97-focused-card">
               <div className="geo96-section-heading">
@@ -4142,7 +4151,7 @@ export function PecasTecnicasWorkspace({
         )}
 
         {stage === 1 && (
-          <div className="pecas-data-layout">
+          <div className="pecas-data-layout pecas-layout-wide">
             <div className="pecas-card">
             <h3>2. Áreas, vértices e confrontações</h3>
             <p>Selecione as parcelas que comporão as peças. Os polígonos continuam sendo os mesmos do mapa, sem cópias ou alteração automática da geometria.</p>
@@ -4170,7 +4179,7 @@ export function PecasTecnicasWorkspace({
                         setTopconBoundary(old=>old.map(p=>!p.derived_calculation&&!p.sigef_method?{...p,sigef_method:gnssMethodFill}:p));
                       }}>Aplicar</button>
                     </div>
-                    <div className="pecas-table-wrap"><table className="pecas-table">
+                    <div className="pecas-table-wrap" style={{maxHeight:"none"}}><table className="pecas-table" style={{minWidth:1180,tableLayout:"auto"}}>
                       <thead><tr><th>#</th><th>Vértice (código SIGEF)</th><th>Método</th><th>Tipo de limite até o próximo</th>
                         <th>Confrontante até o próximo</th><th>CNS</th><th>Matrícula</th><th>h (m)</th><th>HN (m)</th></tr></thead>
                       <tbody>{topconBoundary.map((p,i)=>{
@@ -4179,15 +4188,17 @@ export function PecasTecnicasWorkspace({
                         return <tr key={p.name} style={p.derived_calculation?{background:"#f1f7f4"}:undefined}>
                           <td>{i+1}</td>
                           <td><input aria-label={"Código "+p.name} value={p.sigef_vertex_code} placeholder={p.name}
+                            style={{width:150,minWidth:150}} title={p.sigef_vertex_code}
                             onChange={e=>editBoundary(i,{sigef_vertex_code:e.target.value.toUpperCase()})}/>
                             {p.derived_calculation&&<small style={{display:"block",color:"#2f5d50"}}>calculado</small>}</td>
-                          <td><select aria-label={"Método "+p.name} value={p.sigef_method}
+                          <td><select aria-label={"Método "+p.name} value={p.sigef_method} style={{width:230,minWidth:230}}
                             disabled={Boolean(p.derived_calculation)} title={p.derived_calculation?"Método do cálculo (PA1/PA2/PT8…)":undefined}
                             onChange={e=>editBoundary(i,{sigef_method:e.target.value})}>
                             <option value="">—</option>
                             {SIGEF_POSITION_METHODS.map(([c,l])=><option key={c} value={c}>{c} — {l}</option>)}
                           </select></td>
                           <td style={{whiteSpace:"nowrap"}}><select aria-label={"Tipo de limite "+p.name} value={boundarySelection(p.boundary_type,p.boundary_detail)}
+                            style={{width:280,minWidth:280}} title={boundaryLabel(p.boundary_type,p.boundary_detail)}
                             onChange={e=>{const [c,l]=e.target.value.split("|");editBoundary(i,{boundary_type:c??"",boundary_detail:l??""});}}>
                             <option value="">—</option>
                             {SIGEF_BOUNDARY_TYPES.map(([c,l])=><option key={c+l} value={c+"|"+l}>{c} — {l}</option>)}
@@ -4195,6 +4206,7 @@ export function PecasTecnicasWorkspace({
                             <button type="button" title={"Repetir nos trechos seguintes (até "+(next?.sigef_vertex_code||next?.name)+"…)"} aria-label={"Repetir tipo de limite de "+p.name}
                               disabled={!p.boundary_type} onClick={()=>repeatDown(i,["boundary_type","boundary_detail"])}>⇣</button></td>
                           <td style={{whiteSpace:"nowrap"}}><input aria-label={"Confrontante após "+p.name} value={p.confrontant}
+                            style={{width:240,minWidth:240}} title={p.confrontant}
                             onChange={e=>editBoundary(i,{confrontant:e.target.value})}/>
                             <button type="button" title="Repetir confrontante, CNS e matrícula nos trechos seguintes" aria-label={"Repetir confrontante de "+p.name}
                               disabled={!p.confrontant} onClick={()=>repeatDown(i,["confrontant","confrontant_cns","confrontant_registration"])}>⇣</button></td>
@@ -4361,7 +4373,7 @@ export function PecasTecnicasWorkspace({
 
         {stage === 4 && (
           <div className="pecas-card">
-            {premiumStep === 6 && <>
+            {premiumStep === STEP_LEGAL && <>
               {true && (
                           <div className="pecas-card" id="geo97-legal" aria-label="Revisão final de identificação SIGEF">
                             <h4>Identificação e situação jurídica</h4>
@@ -4418,7 +4430,7 @@ export function PecasTecnicasWorkspace({
                         )}
 
             </>}
-            {premiumStep !== 6 && <div id="geo97-export">
+            {premiumStep !== STEP_LEGAL && <div id="geo97-export">
             <h3>Revisão e exportação</h3>
             <section className="pecas-card"><h4>ODS SIGEF — revisão da parcela consolidada</h4>
               <p>Validação local da mesma geometria utilizada na planta e no memorial. A certificação é realizada pelo SIGEF.</p>
@@ -4944,7 +4956,7 @@ export function PecasTecnicasWorkspace({
                               </div>}
                               <button type="button" className="pecas-primary" disabled={!pb1Closure.valid||!pb1Dtm||actionBusy||pb1Busy}
                                 onClick={()=>void processPb1Partial(true)}>{pb1Busy?"Processando…":pb1AppliedSignature===pb1Signature?"Reprocessar e atualizar parcela":"Concluir construção e aplicar à parcela"}</button>
-                              {pb1AppliedSignature===pb1Signature&&<button type="button" className="pecas-secondary" disabled={pb1Busy} onClick={()=>{setPa2Mode(false);setStage(0);setPremiumStep(4);}}>Avançar para conferência espacial (prévia)</button>}
+                              {pb1AppliedSignature===pb1Signature&&<button type="button" className="pecas-secondary" disabled={pb1Busy} onClick={()=>{setPa2Mode(false);setStage(1);setPremiumStep(STEP_AREAS);}}>Avançar para áreas e vértices</button>}
                               {pb1Notice&&<p role="status" style={{whiteSpace:"normal"}}>{pb1Notice}</p>}
                               <p className="pecas-note">Pendências de precisão e altimetria não impedem a peça preliminar; a ODS definitiva permanece bloqueada.</p>
                             </div>
