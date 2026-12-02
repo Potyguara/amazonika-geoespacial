@@ -1067,8 +1067,12 @@ export function PecasTecnicasWorkspace({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           model: verticalModel,
+          // Marcos/pontos GNSS e V calculados por geometria (PA1/PA2/PT8), que têm h = média dos
+          // vértices de referência (MTGIR 3.3). V de PS4/PB1/PS1 dependem de fonte altimétrica própria.
           points: topconBoundary
-            .filter((point) => topconPreview?.points.some((original) => original.name === point.name))
+            .filter((point) => topconPreview?.points.some((original) => original.name === point.name)
+              || (Boolean(point.derived_calculation) && !["PS4", "PB1", "PS1"].includes(point.sigef_method)
+                  && Number.isFinite(point.ellipsoidal_height_m as number)))
             .map((point) => ({
             name: point.name,
             latitude: point.latitude,
@@ -1087,6 +1091,7 @@ export function PecasTecnicasWorkspace({
       if (result?.status !== "READY") throw new Error(
         (result?.errors ?? []).join("; ") || "Dados altimétricos incompletos.");
       setVerticalCalculated(result.points);
+      readoptPending.current = true;
       setTopconBoundary(old=>old.map(p=>{const v=result.points.find((x:{name:string})=>x.name===p.name);return v?{...p,ellipsoidal_height_m:v.ellipsoidal_height_m??p.ellipsoidal_height_m??topconPreview?.points.find(x=>x.name===p.name)?.ellipsoidal_height_reported_m??null,height_reference_confirmed:true,derived_physical_altitude_m:v.normal_height_m??v.orthometric_height_m??null,derived_physical_model:v.normal_height_m!=null?"HN" as const:v.orthometric_height_m!=null?"H" as const:null,derived_physical_official:v.normal_height_m!=null||v.orthometric_height_m!=null}:p;}));
     } catch (error) {
       setVerticalError(error instanceof Error ? error.message : "Falha na conversão.");
@@ -2604,7 +2609,7 @@ export function PecasTecnicasWorkspace({
     }
   };
 
-  const adoptTopconGeometry = (): boolean => {
+  const adoptTopconGeometry = (keepStage = false): boolean => {
     setTopconError("");
     try {
       const parcels = groupTopconParcels(topconBoundary,data.title);
@@ -2629,13 +2634,43 @@ export function PecasTecnicasWorkspace({
           };
         }),
       })));
-      setStage(1);
+      if (!keepStage) setStage(1);
       return true;
     } catch (error) {
       setTopconError(error instanceof Error ? error.message : "Não foi possível transferir a geometria.");
       return false;
     }
   };
+  // Parcela aplicada segue a sequência do perímetro: edição no passo 6 ou nova HN reaplicam a parcela
+  // (a fonte dos dados dos vértices é o perímetro, não a tabela do mapa).
+  const readoptPending = useRef(false);
+  useEffect(() => {
+    if (!readoptPending.current) return;
+    readoptPending.current = false;
+    if (selectedIds.length > 0 && topconBoundary.length >= 3) adoptTopconGeometry(true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [topconBoundary, verticalCalculated]);
+  const editBoundary = (index: number, patch: Partial<TopconBoundaryPoint>) => {
+    readoptPending.current = true;
+    setSigefValidatedSignature(""); setSigefParcelReview(null);
+    setTopconBoundary(old => old.map((p, i) => i === index ? { ...p, ...patch } : p));
+  };
+  // Repete o valor nas linhas seguintes até a próxima que já tenha outro valor preenchido.
+  const repeatDown = (index: number, keys: Array<keyof TopconBoundaryPoint>) => {
+    readoptPending.current = true;
+    setSigefValidatedSignature(""); setSigefParcelReview(null);
+    setTopconBoundary(old => {
+      const src = old[index];
+      const next = [...old];
+      for (let i = index + 1; i < next.length; i++) {
+        const filled = keys.some(k => String(next[i][k] ?? "") !== "" && String(next[i][k] ?? "") !== String(src[k] ?? ""));
+        if (filled) break;
+        next[i] = { ...next[i], ...Object.fromEntries(keys.map(k => [k, src[k]])) };
+      }
+      return next;
+    });
+  };
+  const [gnssMethodFill, setGnssMethodFill] = useState("PG1");
   const [pdfUrl, setPdfUrl] = useState<string | null>(null);
   const [pdfBlob, setPdfBlob] = useState<Blob | null>(null);
   const [pdfBusy, setPdfBusy] = useState(false);
@@ -3082,8 +3117,11 @@ export function PecasTecnicasWorkspace({
                   onClick={()=>void calculateVertical()}>
                   {verticalLoading?"Calculando…":"Calcular altitudes normais"}
                 </button>
-                <p className="pecas-note">A altitude dos V por PS4 exige fonte adicional
-                  tecnicamente apropriada; não será estimada como se fosse GNSS.</p>
+                {topconBoundary.some(p=>p.derived_calculation&&!["PS4","PB1","PS1"].includes(p.sigef_method))&&<p className="pecas-note">
+                  Vértices V calculados (PA1/PA2/PT8): h = média das altitudes dos vértices de referência (MTGIR 3.3) e
+                  HN = h − η, com η do IBGE na posição do próprio V.</p>}
+                {topconBoundary.some(p=>["PS4","PB1","PS1"].includes(p.sigef_method))&&<p className="pecas-note">A altitude dos V por PS4, PB1 ou PS1 exige fonte adicional
+                  tecnicamente apropriada; não será estimada como se fosse GNSS.</p>}
               </>}
               {premiumStep===3 && <>
                 <h4>Construção de vértices adicionais</h4>
@@ -3635,7 +3673,7 @@ export function PecasTecnicasWorkspace({
                         <p className="pecas-note">A identificação e a situação jurídica foram transferidas para a revisão final.</p>
                         <button type="button" className="pecas-primary"
                           disabled={!topconBoundary.length}
-                          onClick={adoptTopconGeometry}>
+                          onClick={() => adoptTopconGeometry()}>
                           Aplicar poligonal ao mapa e avançar para Planta/Memorial (rascunho)
                         </button>
                         <p className="pecas-note">A transferência exige pelo menos três vértices
@@ -3855,7 +3893,57 @@ export function PecasTecnicasWorkspace({
                     onChange={(e) => onRenamePolygon(polygon.id, e.target.value)} />
                   <span>{polygon.areaHa.toLocaleString("pt-BR", { maximumFractionDigits: 4 })} ha · {polygon.perimeterM.toLocaleString("pt-BR", { maximumFractionDigits: 2 })} m</span>
                 </div>
-                {selectedIds.includes(polygon.id) && (
+                {selectedIds.includes(polygon.id) && polygon.id.startsWith("TOPCON-PARCEL-") && topconBoundary.length >= 3 && (
+                  <div style={{display:"grid",gap:8}}>
+                    <div style={{display:"flex",gap:8,alignItems:"center",flexWrap:"wrap"}}>
+                      <span>Método dos pontos GNSS sem método:</span>
+                      <select value={gnssMethodFill} onChange={e=>setGnssMethodFill(e.target.value)}>
+                        {SIGEF_POSITION_METHODS.filter(([c])=>c.startsWith("PG")).map(([c,l])=><option key={c} value={c}>{c} — {l}</option>)}
+                      </select>
+                      <button type="button" className="pecas-secondary" onClick={()=>{
+                        readoptPending.current=true;setSigefValidatedSignature("");setSigefParcelReview(null);
+                        setTopconBoundary(old=>old.map(p=>!p.derived_calculation&&!p.sigef_method?{...p,sigef_method:gnssMethodFill}:p));
+                      }}>Aplicar</button>
+                    </div>
+                    <div className="pecas-table-wrap"><table className="pecas-table">
+                      <thead><tr><th>#</th><th>Vértice (código SIGEF)</th><th>Método</th><th>Tipo de limite até o próximo</th>
+                        <th>Confrontante até o próximo</th><th>CNS</th><th>Matrícula</th><th>h (m)</th><th>HN (m)</th></tr></thead>
+                      <tbody>{topconBoundary.map((p,i)=>{
+                        const hn=verticalCalculated?.find(r=>r.name===p.name)?.normal_height_m??(p.derived_physical_model==="HN"?p.derived_physical_altitude_m:null);
+                        const next=topconBoundary[(i+1)%topconBoundary.length];
+                        return <tr key={p.name} style={p.derived_calculation?{background:"#f1f7f4"}:undefined}>
+                          <td>{i+1}</td>
+                          <td><input aria-label={"Código "+p.name} value={p.sigef_vertex_code} placeholder={p.name}
+                            onChange={e=>editBoundary(i,{sigef_vertex_code:e.target.value.toUpperCase()})}/>
+                            {p.derived_calculation&&<small style={{display:"block",color:"#2f5d50"}}>calculado</small>}</td>
+                          <td><select aria-label={"Método "+p.name} value={p.sigef_method}
+                            disabled={Boolean(p.derived_calculation)} title={p.derived_calculation?"Método do cálculo (PA1/PA2/PT8…)":undefined}
+                            onChange={e=>editBoundary(i,{sigef_method:e.target.value})}>
+                            <option value="">—</option>
+                            {SIGEF_POSITION_METHODS.map(([c,l])=><option key={c} value={c}>{c} — {l}</option>)}
+                          </select></td>
+                          <td style={{whiteSpace:"nowrap"}}><select aria-label={"Tipo de limite "+p.name} value={boundarySelection(p.boundary_type,p.boundary_detail)}
+                            onChange={e=>{const [c,l]=e.target.value.split("|");editBoundary(i,{boundary_type:c??"",boundary_detail:l??""});}}>
+                            <option value="">—</option>
+                            {SIGEF_BOUNDARY_TYPES.map(([c,l])=><option key={c+l} value={c+"|"+l}>{c} — {l}</option>)}
+                          </select>
+                            <button type="button" title={"Repetir nos trechos seguintes (até "+(next?.sigef_vertex_code||next?.name)+"…)"} aria-label={"Repetir tipo de limite de "+p.name}
+                              disabled={!p.boundary_type} onClick={()=>repeatDown(i,["boundary_type","boundary_detail"])}>⇣</button></td>
+                          <td style={{whiteSpace:"nowrap"}}><input aria-label={"Confrontante após "+p.name} value={p.confrontant}
+                            onChange={e=>editBoundary(i,{confrontant:e.target.value})}/>
+                            <button type="button" title="Repetir confrontante, CNS e matrícula nos trechos seguintes" aria-label={"Repetir confrontante de "+p.name}
+                              disabled={!p.confrontant} onClick={()=>repeatDown(i,["confrontant","confrontant_cns","confrontant_registration"])}>⇣</button></td>
+                          <td><input aria-label={"CNS após "+p.name} value={p.confrontant_cns} style={{width:90}}
+                            onChange={e=>editBoundary(i,{confrontant_cns:e.target.value})}/></td>
+                          <td><input aria-label={"Matrícula após "+p.name} value={p.confrontant_registration} style={{width:90}}
+                            onChange={e=>editBoundary(i,{confrontant_registration:e.target.value})}/></td>
+                          <td>{Number.isFinite(p.ellipsoidal_height_m as number)?(p.ellipsoidal_height_m as number).toFixed(3):"—"}</td>
+                          <td>{typeof hn==="number"&&Number.isFinite(hn)?hn.toFixed(3):"—"}</td>
+                        </tr>;})}</tbody></table></div>
+                    <small>As alterações atualizam a parcela, o memorial e a ODS. ⇣ repete o valor nos trechos seguintes até encontrar um já preenchido com outro valor.</small>
+                  </div>
+                )}
+                {selectedIds.includes(polygon.id) && !(polygon.id.startsWith("TOPCON-PARCEL-") && topconBoundary.length >= 3) && (
                   <div className="pecas-table-wrap">
                     <table className="pecas-table">
                       <thead><tr><th>#</th><th>Nome do vértice</th><th>Confrontante do segmento</th><th>Altitude geométrica h (m)</th><th>Altitude normal HN (m)</th><th>Método</th><th>Tipo limite</th></tr></thead>
