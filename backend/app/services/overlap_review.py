@@ -259,6 +259,66 @@ def _feature_ref(feature: Feature) -> dict:
     return {"id": feature.id, "name": feature.name}
 
 
+def overlap_extent(percent_of_parcel: float) -> str:
+    """Tamanho da sobreposição em relação à parcela analisada (faixas propostas em 02/12/2026)."""
+    if percent_of_parcel >= 90:
+        return "QUASE_TOTAL"
+    if percent_of_parcel >= 10:
+        return "GRANDE"
+    return "PEQUENA"
+
+
+EXTENT_LABEL = {"QUASE_TOTAL": "quase total", "GRANDE": "grande parte", "PEQUENA": "pequena parte"}
+
+
+def _overlap_geojson(geometry) -> dict | None:
+    """Área sobreposta para o mapa (coordenadas com 7 casas, ~1 cm)."""
+    try:
+        from shapely.geometry import mapping
+        from shapely import set_precision
+        geo = set_precision(geometry, 1e-7)
+        return None if geo.is_empty else mapping(geo)
+    except Exception:
+        return None
+
+
+def vertex_hints(parcel: dict, other: BaseGeometry, *, near_m: float = 3.0) -> list[dict]:
+    """Vértices desta parcela dentro (ou a até near_m) da outra área, para corrigir sobreposição pequena.
+
+    Para cada um: distância até a divisa da outra área e até o vértice mais próximo dela.
+    Só informa: mover M/P medido em GNSS exige remedição ou adoção do vértice vizinho (MTGIR 2.3.1).
+    """
+    from shapely.geometry import Point
+    from shapely.ops import nearest_points
+    corners = [c for g in getattr(other, "geoms", [other]) if g.geom_type == "Polygon"
+               for ring in (g.exterior, *g.interiors) for c in list(ring.coords)[:-1]]
+    hints = []
+    for v in parcel.get("vertices") or []:
+        try:
+            lon, lat = float(v["longitude"]), float(v["latitude"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        pt = Point(lon, lat)
+        inside = other.contains(pt)
+        q = nearest_points(pt, other.boundary)[1]
+        to_boundary = distance_m(lon, lat, q.x, q.y)
+        if not inside and to_boundary > near_m:
+            continue
+        nearest = min(corners, key=lambda c: (c[0] - lon) ** 2 + (c[1] - lat) ** 2) if corners else None
+        hints.append({
+            "vertex": str(v.get("sigef_vertex_code") or v.get("name") or ""),
+            "method": str(v.get("sigef_method") or ""),
+            "boundary_type": str(v.get("boundary_type") or ""),
+            "inside": inside,
+            "to_boundary_m": round(to_boundary, 3),
+            "boundary_point": [round(q.x, 9), round(q.y, 9)],
+            "nearest_vertex_m": round(distance_m(lon, lat, nearest[0], nearest[1]), 3) if nearest else None,
+            "nearest_vertex": [round(nearest[0], 9), round(nearest[1], 9)] if nearest else None,
+            "tolerance_m": vertex_tolerance_m(v.get("boundary_type"), v.get("boundary_detail")),
+        })
+    return hints
+
+
 def _item(severity: str, category: str, message: str, **extra: Any) -> dict:
     return {"severity": severity, "category": category, "message": message, **extra}
 
@@ -395,14 +455,21 @@ def review_overlaps(parcels: list[dict], layers: Iterable[Layer], *,
                 intersection = geometry.intersection(feature.geometry)
                 overlap = area_m2(intersection)
                 if role == "SIGEF_CERTIFIED" and overlap > MIN_OVERLAP_M2 and _is_replaced(feature, replaced):
-                    items.append(_item(INFO, "PARCELA_SUBSTITUIDA",
-                                       f"Parcela {number} sobrepõe a parcela SIGEF {feature.name or feature.id}, "
-                                       f"informada pelo RT como substituída por esta peça (retificação ou reenvio). "
-                                       f"Não impede; fica registrado no relatório."
+                    pct = 100 * overlap / parcel_area if parcel_area else 0.0
+                    cancel = (replacement_note or {}).get("kind") == "CANCELAMENTO"
+                    items.append(_item(INFO, "PARCELA_CANCELAMENTO" if cancel else "PARCELA_SUBSTITUIDA",
+                                       f"Parcela {number} sobrepõe a parcela SIGEF {feature.name or feature.id} "
+                                       f"em {_fmt_area(overlap)} ({_br(pct, 2)}% da parcela, {EXTENT_LABEL[overlap_extent(pct)]}), "
+                                       + ("objeto do pedido de cancelamento informado pelo RT (parcela inserida irregularmente). "
+                                          if cancel else
+                                          "informada pelo RT como substituída por esta peça (retificação ou reenvio). ")
+                                       + "Não impede; fica registrado no relatório."
                                        + (f" Justificativa: {replacement_note['justification']}"
                                           if replacement_note and replacement_note.get("justification") else ""),
                                        replacement=replacement_note or {}, parcel=number, source=layer.source_name, reference_date=layer.reference_date,
-                                       feature=_feature_ref(feature), overlap_m2=round(overlap, 2)))
+                                       feature=_feature_ref(feature), overlap_m2=round(overlap, 2),
+                                       overlap_percent=round(pct, 4), extent=overlap_extent(pct),
+                                       overlap_geometry=_overlap_geojson(intersection)))
                     continue
                 common = {"parcel": number, "source": layer.source_name,
                           "reference_date": layer.reference_date, "feature": _feature_ref(feature)}
@@ -418,11 +485,19 @@ def review_overlaps(parcels: list[dict], layers: Iterable[Layer], *,
                     label = ROLE_LABEL.get(role, role)
                     if role == "SIGEF_CERTIFIED" and not is_certified(feature):
                         label = f"parcela SIGEF ainda não certificada ({_prop(feature, STATUS_KEYS).lower()})"
+                    extent = overlap_extent(pct)
+                    other_area = area_m2(feature.geometry)
+                    other_pct = 100 * overlap / other_area if other_area else 0.0
                     items.append(_item(
                         severity, role,
                         f"Parcela {number} sobrepõe {label} "
-                        f"{feature.name or feature.id} em {_fmt_area(overlap)} ({_br(pct, 2)}% da parcela).",
-                        overlap_m2=round(overlap, 2), overlap_percent=round(pct, 4), **common))
+                        f"{feature.name or feature.id} em {_fmt_area(overlap)} ({_br(pct, 2)}% da parcela, "
+                        f"{EXTENT_LABEL[extent]}; {_br(other_pct, 2)}% da outra área).",
+                        overlap_m2=round(overlap, 2), overlap_percent=round(pct, 4), extent=extent,
+                        other_percent=round(other_pct, 4), overlap_geometry=_overlap_geojson(intersection),
+                        other_geometry=_overlap_geojson(feature.geometry) if extent == "PEQUENA" else None,
+                        vertex_hints=vertex_hints(parcel, feature.geometry, near_m=max(near_m, 3.0)) if extent == "PEQUENA" else [],
+                        **common))
                 elif role in ("SIGEF_CERTIFIED", "SNCI_CERTIFIED") and near_m > 0:
                     gap = 0.0 if not intersection.is_empty else boundary_distance_m(geometry, feature.geometry)
                     if gap <= near_m:

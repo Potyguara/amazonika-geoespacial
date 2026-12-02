@@ -455,6 +455,85 @@ function downloadBlob(blob: Blob, filename: string) {
   window.setTimeout(() => URL.revokeObjectURL(url), 3000);
 }
 
+type GeoJsonArea = { type: string; coordinates: unknown };
+type VertexHint = { vertex: string; method: string; boundary_type: string; inside: boolean; to_boundary_m: number;
+  boundary_point: [number, number]; nearest_vertex_m: number | null; nearest_vertex: [number, number] | null; tolerance_m: number };
+
+/** Rings (lon/lat) de Polygon/MultiPolygon GeoJSON. */
+function geoRings(g: GeoJsonArea | null | undefined): Array<Array<[number, number]>> {
+  if (!g) return [];
+  if (g.type === "Polygon") return g.coordinates as Array<Array<[number, number]>>;
+  if (g.type === "MultiPolygon") return (g.coordinates as Array<Array<Array<[number, number]>>>).flat();
+  if (g.type === "GeometryCollection") return [];
+  return [];
+}
+
+/** Desenho da sobreposição: parcela (verde), outra área (cinza), área sobreposta (vermelho) e vértices envolvidos. */
+function OverlapSketch({ item, parcels }: {
+  item: { overlap_geometry?: GeoJsonArea | null; other_geometry?: GeoJsonArea | null; vertex_hints?: VertexHint[];
+    overlap_m2?: number; extent?: string };
+  parcels: Array<Array<{ code: string; lon: number; lat: number }>>;
+}) {
+  const [whole, setWhole] = useState(false);
+  const overlap = geoRings(item.overlap_geometry);
+  const other = geoRings(item.other_geometry);
+  const hints = item.vertex_hints ?? [];
+  const focus: Array<[number, number]> = whole
+    ? parcels.flat().map(v => [v.lon, v.lat] as [number, number])
+    : [...overlap.flat(), ...hints.flatMap(h => [h.boundary_point, ...(h.nearest_vertex ? [h.nearest_vertex] : [])])];
+  if (!focus.length) return null;
+  const lat0 = focus.reduce((a, p) => a + p[1], 0) / focus.length;
+  const kx = 111320 * Math.cos(lat0 * Math.PI / 180), ky = 110540;
+  const xs = focus.map(p => p[0] * kx), ys = focus.map(p => p[1] * ky);
+  let minX = Math.min(...xs), maxX = Math.max(...xs), minY = Math.min(...ys), maxY = Math.max(...ys);
+  const pad = Math.max((maxX - minX), (maxY - minY), 20) * 0.25;
+  minX -= pad; maxX += pad; minY -= pad; maxY += pad;
+  const W = 640, H = 420, scale = Math.min(W / (maxX - minX), H / (maxY - minY));
+  const X = (lon: number) => (lon * kx - minX) * scale, Y = (lat: number) => H - (lat * ky - minY) * scale;
+  const path = (ring: Array<[number, number]>) => "M" + ring.map(([lo, la]) => X(lo).toFixed(1) + "," + Y(la).toFixed(1)).join("L") + "Z";
+  const widthM = (maxX - minX);
+  const bar = [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000].find(b => b * scale >= 80) ?? 2000;
+  return <div style={{ display: "grid", gap: 6, margin: "6px 0", color: "#222" }}>
+    <svg viewBox={`0 0 ${W} ${H}`} style={{ width: "100%", maxWidth: W, background: "#fbfaf6", border: "1px solid #d7e2dc", borderRadius: 8 }}
+      role="img" aria-label="Desenho da sobreposição">
+      {other.map((r, k) => <path key={"o" + k} d={path(r)} fill="#e9e9e9" stroke="#777" strokeWidth={1.2} />)}
+      {parcels.map((pc, k) => <path key={"p" + k} d={path(pc.map(v => [v.lon, v.lat] as [number, number]))} fill="#2f5d5022" stroke="#1d6b4f" strokeWidth={2} />)}
+      {overlap.map((r, k) => <path key={"x" + k} d={path(r)} fill="#c0392b88" stroke="#a5281b" strokeWidth={1.5} />)}
+      {hints.map((h, k) => { const v = parcels.flat().find(p => p.code === h.vertex); if (!v) return null;
+        return <g key={"h" + k}>
+          <line x1={X(v.lon)} y1={Y(v.lat)} x2={X(h.boundary_point[0])} y2={Y(h.boundary_point[1])} stroke="#a5281b" strokeDasharray="4 3" />
+          {h.nearest_vertex && <circle cx={X(h.nearest_vertex[0])} cy={Y(h.nearest_vertex[1])} r={4} fill="#555" />}
+          <circle cx={X(v.lon)} cy={Y(v.lat)} r={5} fill={h.inside ? "#a5281b" : "#1d6b4f"} />
+          <text x={X(v.lon) + 7} y={Y(v.lat) - 7} fontSize={12}>{h.vertex}</text>
+        </g>; })}
+      {parcels.flat().filter(v => !hints.some(h => h.vertex === v.code)).map((v, k) =>
+        <circle key={"v" + k} cx={X(v.lon)} cy={Y(v.lat)} r={2.5} fill="#1d6b4f" />)}
+      <g transform={`translate(12,${H - 16})`}><line x1={0} y1={0} x2={bar * scale} y2={0} stroke="#222" strokeWidth={2} />
+        <text x={0} y={-4} fontSize={11}>{bar} m</text></g>
+      <text x={W - 12} y={18} fontSize={11} textAnchor="end">↑ N · largura {Math.round(widthM)} m</text>
+    </svg>
+    <label className="pecas-check"><input type="checkbox" checked={whole} onChange={e => setWhole(e.target.checked)} /> Mostrar a parcela inteira</label>
+    <small>Verde: esta parcela. Cinza: a outra área. Vermelho: área sobreposta{item.overlap_m2 != null ? ` (${item.overlap_m2.toLocaleString("pt-BR", { maximumFractionDigits: 2 })} m²)` : ""}.
+      Linha tracejada: menor distância do vértice até a divisa da outra área.</small>
+    {hints.length > 0 && <div className="pecas-table-wrap"><table className="pecas-table">
+      <thead><tr><th>Vértice</th><th>Situação</th><th>Até a divisa</th><th>Até o vértice vizinho</th><th>Tolerância</th><th>Como resolver</th></tr></thead>
+      <tbody>{hints.map((h, k) => {
+        const gnss = /^PG/.test(h.method) || (!h.method && /-[MP]-/.test(h.vertex));
+        const adopt = h.nearest_vertex_m != null && h.nearest_vertex_m <= h.tolerance_m;
+        const how = adopt
+          ? `Vértice vizinho a ${h.nearest_vertex_m!.toLocaleString("pt-BR", { maximumFractionDigits: 2 })} m, dentro da tolerância: adotar o vértice e o código do vizinho (MTGIR 2.3.1), com aceite do RT.`
+          : gnss
+            ? "Ponto medido em GNSS: não mover sem nova medição. Remeça ou, se o vizinho estiver errado, siga pelo pedido de cancelamento/retificação dele."
+            : "Vértice calculado: ajuste o parâmetro do cálculo (afastamento, alinhamento) e recalcule.";
+        return <tr key={k}><td>{h.vertex}</td><td>{h.inside ? "dentro da outra área" : "fora, perto da divisa"}</td>
+          <td>{h.to_boundary_m.toLocaleString("pt-BR", { maximumFractionDigits: 2 })} m</td>
+          <td>{h.nearest_vertex_m == null ? "—" : h.nearest_vertex_m.toLocaleString("pt-BR", { maximumFractionDigits: 2 }) + " m"}</td>
+          <td>{h.tolerance_m.toLocaleString("pt-BR", { maximumFractionDigits: 2 })} m</td>
+          <td style={{ whiteSpace: "normal", minWidth: 220 }}>{how}</td></tr>;
+      })}</tbody></table></div>}
+  </div>;
+}
+
 export function PecasTecnicasWorkspace({
   open, onClose, data, onDataChange, onLegalMetadataChange, polygons, importedMetadata, selectedIds, rasterKey, onSelect,
   onRenamePolygon, onRenameVertex, onConfrontant, onAdoptTopconParcels, onResetTopconWork, memorialText,
@@ -1127,19 +1206,26 @@ export function PecasTecnicasWorkspace({
   }|null>(null);
   const [sigefParcelBusy, setSigefParcelBusy] = useState(false);
   type OverlapItem = { severity: "BLOQUEIA"|"AVISO_GRAVE"|"NAO_VERIFICADO"|"INFORMATIVO"; category: string;
-    message: string; parcel?: string; source?: string; reference_date?: string|null };
+    message: string; parcel?: string; source?: string; reference_date?: string|null;
+    extent?: "QUASE_TOTAL"|"GRANDE"|"PEQUENA"; overlap_m2?: number; overlap_percent?: number;
+    overlap_geometry?: GeoJsonArea|null; other_geometry?: GeoJsonArea|null; vertex_hints?: VertexHint[] };
   const [overlapReview, setOverlapReview] = useState<{
     status: string; blocks_final_ods: boolean; complete: boolean;
     counts: Record<string, number>; items: OverlapItem[];
     layers: Array<{ source: string; slug?: string; role: string; status: string; reference_date: string|null; feature_count: number; message: string|null }>;
-    note: string; signature: string; replaced: string[]; justification: string;
+    note: string; signature: string; replaced: string[]; justification: string; kind: string;
   } | null>(null);
   const [replacedParcelsText, setReplacedParcelsText] = useState("");
   const [replacedJustification, setReplacedJustification] = useState("");
+  // SUBSTITUICAO: retificação/reenvio desta parcela. CANCELAMENTO: pedido de cancelamento de parcela
+  // inserida irregularmente (a ODS sai qualquer que seja o tamanho da sobreposição com ela).
+  const [replacedKind, setReplacedKind] = useState<"SUBSTITUICAO"|"CANCELAMENTO">("SUBSTITUICAO");
+  const [sketchItem, setSketchItem] = useState(-1);
   const replacedParcelIds = () => Array.from(new Set(replacedParcelsText.split(/[\s,;]+/).map(v=>v.trim()).filter(Boolean))).slice(0,20);
   const overlapReviewCurrent = () => !!overlapReview && overlapReview.signature===sigefSignature()
     && overlapReview.replaced.join("|")===replacedParcelIds().join("|")
-    && overlapReview.justification===replacedJustification.trim();
+    && overlapReview.justification===replacedJustification.trim()
+    && overlapReview.kind===replacedKind;
   const [overlapBusy, setOverlapBusy] = useState(false);
   // SIGEF Brasil do INCRA sem resposta completa: a ODS final exige justificativa do RT (decisão de 01/12/2026).
   const [sigefUnverifiedJustification, setSigefUnverifiedJustification] = useState("");
@@ -1593,6 +1679,7 @@ export function PecasTecnicasWorkspace({
           uf: municipalityUF.toLowerCase(),
           replaced_parcel_ids: overlapReview.replaced,
           replaced_justification: overlapReview.justification,
+          replaced_kind: overlapReview.kind,
           sigef_unverified_justification: sigefBrasilUnverified ? sigefUnverifiedJustification.trim() : "",
         }),
       }, "Gerando a ODS revisada");
@@ -1627,17 +1714,18 @@ export function PecasTecnicasWorkspace({
           uf: municipalityUF.toLowerCase(),
           replaced_parcel_ids: replaced,
           replaced_justification: justification,
+          replaced_kind: replacedKind,
           parcels: current.map(({number,name,vertices})=>{
             const ring=vertices.map(v=>[v.longitude,v.latitude]);
             return {number,name,geometry:{type:"Polygon",coordinates:[[...ring,ring[0]]]},
               vertices:vertices.map(v=>({sigef_vertex_code:v.sigef_vertex_code,longitude:v.longitude,latitude:v.latitude,
-                boundary_type:v.boundary_type}))};
+                boundary_type:v.boundary_type,sigef_method:v.sigef_method}))};
           }),
         }),
       }, "Analisando sobreposições");
       const payload = await response.json().catch(() => null);
       if (!response.ok) throw new Error(typeof payload?.detail === "string" ? payload.detail : "A análise de sobreposição não foi concluída.");
-      setOverlapReview({...payload, signature, replaced, justification});
+      setOverlapReview({...payload, signature, replaced, justification, kind: replacedKind}); setSketchItem(-1);
     } catch (error) {
       setOverlapError(error instanceof Error ? error.message : "Falha na análise de sobreposição.");
     } finally {
@@ -2866,12 +2954,20 @@ export function PecasTecnicasWorkspace({
                   e os vértices SIGEF já cadastrados ({municipalityUF}). O que <strong>impede o lançamento</strong> bloqueia a ODS final;
                   os avisos não impedem, mas podem levar ao indeferimento da análise.</p>
                 <label style={{display:"grid",gap:4}}>
-                  <span>Parcela SIGEF substituída por esta peça (retificação ou reenvio), se houver</span>
+                  <span>Parcela SIGEF que não deve impedir esta peça, se houver</span>
+                  <select value={replacedKind} onChange={e=>setReplacedKind(e.target.value as "SUBSTITUICAO"|"CANCELAMENTO")}>
+                    <option value="SUBSTITUICAO">Substituída por esta peça (retificação ou reenvio)</option>
+                    <option value="CANCELAMENTO">Pedido de cancelamento (parcela inserida irregularmente)</option>
+                  </select>
                   <input value={replacedParcelsText} onChange={e=>setReplacedParcelsText(e.target.value)}
                     placeholder="Código da parcela SIGEF (não o nome da área); separe vários por vírgula" />
                   {replacedParcelsText.trim()&&<textarea value={replacedJustification} onChange={e=>setReplacedJustification(e.target.value)}
-                    rows={2} placeholder="Justificativa (obrigatória): por que esta peça substitui a parcela informada" />}
-                  <small>A sobreposição com a parcela informada não bloqueia e fica registrada no relatório, com a justificativa, o usuário e a data. Informe só a parcela que esta peça substitui.</small>
+                    rows={2} placeholder={replacedKind==="CANCELAMENTO"
+                      ? "Justificativa (obrigatória): por que a parcela informada foi inserida irregularmente"
+                      : "Justificativa (obrigatória): por que esta peça substitui a parcela informada"} />}
+                  <small>{replacedKind==="CANCELAMENTO"
+                    ? "A ODS desta parcela é gerada para instruir o pedido de cancelamento, qualquer que seja o tamanho da sobreposição com a parcela informada. Fica registrado com a justificativa, o usuário e a data."
+                    : "A sobreposição com a parcela informada não bloqueia e fica registrada no relatório, com a justificativa, o usuário e a data. Informe só a parcela que esta peça substitui."}</small>
                 </label>
                 <button type="button" className="pecas-secondary" disabled={overlapBusy} onClick={()=>void runOverlapReview()}>
                   {overlapBusy?"Analisando…":"Analisar sobreposições"}</button>
@@ -2886,8 +2982,15 @@ export function PecasTecnicasWorkspace({
                     if(!rows.length)return null;
                     return <details key={level} open={level!=="INFORMATIVO"}>
                       <summary style={{cursor:"pointer",fontWeight:600,color}}>{label} ({rows.length})</summary>
-                      <ul style={{margin:"4px 0",paddingLeft:18}}>{rows.map((i,k)=><li key={k} style={{color}}>{i.message}
-                        {i.source&&<small style={{color:"#666"}}> · {i.source}{i.reference_date?` (${i.reference_date})`:""}</small>}</li>)}</ul>
+                      <ul style={{margin:"4px 0",paddingLeft:18}}>{rows.map((i)=>{const idx=overlapReview.items.indexOf(i);return <li key={idx} style={{color}}>
+                        {i.extent&&<strong style={{marginRight:6,padding:"0 6px",borderRadius:6,background:i.extent==="PEQUENA"?"#fdf0d5":"#f6dcd6",color:"#5a3b00"}}>
+                          {({QUASE_TOTAL:"Quase total",GRANDE:"Grande parte",PEQUENA:"Pequena parte"} as Record<string,string>)[i.extent]}</strong>}
+                        {i.message}
+                        {i.source&&<small style={{color:"#666"}}> · {i.source}{i.reference_date?` (${i.reference_date})`:""}</small>}
+                        {i.overlap_geometry&&<button type="button" className="pecas-secondary" style={{marginLeft:8,padding:"2px 8px"}}
+                          onClick={()=>setSketchItem(sketchItem===idx?-1:idx)}>{sketchItem===idx?"Fechar desenho":"Ver no desenho"}</button>}
+                        {sketchItem===idx&&i.overlap_geometry&&<OverlapSketch item={i} parcels={(()=>{try{return parcelsForOds().map(pc=>pc.vertices.map(v=>({code:String(v.sigef_vertex_code||""),lon:Number(v.longitude),lat:Number(v.latitude)})));}catch{return [];}})()}/>}
+                      </li>;})}</ul>
                     </details>;
                   })}
                   <details><summary style={{cursor:"pointer"}}>Bases consultadas</summary>

@@ -1,6 +1,7 @@
 """Rascunhos das peças técnicas, isolados pelo usuário autenticado."""
 from __future__ import annotations
 
+from typing import Literal
 from uuid import UUID
 from datetime import datetime, timezone
 from fastapi.responses import FileResponse
@@ -311,17 +312,22 @@ class OverlapReviewInput(BaseModel):
     # Parcelas SIGEF que esta peça substitui (retificação/reenvio), informadas pelo RT.
     replaced_parcel_ids: list[str] = Field(default_factory=list, max_length=20)
     replaced_justification: str = Field(default="", max_length=1000)
+    # SUBSTITUICAO (retificação/reenvio desta parcela) ou CANCELAMENTO (pedido de cancelamento
+    # de parcela inserida irregularmente). Nos dois casos a sobreposição com elas não impede a ODS.
+    replaced_kind: Literal["SUBSTITUICAO", "CANCELAMENTO"] = "SUBSTITUICAO"
 
 
-def _replacement_note(ids: list[str], justification: str, user) -> dict | None:
+def _replacement_note(ids: list[str], justification: str, user, kind: str = "SUBSTITUICAO") -> dict | None:
     """Parcela substituída exige justificativa; fica registrada com usuário e data."""
     if not [i for i in ids if str(i).strip()]:
         return None
     text = " ".join(justification.split())
     if len(text) < 15:
-        raise HTTPException(422, "Informe a justificativa da parcela SIGEF substituída (retificação ou reenvio).")
+        raise HTTPException(422, "Informe a justificativa do pedido de cancelamento da parcela SIGEF."
+                            if kind == "CANCELAMENTO" else
+                            "Informe a justificativa da parcela SIGEF substituída (retificação ou reenvio).")
     from datetime import datetime, timezone
-    return {"codes": [str(i).strip() for i in ids if str(i).strip()], "justification": text,
+    return {"kind": kind, "codes": [str(i).strip() for i in ids if str(i).strip()], "justification": text,
             "informed_by": getattr(user, "full_name", None) or getattr(user, "email", None),
             "informed_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
 
@@ -334,7 +340,7 @@ def overlap_review_route(
 ):
     """Sobreposição avançada: bloqueios da ODS final e avisos (gleba, SPU, áreas protegidas)."""
     from app.services.overlap_review import load_layers, review_overlaps
-    note = _replacement_note(payload.replaced_parcel_ids, payload.replaced_justification, user)
+    note = _replacement_note(payload.replaced_parcel_ids, payload.replaced_justification, user, payload.replaced_kind)
     try:
         layers = load_layers(db, payload.parcels, uf=payload.uf, near_m=payload.near_m)
         # Severidades são regra do sistema (decisão do RT em 01/12/2026), não parâmetro da requisição.
@@ -367,6 +373,9 @@ class ReviewedSigefOdsInput(BaseModel):
     # Parcelas SIGEF que esta peça substitui (retificação/reenvio), informadas pelo RT.
     replaced_parcel_ids: list[str] = Field(default_factory=list, max_length=20)
     replaced_justification: str = Field(default="", max_length=1000)
+    # SUBSTITUICAO (retificação/reenvio desta parcela) ou CANCELAMENTO (pedido de cancelamento
+    # de parcela inserida irregularmente). Nos dois casos a sobreposição com elas não impede a ODS.
+    replaced_kind: Literal["SUBSTITUICAO", "CANCELAMENTO"] = "SUBSTITUICAO"
     # Justificativa do RT quando o SIGEF Brasil do INCRA não pôde ser consultado.
     sigef_unverified_justification: str = Field(default="", max_length=1000)
     identification: dict = Field(default_factory=dict)
@@ -485,7 +494,7 @@ def export_reviewed_sigef_ods(
     # Sobreposição avançada: o que BLOQUEIA impede a ODS final (gleba, SPU e
     # demais avisos não impedem). Base indisponível fica "não verificada".
     from app.services.overlap_review import final_ods_check
-    replacement = _replacement_note(payload.replaced_parcel_ids, payload.replaced_justification, user)
+    replacement = _replacement_note(payload.replaced_parcel_ids, payload.replaced_justification, user, payload.replaced_kind)
     check = final_ods_check(db, payload.parcels, uf=payload.uf,
                             replaced_parcel_ids=payload.replaced_parcel_ids)
     blockers = check["blockers"]
@@ -515,7 +524,8 @@ def export_reviewed_sigef_ods(
     if replacement:
         # Registro permanente, só com a ODS montada: auditoria e snapshot da peça
         # (preservado nos salvamentos por _validated_snapshot).
-        write_audit(db, action="SIGEF_PARCELA_SUBSTITUIDA", user_id=user.id, details=replacement, **entity)
+        write_audit(db, action=("SIGEF_PARCELA_CANCELAMENTO" if replacement.get("kind") == "CANCELAMENTO"
+                                else "SIGEF_PARCELA_SUBSTITUIDA"), user_id=user.id, details=replacement, **entity)
         if owned is not None:
             owned.snapshot = {**(owned.snapshot or {}), "sigef_replacement": replacement}
     if unverified_note:

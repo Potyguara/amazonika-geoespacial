@@ -277,6 +277,39 @@ class OverlapReviewTests(unittest.TestCase):
         for wrong in ("FAZENDA BOA VISTA", "id-interno", "IMOVEL-1"):
             self.assertTrue(review_overlaps([parcel()], bases, replaced_parcel_ids=[wrong])["blocks_final_ods"])
 
+    def test_cancellation_request_never_blocks_and_is_labelled(self):
+        own = Feature("abc-123", "", box(-51.01, -0.01, -50.99, 0.01),
+                      {"status": "CERTIFICADA", "parcela_co": "abc-123"})
+        bases = full_bases(layer("SIGEF_CERTIFIED", own), layer("GLEBA", gleba_covering()))
+        result = review_overlaps([parcel()], bases, replaced_parcel_ids=["abc-123"],
+                                 replacement_note={"kind": "CANCELAMENTO", "justification": "Parcela inserida irregularmente."})
+        self.assertFalse(result["blocks_final_ods"])
+        [item] = [i for i in result["items"] if i["category"] == "PARCELA_CANCELAMENTO"]
+        self.assertIn("cancelamento", item["message"])
+        self.assertEqual(item["extent"], "QUASE_TOTAL")
+
+    def test_overlap_extent_classes_and_geometry(self):
+        from app.services.overlap_review import overlap_extent
+        self.assertEqual([overlap_extent(v) for v in (99.7, 50, 10, 9.9, 0.19)],
+                         ["QUASE_TOTAL", "GRANDE", "GRANDE", "PEQUENA", "PEQUENA"])
+        small = Feature("s1", "VIZINHA", box(-51.0, 0.0, -51.0 + D / 50, D), {"status": "CERTIFICADA"})
+        result = review_overlaps([parcel()], full_bases(layer("SIGEF_CERTIFIED", small), layer("GLEBA", gleba_covering())))
+        [item] = [i for i in result["items"] if i["category"] == "SIGEF_CERTIFIED"]
+        self.assertEqual(item["extent"], "PEQUENA")
+        self.assertEqual(item["overlap_geometry"]["type"], "Polygon")
+        self.assertIn("pequena parte", item["message"])
+
+    def test_small_overlap_vertex_hints(self):
+        from app.services.overlap_review import vertex_hints
+        other = box(-51.0, 0.0, -50.999, 0.001)
+        par = {"vertices": [{"sigef_vertex_code": "X-M-0001", "longitude": -50.9995, "latitude": 0.0005, "sigef_method": "PG1"},
+                            {"sigef_vertex_code": "X-M-0002", "longitude": -50.9, "latitude": 0.5}]}
+        [h] = vertex_hints(par, other)
+        self.assertEqual(h["vertex"], "X-M-0001")
+        self.assertTrue(h["inside"])
+        self.assertAlmostEqual(h["to_boundary_m"], 55.3, delta=1.0)
+        self.assertGreater(h["nearest_vertex_m"], h["to_boundary_m"])
+
     def test_spu_partial_no_duplicate_gleba_warning(self):
         gleba = Feature("G2", "Gleba Estadual", box(-51.01, -0.01, -51.0 + D / 2, 0.01))
         spu = Feature("S5", "Marinha", box(-51.0 + D / 2, -0.01, -50.99, 0.01))
