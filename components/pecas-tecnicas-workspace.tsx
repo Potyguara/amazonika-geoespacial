@@ -529,8 +529,8 @@ function OverlapCorrectionPanel({ item, vertices, onResult }: {
     <div style={{ display: "flex", flexWrap: "wrap", gap: 12, alignItems: "end" }}>
       <label style={{ display: "grid", gap: 4 }}>Como corrigir
         <select value={option} onChange={e => { setOption(e.target.value as typeof option); setResult(null); onResult(null); }}>
-          <option value="CERTIFICADOS">Usar vértices certificados</option>
-          <option value="NAO_CERTIFICADOS">Usar vértices não certificados</option>
+          <option value="CERTIFICADOS" disabled={!item.other_certified}>Usar vértices certificados{item.other_certified ? "" : " (a outra parcela não é certificada)"}</option>
+          <option value="NAO_CERTIFICADOS" disabled={Boolean(item.other_certified)}>Usar vértices não certificados{item.other_certified ? " (a outra parcela é certificada)" : ""}</option>
           <option value="PROPRIOS">Utilizar vértices próprios</option>
         </select></label>
       <label style={{ display: "grid", gap: 4 }}>Afastamento de segurança da divisa (m)
