@@ -250,6 +250,7 @@ export type TopconDraft = {
   stage: number;
   premium_step?:number;
   step_order?:number;
+  replaced_parcels?: string; replaced_justification?: string; replaced_kind?: string;
   ps4_closure?: { start: string; confirmed: boolean; signature?: string };
   ps4_selected_scene?: string;
   construction_skipped?: boolean;
@@ -436,8 +437,8 @@ type Props = {
 const premiumSteps = [
   { title: "Importação GNSS", detail: "Pontos e precisões TOPCON", stage: 0, target: "geo96-import" },
   { title: "Vértices do divisor", detail: "Seleção e ordenamento", stage: 0, target: "geo96-vertices" },
-  { title: "Conversão altimétrica", detail: "Resultado oficial do IBGE", stage: 0, target: "geo96-altimetry" },
-  { title: "Construção de vértices", detail: "PB1 base oficial ou PS4 orbital", stage: 0, target: "geo96-ps4" },
+  { title: "Construção de vértices", detail: "PA1/PA2, PB1 ou PS4 (se precisar)", stage: 0, target: "geo96-ps4" },
+  { title: "Conversão altimétrica", detail: "Fator IBGE de todos os vértices", stage: 0, target: "geo96-altimetry" },
   { title: "Áreas e vértices", detail: "Parcela M–V consolidada", stage: 1, target: "" },
   { title: "Identificação jurídica", detail: "Titular, matrícula e situação", stage: 4, target: "geo97-legal" },
   { title: "Sobreposições SIGEF", detail: "SIGEF Mensais e Brasil", stage: 0, target: "geo97-overlaps" },
@@ -449,7 +450,8 @@ const premiumSteps = [
 
 // Índices das etapas (Áreas e vértices e Identificação vêm antes das Sobreposições:
 // a ODS simulada precisa de método, tipo de limite, confrontantes e titular preenchidos).
-const STEP_AREAS = 4, STEP_LEGAL = 5, STEP_OVERLAPS = 6;
+// step_order 3: Construção (2) antes da Conversão altimétrica (3): os V construídos também precisam do fator do IBGE.
+const STEP_BUILD = 2, STEP_ALT = 3, STEP_AREAS = 4, STEP_LEGAL = 5, STEP_OVERLAPS = 6;
 
 const IBGE_HGEOHNOR_URL = "https://www.ibge.gov.br/geociencias/informacoes-sobre-posicionamento-geodesico/servicos-para-posicionamento-geodesico/31283-hgeohnor2020-modeloconversaoaltitudesgeometricasgnss-datumverticalsgb.html";
 
@@ -782,7 +784,15 @@ export function PecasTecnicasWorkspace({
   const [workflowNotice, setWorkflowNotice] = useState("");
   const jumpToWorkflow = (index: number) => {
     setShowAllTasks(false);
-    if (index >= STEP_AREAS && index <= 8 && selectedIds.length === 0 && !ps4Ready && topconBoundary.length >= 3) {
+    // Etapas em sequência: não se entra numa etapa cujas anteriores estão pendentes ou desatualizadas.
+    const blocker = stepBlocker(index);
+    if (blocker !== null) {
+      setPremiumStep(blocker);
+      setStage(premiumSteps[blocker].stage);
+      setWorkflowNotice(`Conclua primeiro “${premiumSteps[blocker].title}”: ${stepReason(blocker)}`);
+      return;
+    }
+    if (index >= STEP_AREAS && index <= 8 && (selectedIds.length === 0 || !geometryCurrent()) && !ps4Ready && topconBoundary.length >= 3) {
       // Perímetro pronto (M, P e V calculados por qualquer método): aplica a parcela sozinho
       // em vez de voltar ao passo 2 sem explicar.
       if (!adoptTopconGeometry()) {
@@ -792,11 +802,15 @@ export function PecasTecnicasWorkspace({
       }
       setPremiumStep(index);
       setStage(premiumSteps[index].stage);
-      setWorkflowNotice(`Parcela montada com os ${topconBoundary.length} vértices da sequência. Confira áreas e vértices.`);
+      const stale = selectedIds.length > 0;
+      if (stale && index > STEP_AREAS) { setPremiumStep(STEP_AREAS); setStage(premiumSteps[STEP_AREAS].stage); }
+      setWorkflowNotice(stale
+        ? `Os dados mudaram: a parcela foi remontada com os ${topconBoundary.length} vértices atuais. Confira áreas e vértices antes de seguir.`
+        : `Parcela montada com os ${topconBoundary.length} vértices da sequência. Confira áreas e vértices.`);
       return;
     }
     if (index >= STEP_AREAS && index <= 8 && selectedIds.length === 0) {
-      setPremiumStep(ps4Ready ? 3 : 1);
+      setPremiumStep(ps4Ready ? STEP_BUILD : 1);
       setStage(0);
       setWorkflowNotice(ps4Ready
         ? "Antes de gerar áreas, memorial ou planta, aplique a geometria M–V à parcela preliminar."
@@ -806,7 +820,7 @@ export function PecasTecnicasWorkspace({
     const item = premiumSteps[index];
     setPremiumStep(index);
     setStage(item.stage);
-    if (index === 3) {
+    if (index === STEP_BUILD) {
       if (topconBoundary.length < 2) {
         setWorkflowNotice("Para iniciar PB1 ou PS4, importe e selecione pelo menos dois marcos GNSS do divisor.");
         return;
@@ -1593,9 +1607,13 @@ export function PecasTecnicasWorkspace({
     setSigefRegistration(d.registration);
     setAreaNature(d.area_nature??"");setSncr(d.sncr??"");
     // step_order 2: Áreas (4) e Identificação (5) antes das Sobreposições (6). Rascunhos antigos: 4→6, 5→4, 6→5.
-    const savedStep = d.premium_step == null ? null
-      : d.step_order === 2 ? d.premium_step : ({4: STEP_OVERLAPS, 5: STEP_AREAS, 6: STEP_LEGAL} as Record<number, number>)[d.premium_step] ?? d.premium_step;
-    const restoredStep = savedStep ?? (d.stage>0?[0,STEP_AREAS,7,8,9][d.stage]:(d.pb1_closure?.confirmed||d.ps4_closure?.confirmed)?3:0);
+    // step_order 3: Construção (2) e Altimetria (3) trocaram de lugar.
+    const v2 = d.premium_step == null ? null
+      : (d.step_order ?? 1) >= 2 ? d.premium_step : ({4: STEP_OVERLAPS, 5: STEP_AREAS, 6: STEP_LEGAL} as Record<number, number>)[d.premium_step] ?? d.premium_step;
+    const savedStep = v2 == null ? null : (d.step_order ?? 1) >= 3 ? v2 : v2 === 2 ? STEP_ALT : v2 === 3 ? STEP_BUILD : v2;
+    const restoredStep = savedStep ?? (d.stage>0?[0,STEP_AREAS,7,8,9][d.stage]:(d.pb1_closure?.confirmed||d.ps4_closure?.confirmed)?STEP_BUILD:0);
+    setReplacedParcelsText(d.replaced_parcels ?? ""); setReplacedJustification(d.replaced_justification ?? "");
+    setReplacedKind(d.replaced_kind === "CANCELAMENTO" ? "CANCELAMENTO" : "SUBSTITUICAO");
     setStage(premiumSteps[restoredStep]?.stage ?? (d.stage >= 0 && d.stage <= 4 ? d.stage : 0));
     setPremiumStep(restoredStep);
     setTopconReview(null);
@@ -1642,7 +1660,8 @@ export function PecasTecnicasWorkspace({
     vertical_calculated: verticalCalculated,
     municipalities: sigefMunicipalities, situation: sigefSituation,
     cns: sigefCns, registration: sigefRegistration,
-    area_nature:areaNature, sncr, stage, premium_step:premiumStep, step_order:2,
+    area_nature:areaNature, sncr, stage, premium_step:premiumStep, step_order:3,
+    replaced_parcels: replacedParcelsText, replaced_justification: replacedJustification, replaced_kind: replacedKind,
     construction: {
       method: constructionMethod, pa2_variant: pa2Variant, pa_lines: paLines, pa_chains: paChains,
       witnesses: pa2Witnesses, distance: constructionDistance,
@@ -1783,7 +1802,7 @@ export function PecasTecnicasWorkspace({
           confrontant_cns:p.confrontant_cns??"",confrontant_registration:p.confrontant_registration??""};
       });
       setTopconBoundary(merged);onAdoptTopconParcels(groupTopconParcels(merged,data.title));
-      await onSavePiece(editableMemorial.trim(),{...draftForSave(),boundary:merged,stage:1,premium_step:STEP_AREAS,step_order:2});
+      await onSavePiece(editableMemorial.trim(),{...draftForSave(),boundary:merged,stage:1,premium_step:STEP_AREAS,step_order:3});
       setPa2Mode(false);setStage(1);setPremiumStep(STEP_AREAS);
       setSavedPieceNotice("Vértices PS1 calculados e incorporados. Confira a parcela.");
     }catch(e){setPs1Notice(e instanceof Error?e.message:"Falha na conclusão PS1.");}
@@ -2334,8 +2353,8 @@ export function PecasTecnicasWorkspace({
     setRemeasureLog((old) => [...old, ...entries]);
     setRemeasure(null);
     setRemeasureNotice(`${entries.length} marco(s) atualizado(s): ${entries.map((e) => e.code).join(", ")}. `
-      + "Refaça: fator do IBGE desses pontos (passo 3)"
-      + (touched.length ? ", as paralelas que usam esses marcos (passo 4)" : "")
+      + "Refaça: " + (touched.length ? "as paralelas que usam esses marcos (passo 3), " : "")
+      + "o fator do IBGE desses pontos (passo 4)"
       + ", a análise de sobreposição e a ODS. O restante da peça foi mantido.");
   };
   const undoPaChainInsertion = (chain: PaChain) => {
@@ -2933,7 +2952,7 @@ export function PecasTecnicasWorkspace({
           const northern=vertices.reduce((best,v,i)=>Number(v.latitude)>Number(vertices[best].latitude)||(Number(v.latitude)===Number(vertices[best].latitude)&&Number(v.longitude)<Number(vertices[best].longitude))?i:best,0);
           return [...vertices.slice(northern),...vertices.slice(0,northern)];
         })()}]);
-      await onSavePiece("",{...draftForSave(),pb1_closure:{start:pb1Start,confirmed:true,signature:pb1Signature},stage:0,premium_step:3,step_order:2});
+      await onSavePiece("",{...draftForSave(),pb1_closure:{start:pb1Start,confirmed:true,signature:pb1Signature},stage:0,premium_step:STEP_BUILD,step_order:3});
       if(finish){setPb1ConfirmedSignature(pb1Signature);setPb1ClosureConfirmed(true);}
       onDataChange("plantHeading","PLANTA PRELIMINAR PB1 — NÃO CERTIFICADA");
       onDataChange("memorialHeading","MEMORIAL PRELIMINAR PB1 — NÃO CERTIFICADO");
@@ -3246,6 +3265,56 @@ export function PecasTecnicasWorkspace({
     scale: data.scale, customScale: data.customScale, layoutTemplate: data.layoutTemplate, rasterKey, elements, declination, surveyDate, situationKey, situationToken: situationSaved?.token, memorialRevision: memorialSaved ? editableMemorial : null,
   });
   const pdfReady = Boolean(pdfBlob && lastPdfKey.current === pdfKey);
+  // ---- Dependência entre etapas (cada uma vale só com os dados atuais) ----
+  const altitudeNeeded = () => topconBoundary.filter((point) => topconPreview?.points.some((o) => o.name === point.name)
+    || (Boolean(point.derived_calculation) && !["PS4", "PB1", "PS1"].includes(point.sigef_method)
+        && Number.isFinite(point.ellipsoidal_height_m as number)));
+  function geometryCurrent(): boolean {
+    if (!selectedIds.length) return false;
+    if (pb1Ready || ps4Ready) return true;
+    // Tolerância ~1 cm (ida e volta de projeção no mapa).
+    const have = polygons.filter((p) => selectedIds.includes(p.id)).flatMap((p) => p.coordinates ?? []);
+    const want = topconBoundary.filter((b) => b.longitude != null && b.latitude != null);
+    const near = (lon: number, lat: number) => have.some(([x, y]) => Math.abs(x - lon) < 1e-7 && Math.abs(y - lat) < 1e-7);
+    return want.length > 0 && want.length === have.length && want.every((b) => near(b.longitude!, b.latitude!));
+  }
+  function stepDone(i: number): boolean {
+    switch (i) {
+      case 0: return Boolean(topconPreview);
+      case 1: return topconBoundary.length >= 3;
+      case STEP_BUILD: return constructionSkipped || pb1Ready || ps4Ready
+        || (topconBoundary.some((p) => Boolean(p.derived_calculation)) && paChains.every((c) => !c.error));
+      case STEP_ALT: { const need = altitudeNeeded();
+        return need.length > 0 && Boolean(verticalCalculated) && need.every((p) => verticalCalculated!.some((r) => r.name === p.name)); }
+      case STEP_AREAS: return geometryCurrent();
+      case STEP_OVERLAPS: return Boolean(overlapReview && overlapReviewCurrent() && !overlapReview.blocks_final_ods);
+      default: return true;
+    }
+  }
+  function stepReason(i: number): string {
+    switch (i) {
+      case 0: return "importe o relatório GNSS.";
+      case 1: return "selecione e ordene pelo menos 3 vértices do divisor.";
+      case STEP_BUILD: return paChains.some((c) => c.error)
+        ? "há paralela a recalcular (marco remedido ou dado alterado)."
+        : "calcule e insira os vértices construídos, ou indique que o perímetro não precisa deles.";
+      case STEP_ALT: { const miss = altitudeNeeded().filter((p) => !verticalCalculated?.some((r) => r.name === p.name));
+        return miss.length ? `faltam as altitudes de ${miss.length} vértice(s) (${miss.slice(0, 4).map((p) => p.sigef_vertex_code || p.name).join(", ")}${miss.length > 4 ? "…" : ""}): exporte, rode no IBGE, importe e calcule.`
+          : "calcule as altitudes normais."; }
+      case STEP_AREAS: return "a parcela é de antes da última alteração: confira áreas e vértices.";
+      case STEP_OVERLAPS: return overlapReview && overlapReviewCurrent()
+        ? "resolva o que impede a ODS na análise de sobreposições."
+        : "rode a análise de sobreposições com os dados atuais.";
+      default: return "";
+    }
+  }
+  /** Primeira etapa anterior a `index` que impede a entrada; null se pode entrar. */
+  function stepBlocker(index: number): number | null {
+    const required = [0, 1, STEP_BUILD, STEP_ALT].filter((k) => k < index);
+    if (index === 9) required.push(STEP_OVERLAPS);
+    for (const k of required) if (!stepDone(k)) return k;
+    return null;
+  }
   const verifiedProgress = [
     Boolean(topconPreview),
     topconBoundary.length>=3,
@@ -3418,14 +3487,18 @@ export function PecasTecnicasWorkspace({
             <p>Passo {premiumStep + 1} de {premiumSteps.length} · {verifiedProgress}/9 marcos de progresso concluídos</p>
           </div>
           <nav className="geo96-sidebar-nav" aria-label="Etapas do projeto">
-            {premiumSteps.map((item, index) => (
-              <button type="button" key={item.title} onClick={() => jumpToWorkflow(index)}
+            {premiumSteps.map((item, index) => {
+              const locked = index !== premiumStep && stepBlocker(index) !== null;
+              const done = stepDone(index);
+              const stale = index < premiumStep && !stepDone(index);
+              return <button type="button" key={item.title} onClick={() => jumpToWorkflow(index)}
                 aria-current={premiumStep === index ? "step" : undefined}
-                className={premiumStep === index ? "current" : index < premiumStep ? "completed" : ""}>
-                <span className="geo96-step-index">{index < premiumStep ? <Check size={13}/> : index + 1}</span>
-                <span><strong>{item.title}</strong><small>{item.detail}</small></span>
-              </button>
-            ))}
+                title={locked ? "Bloqueada: conclua antes “" + premiumSteps[stepBlocker(index)!].title + "”" : stale ? "Desatualizada: " + stepReason(index) : undefined}
+                className={premiumStep === index ? "current" : stale ? "stale" : locked ? "locked" : done && index < premiumStep ? "completed" : ""}>
+                <span className="geo96-step-index">{premiumStep === index ? index + 1 : stale ? "!" : locked ? "🔒" : done && index < premiumStep ? <Check size={13}/> : index + 1}</span>
+                <span><strong>{item.title}</strong><small>{stale ? "Refazer: dados mudaram" : locked ? "Bloqueada" : item.detail}</small></span>
+              </button>;
+            })}
           </nav>
           <p className="geo96-sidebar-foot">Os dados originais GNSS são preservados. As etapas PS4
             permanecem preliminares até revisão do responsável técnico.</p>
@@ -3613,7 +3686,7 @@ export function PecasTecnicasWorkspace({
                   A pré-validação SIGEF e a edição manual de sigmas são procedimentos
                   separados desta seleção.</p>
               </>}
-              {premiumStep===2 && <>
+              {premiumStep===STEP_ALT && <>
                 <h4>Altitudes normais — IBGE hgeoHNOR2020</h4>
                 <div className="geo-steps">
                   <section className="geo-step-card">
@@ -3677,7 +3750,7 @@ export function PecasTecnicasWorkspace({
                 {topconBoundary.some(p=>["PS4","PB1","PS1"].includes(p.sigef_method))&&<p className="pecas-note">A altitude dos V por PS4, PB1 ou PS1 exige fonte adicional
                   tecnicamente apropriada; não será estimada como se fosse GNSS.</p>}
               </>}
-              {premiumStep===3 && <>
+              {premiumStep===STEP_BUILD && <>
                 <h4>Construção de vértices adicionais</h4>
                 <p>Se os marcos GNSS já definem todo o perímetro, dispense esta etapa. Caso contrário, abra o editor e escolha o método de posicionamento adequado.</p>
                 <label className="pecas-check">
@@ -3708,7 +3781,7 @@ export function PecasTecnicasWorkspace({
               <details className="pecas-advanced"><summary>Ferramentas legadas (transição)</summary><button type="button" className="pecas-secondary" onClick={()=>setShowAllTasks(true)}>Abrir ferramentas anteriores</button></details>
             </div>
             {premiumStep===1&&topconPreview&&<div className="geo97-map-aside"><BoundaryOrderMap points={topconPreview.points} ordered={topconBoundary}/></div>}
-            {premiumStep===3&&<div className="geo97-map-aside">
+            {premiumStep===STEP_BUILD&&<div className="geo97-map-aside">
               <SituationMapPreview
                 geometry={displaySituationGeometry}
                 geometryKey={displaySituationKey}
@@ -4913,7 +4986,7 @@ export function PecasTecnicasWorkspace({
                     return;
                   }
                   await onSavePiece(editableMemorial.trim() ? editableMemorial : "", draftForSave());
-                  setPa2Mode(false);setStage(0);setPremiumStep(3);
+                  setPa2Mode(false);setStage(0);setPremiumStep(STEP_BUILD);
                   setSavedPieceNotice(constructionMethod === "PS4"
                     ? "Prévia PS4 fechada e rascunho salvo — pendente de acurácia orbital"
                     : "Construção salva e prévia atualizada");
@@ -4932,7 +5005,7 @@ export function PecasTecnicasWorkspace({
             <button type="button" className="pecas-secondary" disabled={actionBusy||pb1Busy||ps1Busy}
               onClick={()=>void runAction(async()=>{
                 await onSavePiece(editableMemorial.trim(),draftForSave());
-                setPa2Mode(false);setStage(0);setPremiumStep(3);
+                setPa2Mode(false);setStage(0);setPremiumStep(STEP_BUILD);
                 setSavedPieceNotice("Rascunho salvo. Editor fechado sem aprovação técnica.");
               })}>Fechar e salvar</button>
           </div>

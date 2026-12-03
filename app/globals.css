@@ -6792,3 +6792,8 @@ button[data-busy="true"]::after {
 .pecas-workspace fieldset.pecas-card .pecas-field > span { white-space: normal; overflow: visible; text-overflow: clip; }
 .pecas-workspace fieldset.pecas-card .pecas-field select,
 .pecas-workspace fieldset.pecas-card .pecas-field input { width: 100%; max-width: 100%; min-width: 0; }
+/* Etapas dependentes: desatualizada (âmbar) e bloqueada (apagada). */
+.pecas-workspace .geo96-sidebar-nav button.stale .geo96-step-index {background:#f2b544;color:#3d2a00;border-color:#f2b544;font-weight:800;}
+.pecas-workspace .geo96-sidebar-nav button.stale small {color:#ffd98a;}
+.pecas-workspace .geo96-sidebar-nav button.locked {opacity:.55;}
+.pecas-workspace .geo96-sidebar-nav button.locked .geo96-step-index {font-size:11px;}
