@@ -118,3 +118,53 @@ export function offsetSide(r: Pt[], i: number, d: number): [Pt, Pt] {
   };
   return [meet(prev, a, a2, b2, a2), meet(next, b, a2, b2, b2)];
 }
+
+/**
+ * Ponto da divisa de `others` mais próximo de p, empurrado para fora delas pela folga `gap` (m).
+ * Serve para "encostar" o vértice na divisa vizinha deixando um afastamento escolhido.
+ */
+export function snapOutside(p: Pt, others: Pt[][], gap: number): Pt | null {
+  let best: { c: Pt; d: number; a: Pt; b: Pt; ring: Pt[] } | null = null;
+  for (const r of others) for (let j = 0; j < r.length; j++) {
+    const a = r[j], b = r[(j + 1) % r.length];
+    const dx = b[0] - a[0], dy = b[1] - a[1], l2 = dx * dx + dy * dy;
+    const t = l2 ? Math.max(0, Math.min(1, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / l2)) : 0;
+    const c: Pt = [a[0] + t * dx, a[1] + t * dy];
+    const d = Math.hypot(p[0] - c[0], p[1] - c[1]);
+    if (!best || d < best.d) best = { c, d, a, b, ring: r };
+  }
+  if (!best) return null;
+  const inside = others.some((r) => pointInRing(p, r));
+  let ux: number, uy: number;
+  if (best.d > 1e-9) {
+    ux = (inside ? best.c[0] - p[0] : p[0] - best.c[0]) / best.d;
+    uy = (inside ? best.c[1] - p[1] : p[1] - best.c[1]) / best.d;
+  } else {
+    const len = Math.hypot(best.b[0] - best.a[0], best.b[1] - best.a[1]) || 1;
+    ux = -(best.b[1] - best.a[1]) / len; uy = (best.b[0] - best.a[0]) / len;
+    if (pointInRing([best.c[0] + ux * 1e-3, best.c[1] + uy * 1e-3], best.ring)) { ux = -ux; uy = -uy; }
+  }
+  return [best.c[0] + ux * gap, best.c[1] + uy * gap];
+}
+
+/** Blocos XYZ (Web Mercator) que cobrem a janela lon/lat, no zoom adequado a `metersPerPixel`. */
+export function tilesForView(west: number, south: number, east: number, north: number,
+  metersPerPixel: number, maxZoom: number, maxTiles = 80) {
+  const lat = (south + north) / 2;
+  let z = Math.ceil(Math.log2(156543.034 * Math.cos(lat * Math.PI / 180) / Math.max(metersPerPixel, 1e-6)));
+  z = Math.max(1, Math.min(maxZoom, z));
+  for (; z >= 1; z--) {
+    const n = 2 ** z;
+    const tx = (lon: number) => Math.floor((lon + 180) / 360 * n);
+    const ty = (la: number) => Math.floor((1 - Math.asinh(Math.tan(la * Math.PI / 180)) / Math.PI) / 2 * n);
+    const x0 = tx(west), x1 = tx(east), y0 = ty(north), y1 = ty(south);
+    if ((x1 - x0 + 1) * (y1 - y0 + 1) > maxTiles) continue;
+    const lonOf = (x: number) => x / n * 360 - 180;
+    const latOf = (y: number) => Math.atan(Math.sinh(Math.PI * (1 - 2 * y / n))) * 180 / Math.PI;
+    const out: Array<{ z: number; x: number; y: number; west: number; east: number; north: number; south: number }> = [];
+    for (let x = x0; x <= x1; x++) for (let y = y0; y <= y1; y++)
+      out.push({ z, x, y, west: lonOf(x), east: lonOf(x + 1), north: latOf(y), south: latOf(y + 1) });
+    return out;
+  }
+  return [];
+}

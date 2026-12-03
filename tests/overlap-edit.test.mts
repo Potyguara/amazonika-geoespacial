@@ -29,3 +29,15 @@ test("detecta cruzamento", () => {
   assert.equal(selfIntersects(sq(0, 0, 1)), false);
   assert.equal(selfIntersects([[0, 0], [1, 1], [1, 0], [0, 1]]), true);
 });
+
+test("encostar na divisa com folga e blocos da imagem", async () => {
+  const { snapOutside, tilesForView } = await import("../lib/overlap-edit.ts");
+  const other = sq(10, 0, 10);
+  const p = snapOutside([12, 5], [other], 0.1)!; // dentro: sai pela divisa oeste
+  assert.ok(Math.abs(p[0] - 9.9) < 1e-9 && Math.abs(p[1] - 5) < 1e-9, String(p));
+  const q = snapOutside([8, 5], [other], 0.5)!; // fora: fica a 0,5 m
+  assert.ok(Math.abs(q[0] - 9.5) < 1e-9, String(q));
+  const t = tilesForView(-51.3745, 0.2162, -51.3740, 0.2166, 0.02, 20);
+  assert.ok(t.length > 0 && t.length <= 80 && t.every(b => b.z === 20 && b.west < b.east && b.south < b.north));
+  for (const b of t) assert.ok(b.east > -51.3745 && b.west < -51.3740);
+});

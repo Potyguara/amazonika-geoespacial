@@ -16,7 +16,7 @@ import { getApiUrl } from "@/lib/api";
 import { buildPs4Closure } from "@/lib/ps4-closure";
 import { lonLatToSirgasUtm } from "@/lib/utm-sirgas-preview";
 import { autoMatch, hasSigmas, remeasurableMarks, shiftBetween } from "@/lib/remeasure-marks";
-import { distToRing, intersectionArea, offsetSide, pointInRing, segmentTouches, selfIntersects } from "@/lib/overlap-edit";
+import { distToRing, intersectionArea, offsetSide, pointInRing, segmentTouches, selfIntersects, snapOutside, tilesForView } from "@/lib/overlap-edit";
 import { estimatePs4NormalAltitudes } from "@/lib/ps4-normal-altitude-preview";
 import { evaluatePs4Controls, type Ps4Quality, type Ps4Control } from "@/lib/ps4-quality";
 import { autoPolygon } from "@/lib/auto-polygon";
@@ -700,21 +700,71 @@ function OverlapCorrectionPanel({ item, vertices, onResult, simulationBody, manu
 }
 
 /** Desenho da sobreposição: parcela (verde), outra área (cinza), área sobreposta (vermelho) e vértices envolvidos. */
-function OverlapSketch({ item, parcels, odsVertices = [], simulationBody }: {
+type SketchImagery = { id: string; label: string; url: string; maxZoom: number };
+const BASE_IMAGERY: Array<SketchImagery & { api?: boolean }> = [
+  { id: "google", label: "Google Satélite", url: "/google-tiles/tiles/{z}/{x}/{y}", maxZoom: 20, api: true },
+  { id: "mapbox", label: "Mapbox Satélite", url: "/mapbox-satellite/tiles/{z}/{x}/{y}", maxZoom: 20, api: true },
+  { id: "esri", label: "Esri World Imagery", url: "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}", maxZoom: 19 },
+];
+const fmtLen = (m: number) => m < 1 ? `${Math.round(m * 100)} cm` : `${m.toLocaleString("pt-BR")} m`;
+
+function OverlapSketch({ item, parcels, odsVertices = [], simulationBody, imagery = [] }: {
   item: { overlap_geometry?: GeoJsonArea | null; other_geometry?: GeoJsonArea | null; vertex_hints?: VertexHint[];
     overlap_m2?: number; extent?: string; other_certified?: boolean; message?: string };
   parcels: Array<Array<{ code: string; lon: number; lat: number }>>;
   odsVertices?: Array<Array<Record<string, unknown>>>;
   simulationBody?: () => Record<string, unknown>;
+  imagery?: SketchImagery[];
 }) {
   const [whole, setWhole] = useState(false);
+  // Janela do desenho em metros locais (centro e largura); null = enquadrar a sobreposição.
+  const [view, setView] = useState<{ cx: number; cy: number; w: number } | null>(null);
+  const [pxW, setPxW] = useState(640);
+  const [pan, setPan] = useState<{ x: number; y: number; cx: number; cy: number } | null>(null);
+  const [sel, setSel] = useState<{ kind: "v"; code: string } | { kind: "s"; i: number } | null>(null);
+  const [imgId, setImgId] = useState("");
+  const [imgOpacity, setImgOpacity] = useState(0.9);
+  const [avail, setAvail] = useState({ google: false, mapbox: false });
+  const [googleReady, setGoogleReady] = useState(false);
+  const [imgError, setImgError] = useState("");
+  const [gap, setGap] = useState("0,10");
+  const [typed, setTyped] = useState({ lat: "", lon: "", dist: "", az: "" });
+  const wheelRef = useRef<(e: WheelEvent) => void>(() => {});
+  useEffect(() => {
+    let active = true;
+    const status = (p: string) => fetch(getApiUrl() + p, { credentials: "include" })
+      .then(r => r.ok ? r.json() : { enabled: false }).then(d => Boolean(d.enabled)).catch(() => false);
+    void Promise.all([status("/google-tiles/status"), status("/mapbox-satellite/status")]).then(([google, mapbox]) => {
+      if (!active) return;
+      setAvail({ google, mapbox });
+      setImgId(old => old || (google ? "google" : "esri"));
+    });
+    return () => { active = false; };
+  }, []);
+  useEffect(() => {
+    if (imgId !== "google" || googleReady) return;
+    let active = true;
+    setImgError("");
+    void fetch(getApiUrl() + "/google-tiles/session", { credentials: "include" })
+      .then(r => { if (!r.ok) throw new Error("Sessão Google indisponível."); if (active) setGoogleReady(true); })
+      .catch(e => { if (active) setImgError(e instanceof Error ? e.message : "Falha Google."); });
+    return () => { active = false; };
+  }, [imgId, googleReady]);
+  const svgRef = useRef<SVGSVGElement | null>(null);
+  useEffect(() => {
+    const el = svgRef.current; if (!el) return;
+    const onWheel = (e: WheelEvent) => wheelRef.current(e);
+    el.addEventListener("wheel", onWheel, { passive: false });
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(() => setPxW(el.clientWidth || 640)) : null;
+    ro?.observe(el); setPxW(el.clientWidth || 640);
+    return () => { el.removeEventListener("wheel", onWheel); ro?.disconnect(); };
+  }, []);
   const [correction, setCorrection] = useState<OverlapCorrection | null>(null);
   const [manualMode, setManualMode] = useState(false);
   const [manual, setManual] = useState<Record<string, [number, number]>>({});
   // Arrasto: vértice (posição nova) ou lado (recuo paralelo, pontas deslizando nos lados vizinhos).
   const [drag, setDrag] = useState<{ kind: "v"; code: string; lon: number; lat: number }
     | { kind: "s"; i: number; start: [number, number]; cur: [number, number] } | null>(null);
-  const svgRef = useRef<SVGSVGElement | null>(null);
   const overlap = geoRings(item.overlap_geometry);
   const other = geoRings(item.other_geometry);
   const hints = item.vertex_hints ?? [];
@@ -735,18 +785,43 @@ function OverlapSketch({ item, parcels, odsVertices = [], simulationBody }: {
   const lat0 = focus.reduce((a, p) => a + p[1], 0) / focus.length;
   const kx = 111320 * Math.cos(lat0 * Math.PI / 180), ky = 110540;
   const xs = focus.map(p => p[0] * kx), ys = focus.map(p => p[1] * ky);
-  let minX = Math.min(...xs), maxX = Math.max(...xs), minY = Math.min(...ys), maxY = Math.max(...ys);
-  const pad = Math.max((maxX - minX), (maxY - minY), 20) * 0.25;
-  minX -= pad; maxX += pad; minY -= pad; maxY += pad;
-  const W = 640, H = 420, scale = Math.min(W / (maxX - minX), H / (maxY - minY));
+  const W = 640, H = 420;
+  const fit = (() => {
+    const x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys);
+    const pad = Math.max(x1 - x0, y1 - y0, 20) * 0.25;
+    return { cx: (x0 + x1) / 2, cy: (y0 + y1) / 2, w: Math.max(x1 - x0 + 2 * pad, (y1 - y0 + 2 * pad) * W / H) };
+  })();
+  const v = view ?? fit;
+  const scale = W / v.w, Hm = v.w * H / W;
+  const minX = v.cx - v.w / 2, minY = v.cy - Hm / 2;
   const X = (lon: number) => (lon * kx - minX) * scale, Y = (lat: number) => H - (lat * ky - minY) * scale;
-  const path = (ring: Array<[number, number]>) => "M" + ring.map(([lo, la]) => X(lo).toFixed(1) + "," + Y(la).toFixed(1)).join("L") + "Z";
-  const widthM = (maxX - minX);
-  const bar = [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000].find(b => b * scale >= 80) ?? 2000;
-  const toLonLat = (ev: { clientX: number; clientY: number }): [number, number] | null => {
+  const path = (ring: Array<[number, number]>) => "M" + ring.map(([lo, la]) => X(lo).toFixed(2) + "," + Y(la).toFixed(2)).join("L") + "Z";
+  const widthM = v.w;
+  const mpp = v.w / (pxW || W); // metros por pixel de tela
+  const bar = [0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000].find(b => b * scale >= 80) ?? 2000;
+  const MIN_W = 0.4, MAX_W = fit.w * 20;
+  // Zoom mantendo fixo o ponto (px, py) do desenho (coordenadas do viewBox).
+  const zoomAt = (factor: number, px = W / 2, py = H / 2) => {
+    const mx = minX + px / scale, my = minY + (H - py) / scale;
+    const w = Math.max(MIN_W, Math.min(MAX_W, v.w * factor)), s = W / w;
+    setView({ cx: mx - px / s + w / 2, cy: my - (H - py) / s + w * H / W / 2, w });
+  };
+  const svgPoint = (ev: { clientX: number; clientY: number }) => {
     const svg = svgRef.current; const ctm = svg?.getScreenCTM(); if (!svg || !ctm) return null;
     const pt = svg.createSVGPoint(); pt.x = ev.clientX; pt.y = ev.clientY;
-    const q = pt.matrixTransform(ctm.inverse());
+    return pt.matrixTransform(ctm.inverse());
+  };
+  wheelRef.current = (e: WheelEvent) => {
+    e.preventDefault();
+    const q = svgPoint(e); zoomAt(e.deltaY > 0 ? 1.25 : 0.8, q?.x, q?.y);
+  };
+  const lib = [...BASE_IMAGERY.filter(i => i.id === "esri" || avail[i.id as "google" | "mapbox"])
+    .map(i => ({ ...i, url: i.api ? getApiUrl() + i.url : i.url })), ...imagery];
+  const img = lib.find(i => i.id === imgId);
+  const tiles = img && (img.id !== "google" || googleReady)
+    ? tilesForView(minX / kx, minY / ky, (minX + v.w) / kx, (minY + Hm) / ky, mpp, img.maxZoom) : [];
+  const toLonLat = (ev: { clientX: number; clientY: number }): [number, number] | null => {
+    const q = svgPoint(ev); if (!q) return null;
     return [(q.x / scale + minX) / kx, ((H - q.y) / scale + minY) / ky];
   };
   const metersBetween = (a: [number, number], b: [number, number]) => Math.hypot((b[0] - a[0]) * kx, (b[1] - a[1]) * ky);
@@ -786,22 +861,84 @@ function OverlapSketch({ item, parcels, odsVertices = [], simulationBody }: {
     });
     setDrag(null);
   };
+  // Ajuste fino: setas, coordenada digitada e encostar na divisa com folga.
+  const selIdx = sel?.kind === "v" ? target.findIndex(t => codeOf(t) === sel.code) : -1;
+  const moveTo = (code: string, ll: [number, number]) => setManual(old => ({ ...old, [code]: ll }));
+  const nudge = (dxm: number, dym: number) => {
+    if (!manualMode || !sel) return;
+    if (sel.kind === "v") { if (selIdx < 0) return; const p = baseLL[selIdx]; moveTo(sel.code, [p[0] + dxm / kx, p[1] + dym / ky]); return; }
+    const ring = baseLL.map(toM), n = ring.length, a = ring[sel.i], b = ring[(sel.i + 1) % n];
+    const len = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1;
+    const [na, nb] = offsetSide(ring, sel.i, (dxm * -(b[1] - a[1]) + dym * (b[0] - a[0])) / len);
+    setManual(old => ({ ...old, [codeOf(target[sel.i])]: fromM(na), [codeOf(target[(sel.i + 1) % n])]: fromM(nb) }));
+  };
+  const num = (s: string) => Number(s.trim().replace(",", "."));
+  const snapSel = () => {
+    if (selIdx < 0 || sel?.kind !== "v") return;
+    const g = num(gap); if (!Number.isFinite(g) || g < 0) return;
+    const p = snapOutside(toM(baseLL[selIdx]), otherM, g); if (p) moveTo(sel.code, fromM(p));
+  };
+  const typeCoord = () => {
+    if (selIdx < 0 || sel?.kind !== "v") return;
+    const la = num(typed.lat), lo = num(typed.lon);
+    if (Number.isFinite(la) && Number.isFinite(lo) && Math.abs(la) <= 90 && Math.abs(lo) <= 180) moveTo(sel.code, [lo, la]);
+  };
+  const typeShift = () => {
+    const d = num(typed.dist), az = num(typed.az) * Math.PI / 180;
+    if (Number.isFinite(d) && Number.isFinite(az)) nudge(d * Math.sin(az), d * Math.cos(az));
+  };
+  const focusSel = () => {
+    const i = selIdx >= 0 ? selIdx : sel?.kind === "s" ? sel.i : target.findIndex((_, k) => editableV(k));
+    if (i < 0 || !ringM[i]) return;
+    const q = sel?.kind === "s" ? ringM[(i + 1) % ringM.length] : ringM[i];
+    setView({ cx: (ringM[i][0] + q[0]) / 2, cy: (ringM[i][1] + q[1]) / 2, w: Math.max(4, Math.hypot(q[0] - ringM[i][0], q[1] - ringM[i][1]) * 1.3) });
+  };
+  const onImagery = !!img;
   return <div style={{ display: "grid", gap: 6, margin: "6px 0", color: "#222" }}>
-    <svg ref={svgRef} viewBox={`0 0 ${W} ${H}`} style={{ width: "100%", maxWidth: W, background: "#fbfaf6",
-      border: manualMode ? "2px solid #0b5cad" : "1px solid #d7e2dc", borderRadius: 8, touchAction: manualMode ? "none" : undefined }}
+    <div style={{ display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center", fontSize: 13 }}>
+      <button type="button" className="pecas-secondary" style={{ padding: "2px 10px" }} onClick={() => zoomAt(0.5)} title="Aproximar (roda do mouse)">+</button>
+      <button type="button" className="pecas-secondary" style={{ padding: "2px 10px" }} onClick={() => zoomAt(2)} title="Afastar">−</button>
+      <button type="button" className="pecas-secondary" style={{ padding: "2px 8px" }} onClick={() => setView(null)}>Enquadrar sobreposição</button>
+      {manualMode && <button type="button" className="pecas-secondary" style={{ padding: "2px 8px" }} onClick={focusSel}>Enquadrar vértice</button>}
+      <label style={{ display: "flex", gap: 4, alignItems: "center" }}>Imagem
+        <select value={imgId} onChange={e => setImgId(e.target.value)}>
+          <option value="none">Sem imagem</option>
+          {lib.map(i => <option key={i.id} value={i.id}>{i.label}</option>)}
+        </select></label>
+      {onImagery && <label style={{ display: "flex", gap: 4, alignItems: "center" }}>Opacidade
+        <input type="range" min={0.2} max={1} step={0.05} value={imgOpacity} onChange={e => setImgOpacity(Number(e.target.value))} /></label>}
+      <span style={{ color: "#555" }}>Escala ≈ 1:{Math.max(1, Math.round(mpp / 0.0002646)).toLocaleString("pt-BR")} · 1 px ≈ {mpp < 0.01 ? `${(mpp * 1000).toLocaleString("pt-BR", { maximumFractionDigits: 1 })} mm` : `${(mpp * 100).toLocaleString("pt-BR", { maximumFractionDigits: 1 })} cm`}</span>
+    </div>
+    {imgError && <small role="alert" style={{ color: "#8d1f12" }}>{imgError}</small>}
+    <svg ref={svgRef} viewBox={`0 0 ${W} ${H}`} tabIndex={0} style={{ width: "100%", maxWidth: 960, background: onImagery ? "#222" : "#fbfaf6",
+      border: manualMode ? "2px solid #0b5cad" : "1px solid #d7e2dc", borderRadius: 8, touchAction: "none", cursor: pan ? "grabbing" : "grab", outline: "none" }}
       role="img" aria-label="Desenho da sobreposição"
-      onPointerMove={e => { if (!drag) return; const ll = toLonLat(e); if (!ll) return;
+      onPointerDown={e => { if (drag) return; (e.currentTarget as Element).setPointerCapture?.(e.pointerId);
+        setPan({ x: e.clientX, y: e.clientY, cx: v.cx, cy: v.cy }); }}
+      onPointerMove={e => {
+        if (pan) { setView({ cx: pan.cx - (e.clientX - pan.x) * mpp, cy: pan.cy + (e.clientY - pan.y) * mpp, w: v.w }); return; }
+        if (!drag) return; const ll = toLonLat(e); if (!ll) return;
         setDrag(drag.kind === "v" ? { ...drag, lon: ll[0], lat: ll[1] } : { ...drag, cur: ll }); }}
-      onPointerUp={commit} onPointerLeave={commit}>
+      onPointerUp={() => { setPan(null); commit(); }} onPointerLeave={() => { setPan(null); commit(); }}
+      onKeyDown={e => {
+        const step = e.shiftKey ? 0.1 : e.altKey ? 0.001 : 0.01;
+        const dir: Record<string, [number, number]> = { ArrowUp: [0, 1], ArrowDown: [0, -1], ArrowLeft: [-1, 0], ArrowRight: [1, 0] };
+        if (dir[e.key] && manualMode && sel) { e.preventDefault(); nudge(dir[e.key][0] * step, dir[e.key][1] * step); }
+        else if (e.key === "+" || e.key === "=") { e.preventDefault(); zoomAt(0.5); }
+        else if (e.key === "-") { e.preventDefault(); zoomAt(2); }
+      }}>
+      {onImagery && img && tiles.map(t => <image key={`${img.id}-${t.z}-${t.x}-${t.y}`} href={img.url.replace("{z}", String(t.z)).replace("{x}", String(t.x)).replace("{y}", String(t.y))}
+        x={X(t.west)} y={Y(t.north)} width={X(t.east) - X(t.west)} height={Y(t.south) - Y(t.north)} preserveAspectRatio="none" opacity={imgOpacity} />)}
       {manualMode && <defs>{other.map((r, k) => <clipPath key={k} id={"ov-clip-" + k}><path d={path(r)} /></clipPath>)}</defs>}
-      {other.map((r, k) => <path key={"o" + k} d={path(r)} fill="#e9e9e9" stroke="#777" strokeWidth={1.2} />)}
-      {parcels.map((pc, k) => <path key={"p" + k} d={path(pc.map(v => [v.lon, v.lat] as [number, number]))} fill="#2f5d5022" stroke="#1d6b4f" strokeWidth={2} />)}
+      {other.map((r, k) => <path key={"o" + k} d={path(r)} fill={onImagery ? "#ffffff22" : "#e9e9e9"} stroke={onImagery ? "#ffd54f" : "#777"} strokeWidth={onImagery ? 2 : 1.2} />)}
+      {parcels.map((pc, k) => <path key={"p" + k} d={path(pc.map(v => [v.lon, v.lat] as [number, number]))} fill="#2f5d5022" stroke={onImagery ? "#5dff9e" : "#1d6b4f"} strokeWidth={2} />)}
       {!manualMode && overlap.map((r, k) => <path key={"x" + k} d={path(r)} fill="#c0392b88" stroke="#a5281b" strokeWidth={1.5} />)}
       {manualMode && proposed.length >= 3 && other.map((_, k) => <path key={"lx" + k} d={path(proposed)} clipPath={`url(#ov-clip-${k})`} fill="#c0392b99" stroke="none" />)}
       {proposed.length >= 3 && <path d={path(proposed)} fill="none" stroke={manualMode ? "#0b5cad" : "#d9822b"} strokeWidth={2} strokeDasharray="6 4" />}
       {manualMode && proposed.map((p, i) => { if (!editableSeg(i)) return null; const q = proposed[(i + 1) % proposed.length];
         return <line key={"sg" + i} x1={X(p[0])} y1={Y(p[1])} x2={X(q[0])} y2={Y(q[1])} stroke="#0b5cad" strokeOpacity={0.35} strokeWidth={12}
-          style={{ cursor: "move" }} onPointerDown={e => { e.preventDefault(); (e.target as Element).setPointerCapture?.(e.pointerId);
+          style={{ cursor: "move" }} onPointerDown={e => { e.preventDefault(); e.stopPropagation(); (e.target as Element).setPointerCapture?.(e.pointerId);
+            svgRef.current?.focus(); setSel({ kind: "s", i });
             const ll = toLonLat(e); if (ll) setDrag({ kind: "s", i, start: ll, cur: ll }); }}>
           <title>Arraste o lado: ele recua paralelo e as pontas deslizam nos lados vizinhos</title></line>; })}
       {manualMode && target.map((v, k) => {
@@ -809,12 +946,14 @@ function OverlapSketch({ item, parcels, odsVertices = [], simulationBody }: {
         const at = proposed[k]; const moved = movedIdx.includes(k); const can = editableV(k);
         return <g key={"m" + k}>
           {moved && <line x1={X(o[0])} y1={Y(o[1])} x2={X(at[0])} y2={Y(at[1])} stroke="#0b5cad" strokeWidth={1.5} />}
+          {sel?.kind === "v" && sel.code === c && <circle cx={X(at[0])} cy={Y(at[1])} r={12} fill="none" stroke="#ff9800" strokeWidth={2} />}
           <circle cx={X(at[0])} cy={Y(at[1])} r={can ? 7 : 3} fill={!can ? "#aaa" : moved ? "#0b5cad" : "#fff"} stroke={can ? "#0b5cad" : "#aaa"} strokeWidth={2}
             style={{ cursor: can ? "grab" : "default" }}
             onPointerDown={e => { if (!can) return; e.preventDefault(); e.stopPropagation(); (e.target as Element).setPointerCapture?.(e.pointerId);
+              svgRef.current?.focus(); setSel({ kind: "v", code: c });
               setDrag({ kind: "v", code: c, lon: at[0], lat: at[1] }); }}>
             <title>{lockedV(c) ? c + " (V construído: travado)" : can ? c + " — arraste" : c + " (não causa a sobreposição)"}</title></circle>
-          {moved && <text x={X(at[0]) + 9} y={Y(at[1]) + 16} fontSize={11} fill="#0b5cad">{c.replace(/^.*-([MPV]-)/, "$1")} {metersBetween(o, at).toLocaleString("pt-BR", { maximumFractionDigits: 2 })} m</text>}
+          {moved && <text x={X(at[0]) + 9} y={Y(at[1]) + 16} fontSize={11} fill="#0b5cad" stroke="#fff" strokeWidth={3} paintOrder="stroke">{c.replace(/^.*-([MPV]-)/, "$1")} {metersBetween(o, at).toLocaleString("pt-BR", { maximumFractionDigits: 3 })} m</text>}
         </g>; })}
       {correction?.vertices.map((c, k) => <g key={"c" + k}>
         <line x1={X(c.original.longitude)} y1={Y(c.original.latitude)} x2={X(c.proposed.longitude)} y2={Y(c.proposed.latitude)} stroke="#d9822b" strokeWidth={1.5} />
@@ -825,13 +964,14 @@ function OverlapSketch({ item, parcels, odsVertices = [], simulationBody }: {
           <line x1={X(v.lon)} y1={Y(v.lat)} x2={X(h.boundary_point[0])} y2={Y(h.boundary_point[1])} stroke="#a5281b" strokeDasharray="4 3" />
           {h.nearest_vertex && <circle cx={X(h.nearest_vertex[0])} cy={Y(h.nearest_vertex[1])} r={4} fill="#555" />}
           <circle cx={X(v.lon)} cy={Y(v.lat)} r={5} fill={h.inside ? "#a5281b" : "#1d6b4f"} />
-          <text x={X(v.lon) + 7} y={Y(v.lat) - 7} fontSize={12}>{h.vertex}</text>
+          <text x={X(v.lon) + 7} y={Y(v.lat) - 7} fontSize={12} stroke="#fff" strokeWidth={3} paintOrder="stroke">{h.vertex}</text>
         </g>; })}
       {parcels.flat().filter(v => !hints.some(h => h.vertex === v.code)).map((v, k) =>
         <circle key={"v" + k} cx={X(v.lon)} cy={Y(v.lat)} r={2.5} fill="#1d6b4f" />)}
-      <g transform={`translate(12,${H - 16})`}><line x1={0} y1={0} x2={bar * scale} y2={0} stroke="#222" strokeWidth={2} />
-        <text x={0} y={-4} fontSize={11}>{bar} m</text></g>
-      <text x={W - 12} y={18} fontSize={11} textAnchor="end">↑ N · largura {Math.round(widthM)} m</text>
+      <g transform={`translate(12,${H - 16})`}><rect x={-6} y={-18} width={bar * scale + 12} height={24} fill="#ffffffcc" rx={4} />
+        <line x1={0} y1={0} x2={bar * scale} y2={0} stroke="#222" strokeWidth={2} />
+        <text x={0} y={-5} fontSize={11}>{fmtLen(bar)}</text></g>
+      <text x={W - 12} y={18} fontSize={11} textAnchor="end" stroke="#fff" strokeWidth={3} paintOrder="stroke">↑ N · largura {widthM < 10 ? widthM.toLocaleString("pt-BR", { maximumFractionDigits: 2 }) : Math.round(widthM)} m · roda do mouse: zoom · arraste o fundo: mover</text>
     </svg>
     {manualMode && <div role="status" aria-live="polite" style={{ padding: "8px 12px", borderRadius: 8, fontWeight: 700,
       background: crosses || liveOverlap > 0.01 ? "#fde8e6" : nearest !== null && nearest < 0.1 ? "#fff4d6" : "#e3f4ea",
@@ -842,7 +982,30 @@ function OverlapSketch({ item, parcels, odsVertices = [], simulationBody }: {
         : movedIdx.length ? "Sem sobreposição" + (nearest !== null ? ` · folga ${nearest.toLocaleString("pt-BR", { maximumFractionDigits: 2 })} m da divisa` : "")
         : "Arraste os vértices ou os lados azuis que entram na outra área."}
       <span style={{ fontWeight: 400 }}> · prévia; o servidor confirma ao soltar.</span></div>}
-    <label className="pecas-check"><input type="checkbox" checked={whole} onChange={e => setWhole(e.target.checked)} /> Mostrar a parcela inteira</label>
+    {manualMode && <div className="pecas-card" style={{ display: "grid", gap: 6, fontSize: 13 }}>
+      {!sel ? <span>Clique num vértice ou lado azul para selecionar. Depois use as setas do teclado: 1 cm por toque, Shift = 10 cm, Alt = 1 mm.</span> : <>
+        <strong>Selecionado: {sel.kind === "v" ? sel.code : `lado ${codeOf(target[sel.i])} → ${codeOf(target[(sel.i + 1) % target.length])}`}
+          {selIdx >= 0 && <span style={{ fontWeight: 400 }}> · lat {baseLL[selIdx][1].toFixed(9)} · lon {baseLL[selIdx][0].toFixed(9)}</span>}</strong>
+        <span>Setas do teclado (com o desenho em foco): 1 cm · Shift 10 cm · Alt 1 mm{sel.kind === "s" ? " (o lado anda só na perpendicular)" : ""}.</span>
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
+          Deslocar <input style={{ width: 70 }} placeholder="m" value={typed.dist} onChange={e => setTyped({ ...typed, dist: e.target.value })} />
+          m no azimute <input style={{ width: 70 }} placeholder="graus" value={typed.az} onChange={e => setTyped({ ...typed, az: e.target.value })} />°
+          <button type="button" className="pecas-secondary" style={{ padding: "2px 8px" }} onClick={typeShift}>Aplicar</button>
+        </div>
+        {sel.kind === "v" && <>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
+            Lat <input style={{ width: 130 }} placeholder={selIdx >= 0 ? baseLL[selIdx][1].toFixed(9) : ""} value={typed.lat} onChange={e => setTyped({ ...typed, lat: e.target.value })} />
+            Lon <input style={{ width: 140 }} placeholder={selIdx >= 0 ? baseLL[selIdx][0].toFixed(9) : ""} value={typed.lon} onChange={e => setTyped({ ...typed, lon: e.target.value })} />
+            <button type="button" className="pecas-secondary" style={{ padding: "2px 8px" }} onClick={typeCoord}>Levar para esta coordenada</button>
+          </div>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
+            Encostar na divisa vizinha deixando folga de <input style={{ width: 60 }} value={gap} onChange={e => setGap(e.target.value)} /> m
+            <button type="button" className="pecas-secondary" style={{ padding: "2px 8px" }} onClick={snapSel}>Encostar</button>
+          </div></>}
+      </>}
+      {onImagery && <small style={{ color: "#6b4b00" }}>A imagem é só referência visual (pode estar deslocada alguns metros). A coordenada oficial é a calculada aqui e, depois, a medida em campo.</small>}
+    </div>}
+    <label className="pecas-check"><input type="checkbox" checked={whole} onChange={e => { setWhole(e.target.checked); setView(null); }} /> Mostrar a parcela inteira</label>
     <small>Verde: esta parcela. Cinza: a outra área. Vermelho: área sobreposta{item.overlap_m2 != null ? ` (${item.overlap_m2.toLocaleString("pt-BR", { maximumFractionDigits: 2 })} m²)` : ""}.
       Linha tracejada vermelha: menor distância do vértice até a divisa da outra área.</small>
     {hints.length > 0 && <div className="pecas-table-wrap"><table className="pecas-table">
@@ -3544,6 +3707,12 @@ export function PecasTecnicasWorkspace({
                           onClick={()=>setSketchItem(sketchItem===idx?-1:idx)}>{sketchItem===idx?"Fechar desenho":"Ver no desenho"}</button>}
                         {sketchItem===idx&&i.overlap_geometry&&<OverlapSketch item={i} parcels={(()=>{try{return parcelsForOds().map(pc=>pc.vertices.map(v=>({code:String(v.sigef_vertex_code||""),lon:Number(v.longitude),lat:Number(v.latitude)})));}catch{return [];}})()}
                           odsVertices={(()=>{try{return parcelsForOds().map(pc=>pc.vertices.map(v=>({sigef_vertex_code:v.sigef_vertex_code,name:v.name,longitude:v.longitude,latitude:v.latitude,boundary_type:v.boundary_type,sigef_method:v.sigef_method,parcel_number:pc.number})));}catch{return [];}})()}
+                          imagery={[
+                            ...(/^CBERS4A_WPM_PCA_RGB321_2026(?:1016|0815|0715)_214_113$/.test(ps4SceneId)?[{id:"cbers",label:"CBERS-4A WPM "+ps4SceneId.split("_")[4],url:getApiUrl()+"/inpe-cbers/tiles/"+ps4SceneId+"/{z}/{x}/{y}.png",maxZoom:18}]:[]),
+                            ...(ps1Id&&ps1Assets.ps1_ortho?[{id:"ps1",label:"Ortomosaico PS1 (desta peça)",url:getApiUrl()+"/technical-pieces/"+ps1Id+"/ps1/raster/tiles/"+ps1Assets.ps1_ortho.sha256+"/{z}/{x}/{y}.png",maxZoom:19}]:[]),
+                            ...(loadedPieceId&&ps4RasterAsset?.kind==="raster"?[{id:"ps4",label:"Ortoimagem PS4 (desta peça)",url:getApiUrl()+"/technical-pieces/"+loadedPieceId+"/ps4/raster/tiles/"+ps4RasterAsset.sha256+"/{z}/{x}/{y}.png",maxZoom:19}]:[]),
+                            ...(pb1PieceId&&pb1Raster?[{id:"pb1",label:"ORIXP PB1 (desta peça)",url:getApiUrl()+"/technical-pieces/"+pb1PieceId+"/pb1/raster/tiles/pb1_color/"+pb1Raster.sha256+"/{z}/{x}/{y}.png",maxZoom:19}]:[]),
+                          ]}
                           simulationBody={()=>({identification:makeSigefIdentity(),parcels:parcelsForOds(),piece_id:loadedPieceId||undefined,neighbors:[],
                             uf:municipalityUF.toLowerCase(),replaced_parcel_ids:overlapReview.replaced,replaced_justification:overlapReview.justification,
                             replaced_kind:overlapReview.kind,sigef_unverified_justification:sigefUnverifiedJustification.trim()})}/>}
