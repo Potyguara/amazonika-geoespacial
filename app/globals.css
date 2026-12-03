@@ -6761,3 +6761,34 @@ button[data-busy="true"]::after {
 /* Áreas e vértices: tabela de vértices em largura total; situação abaixo. */
 .pecas-workspace .geo96-content > .pecas-main .pecas-data-layout.pecas-layout-wide,
 .pecas-data-layout.pecas-layout-wide { grid-template-columns: minmax(0, 1fr); }
+
+/* ===== Peças técnicas: instruções, links e envio de arquivos bem visíveis ===== */
+.pecas-workspace a:not(.geo-link-button) { color: #0b5cad; text-decoration: underline; text-underline-offset: 3px; font-weight: 600; }
+.pecas-workspace a:not(.geo-link-button):hover { color: #083f78; }
+.pecas-workspace a[target="_blank"]:not(.geo-link-button)::after { content: " ↗"; text-decoration: none; }
+.geo-link-button { display: inline-flex; align-items: center; gap: 6px; padding: 9px 16px; border-radius: 9px;
+  border: 2px solid #0b5cad; color: #0b5cad !important; background: #eef5fd; font-weight: 700; text-decoration: none; }
+.geo-link-button:hover { background: #0b5cad; color: #fff !important; }
+.geo-steps { display: grid; gap: 12px; margin: 10px 0 16px; }
+.geo-step-card { display: grid; grid-template-columns: 40px minmax(0, 1fr); gap: 12px; align-items: start;
+  padding: 14px 16px; border: 2px solid #cfe0d7; border-left: 6px solid #1d6b4f; border-radius: 12px; background: #fbfdfc; }
+.geo-step-card p { margin: 4px 0 10px; color: #3b4a43; }
+.geo-step-num { width: 34px; height: 34px; border-radius: 50%; background: #1d6b4f; color: #fff; font-weight: 800;
+  display: inline-flex; align-items: center; justify-content: center; font-size: 17px; }
+.geo-dropzone { display: grid; gap: 8px; padding: 18px; border: 2px dashed #1d6b4f; border-radius: 12px;
+  background: #f1f8f4; cursor: pointer; text-align: center; color: #1d4f3c; font-weight: 600; }
+.geo-dropzone:hover { background: #e3f2ea; border-color: #0f4a35; }
+.pecas-workspace input[type="file"] { font-size: 14px; }
+.pecas-workspace input[type="file"]::file-selector-button { margin-right: 12px; padding: 9px 16px; border-radius: 9px;
+  border: 0; background: #1d6b4f; color: #fff; font-weight: 700; cursor: pointer; }
+.pecas-workspace input[type="file"]::file-selector-button:hover { background: #0f4a35; }
+/* Todo campo de envio de arquivo vira uma área tracejada visível. */
+.pecas-workspace label:has(> input[type="file"]):not(.geo-dropzone) { padding: 12px 14px; border: 2px dashed #1d6b4f;
+  border-radius: 12px; background: #f1f8f4; }
+.pecas-workspace label:has(> input[type="file"]):not(.geo-dropzone) > span { font-weight: 700; color: #173e33; }
+/* Ajuda de σ e campos do painel de construção sem cortar rótulos. */
+.geo-help-box { display: grid; gap: 8px; padding: 12px 14px; border: 2px solid #0b5cad; border-left-width: 6px;
+  border-radius: 10px; background: #f3f8fe; color: #1f3347; }
+.pecas-workspace fieldset.pecas-card .pecas-field > span { white-space: normal; overflow: visible; text-overflow: clip; }
+.pecas-workspace fieldset.pecas-card .pecas-field select,
+.pecas-workspace fieldset.pecas-card .pecas-field input { width: 100%; max-width: 100%; min-width: 0; }

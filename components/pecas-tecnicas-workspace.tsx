@@ -489,6 +489,60 @@ const azDms = (az: number) => { const g = Math.floor(az); const m = Math.floor((
   return `${g}°${String(m).padStart(2, "0")}'${String(sec).padStart(2, "0")}"`; };
 
 /** Corrigir sobreposição: propõe novas coordenadas para relocar marcos em campo (não altera a peça). */
+/** Ajuda para o RT estimar o σ de um afastamento medido (trena/distanciômetro). */
+const SIGMA_INSTRUMENTS = [
+  { id: "T1", label: "Trena de aço classe I", mm: (L: number) => 0.1 + 0.1 * L },
+  { id: "T2", label: "Trena de aço classe II", mm: (L: number) => 0.3 + 0.2 * L },
+  { id: "T3", label: "Trena classe III ou de fibra", mm: (L: number) => 0.6 + 0.4 * L },
+  { id: "LASER", label: "Distanciômetro a laser", mm: (L: number) => 1.5 + 0.02 * L },
+] as const;
+const SIGMA_FIELD = [
+  { id: "BOM", label: "Terreno limpo, trena esticada, esquadro no ponto", m: 0.02 },
+  { id: "MEDIO", label: "Mato baixo ou desnível, perpendicular a olho", m: 0.05 },
+  { id: "RUIM", label: "Mata ciliar, alagado ou trena com barriga", m: 0.10 },
+] as const;
+function estimateOffsetSigma(instrument: string, field: string, distanceM: number) {
+  const inst = SIGMA_INSTRUMENTS.find((i) => i.id === instrument) ?? SIGMA_INSTRUMENTS[2];
+  const fld = SIGMA_FIELD.find((f) => f.id === field) ?? SIGMA_FIELD[1];
+  const L = Number.isFinite(distanceM) && distanceM > 0 ? distanceM : 25;
+  const instM = inst.mm(L) / 1000;
+  const sigma = Math.sqrt(instM * instM + fld.m * fld.m);
+  return { instM, fieldM: fld.m, sigma: Math.ceil(sigma * 100) / 100 };
+}
+function OffsetSigmaHelper({ distance, onApply }: { distance: string; onApply: (sigma: string) => void }) {
+  const [open, setOpen] = useState(false);
+  const [instrument, setInstrument] = useState("T3");
+  const [fieldCond, setFieldCond] = useState("MEDIO");
+  const L = Number(String(distance).replace(",", "."));
+  const est = estimateOffsetSigma(instrument, fieldCond, L);
+  const fmt = (x: number, d = 3) => x.toLocaleString("pt-BR", { minimumFractionDigits: d, maximumFractionDigits: d });
+  if (!open) return <button type="button" className="geo-link-button" style={{justifySelf:"start"}} onClick={() => setOpen(true)}>
+    Não sei o σ: ajude-me a estimar</button>;
+  return <div className="geo-help-box">
+    <strong>Como estimar o σ da medição</strong>
+    <p style={{margin:0}}>O σ junta o erro do instrumento (pela classe gravada na trena) com o erro de campo
+      (catenária, perpendicular a olho, vegetação). Os dois são somados em quadratura.</p>
+    <label className="pecas-field"><span>Instrumento usado</span>
+      <select value={instrument} onChange={(e) => setInstrument(e.target.value)}>
+        {SIGMA_INSTRUMENTS.map((i) => <option key={i.id} value={i.id}>{i.label}</option>)}
+      </select></label>
+    <label className="pecas-field"><span>Condição em campo</span>
+      <select value={fieldCond} onChange={(e) => setFieldCond(e.target.value)}>
+        {SIGMA_FIELD.map((f) => <option key={f.id} value={f.id}>{f.label} (≈ {fmt(f.m, 2)} m)</option>)}
+      </select></label>
+    <p style={{margin:0}}>Para {fmt(Number.isFinite(L) && L > 0 ? L : 25, 2)} m{Number.isFinite(L) && L > 0 ? "" : " (valor de referência)"}:
+      instrumento ≈ {fmt(est.instM)} m, campo ≈ {fmt(est.fieldM, 2)} m,
+      <strong> σ sugerido = {fmt(est.sigma, 2)} m</strong>.</p>
+    <small>É uma sugestão: o valor final é escolha e responsabilidade do RT e fica registrado na peça.
+      Para efeito de comparação, a tolerância de posicionamento de vértice em limite natural é 3,00 m.</small>
+    <div style={{display:"flex",gap:8,flexWrap:"wrap"}}>
+      <button type="button" className="pecas-primary" onClick={() => { onApply(String(est.sigma)); setOpen(false); }}>
+        Usar {fmt(est.sigma, 2)} m</button>
+      <button type="button" className="pecas-secondary" onClick={() => setOpen(false)}>Fechar</button>
+    </div>
+  </div>;
+}
+
 function OverlapCorrectionPanel({ item, vertices, onResult, simulationBody }: {
   item: { other_geometry?: GeoJsonArea | null; other_certified?: boolean; message?: string };
   vertices: Array<Record<string, unknown>>;
@@ -1306,9 +1360,21 @@ export function PecasTecnicasWorkspace({
     }
   };
   const calculateVertical = async () => {
-    setVerticalLoading(true);
     setVerticalCalculated(null);
     setVerticalError("");
+    // Sem o arquivo do IBGE ainda não é erro: é etapa pendente (aviso neutro, sem chamar o servidor).
+    const pending = topconBoundary
+      .filter((point) => topconPreview?.points.some((original) => original.name === point.name)
+        || (Boolean(point.derived_calculation) && !["PS4", "PB1", "PS1"].includes(point.sigef_method)
+            && Number.isFinite(point.ellipsoidal_height_m as number)))
+      .filter((point) => String(verticalFactors[point.name] ?? "").trim() === "");
+    if (pending.length) {
+      setIbgeBatchNotice(`Aguardando o arquivo do IBGE: faltam os fatores de ${pending.length} ponto(s) `
+        + `(${pending.slice(0, 4).map(p => p.sigef_vertex_code || p.name).join(", ")}${pending.length > 4 ? "…" : ""}). `
+        + "Importe o saida.txt no passo 3.");
+      return;
+    }
+    setVerticalLoading(true);
     try {
       const response = await fetch(`${getApiUrl()}/technical-pieces/topcon/vertical-conversion`, {
         method: "POST", credentials: "include",
@@ -3360,26 +3426,40 @@ export function PecasTecnicasWorkspace({
               </>}
               {premiumStep===2 && <>
                 <h4>Altitudes normais — IBGE hgeoHNOR2020</h4>
-                <ol style={{margin:"0 0 8px",paddingLeft:20,display:"grid",gap:6}}>
-                  <li>Baixe o arquivo de entrada com os {topconBoundary.length} vértices da sequência (ID, latitude e longitude em SIRGAS2000).{" "}
-                    <button type="button" className="pecas-secondary" disabled={!topconBoundary.length} onClick={exportIbgeBatch}>
-                      Exportar pontos para o IBGE (.txt)</button></li>
-                  <li>Envie esse arquivo no serviço do IBGE:{" "}
-                    <a href={IBGE_HGEOHNOR_URL} target="_blank" rel="noopener noreferrer">hgeoHNOR2020 — IBGE (abre em nova aba)</a>.</li>
-                  <li>Importe abaixo o <code>saida.txt</code> devolvido pelo IBGE. Os fatores η são aplicados sem alterar o h original.</li>
-                </ol>
+                <div className="geo-steps">
+                  <section className="geo-step-card">
+                    <span className="geo-step-num">1</span>
+                    <div><strong>Baixe o arquivo de entrada</strong>
+                      <p>{topconBoundary.length} vértices da sequência (ID, latitude e longitude em SIRGAS2000).</p>
+                      <button type="button" className="pecas-primary" disabled={!topconBoundary.length} onClick={exportIbgeBatch}>
+                        ⬇ Exportar pontos para o IBGE (.txt)</button></div>
+                  </section>
+                  <section className="geo-step-card">
+                    <span className="geo-step-num">2</span>
+                    <div><strong>Envie esse arquivo no site do IBGE</strong>
+                      <p>No serviço hgeoHNOR2020, escolha o arquivo baixado no passo 1 e baixe o resultado (<code>saida.txt</code>).</p>
+                      <a className="geo-link-button" href={IBGE_HGEOHNOR_URL} target="_blank" rel="noopener noreferrer">
+                        Abrir o hgeoHNOR2020 no site do IBGE ↗</a></div>
+                  </section>
+                  <section className="geo-step-card">
+                    <span className="geo-step-num">3</span>
+                    <div><strong>Importe o resultado do IBGE</strong>
+                      <p>Os fatores η são aplicados sem alterar o h original.</p>
+                      <label className="geo-dropzone">
+                        <span>📂 Clique aqui para escolher o <code>saida.txt</code> (ou .csv) devolvido pelo IBGE</span>
+                        <input type="file" accept=".txt,.csv" onChange={e=>{
+                          const file=e.currentTarget.files?.[0];
+                          if(file)void importIbgeBatch(file);
+                          e.currentTarget.value="";
+                        }}/></label></div>
+                  </section>
+                </div>
                 <label className="pecas-field"><span>Modelo de conversão</span>
                   <select value={verticalModel} onChange={e=>
                     setVerticalModel(e.target.value as "hgeoHNOR2020"|"MAPGEO2015")}>
                     <option value="hgeoHNOR2020">hgeoHNOR2020 · altitude normal</option>
                     <option value="MAPGEO2015">MAPGEO2015 · altitude ortométrica</option>
                   </select></label>
-                <label className="pecas-field"><span>Arquivo de resultados do IBGE (.txt, .csv)</span>
-                  <input type="file" accept=".txt,.csv" onChange={e=>{
-                    const file=e.currentTarget.files?.[0];
-                    if(file)void importIbgeBatch(file);
-                    e.currentTarget.value="";
-                  }}/></label>
                 {ibgeBatchNotice&&<p role="status" className="geo96-next-step">{ibgeBatchNotice}</p>}
                 {verticalError&&<p role="alert" className="pecas-warning">{verticalError}</p>}
                 <div className="pecas-table-wrap"><table className="pecas-table">
@@ -4812,7 +4892,7 @@ export function PecasTecnicasWorkspace({
             </details>
           </div>
           <div className={constructionMethod === "PS4" || constructionMethod === "PB1" || constructionMethod === "PS1" ? "ps4-main-grid" : undefined} style={{ flex: 1, minHeight: 0, display: "grid",
-            gridTemplateColumns: constructionMethod === "PS4" || constructionMethod === "PB1" || constructionMethod === "PS1" ? "minmax(390px, 42%) minmax(0, 1fr)" : "minmax(325px, 37%) minmax(0, 1fr)", gap: 12 }}>
+            gridTemplateColumns: constructionMethod === "PS4" || constructionMethod === "PB1" || constructionMethod === "PS1" ? "minmax(390px, 42%) minmax(0, 1fr)" : "minmax(min(520px, 100%), 50%) minmax(0, 1fr)", gap: 16 }}>
             
             <div className={constructionMethod === "PS4" || constructionMethod === "PB1" || constructionMethod === "PS1" ? "ps4-flow-scroll" : undefined} style={{ overflowY: "auto", minHeight: 0, paddingRight: 8 }}>
                       <div className="pecas-card" aria-label="Construção assistida de vértices virtuais PA2">
@@ -5613,7 +5693,7 @@ export function PecasTecnicasWorkspace({
                                       <option value="PERPENDICULAR">Menor distância até a margem (perpendicular a ela)</option>
                                       <option value="AZIMUTH">Distância e azimute geodésico medidos</option>
                                     </select></label>}
-                                  <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(170px,1fr))",gap:8}}>
+                                  <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(240px,1fr))",gap:8}}>
                                     {field(line.perPoint ? "Afastamento em " + (line.a || "A") + " (m)" : "Afastamento perpendicular (m)", "offset")}
                                     {field(line.perPoint ? "σ do afastamento em " + (line.a || "A") + " (m)" : "Desvio-padrão do afastamento (m)", "offsetSigma", "0 se definido por documento")}
                                     {line.perPoint && field("Afastamento em " + (line.b || "B") + " (m)", "offsetB")}
@@ -5702,7 +5782,7 @@ export function PecasTecnicasWorkspace({
                                   {r.offset_from_mark.offset_m.toLocaleString("pt-BR", { maximumFractionDigits: 3 })} m à {r.offset_from_mark.side === "LEFT" ? "esquerda" : "direita"}
                                   {r.offset_from_mark.offset_sigma_m != null ? " · σ " + r.offset_from_mark.offset_sigma_m.toLocaleString("pt-BR", { maximumFractionDigits: 3 }) + " m" : ""}
                                   {" "}(distância perpendicular ao alinhamento {r.offset_from_mark.line.join("–")})</p>}
-                                <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(180px,1fr))",gap:8}}>
+                                <div style={{display:"grid",gridTemplateColumns:"minmax(0,1fr)",gap:10}}>
                                   {!chain.offsetFrom && <>
                                   <label className="pecas-check" style={{gridColumn:"1/-1"}}>
                                     <input type="checkbox" checked={!chain.offsetPerPoint}
@@ -5728,14 +5808,18 @@ export function PecasTecnicasWorkspace({
                                       <option value="MEDIDO">Medido em campo ou na imagem (informar σ)</option>
                                     </select></label>
                                   {!chain.offsetPerPoint && (chain.offsetSource ?? (chain.offsetSigma !== "" && chain.offsetSigma !== "0" ? "MEDIDO" : "")) === "MEDIDO" && <label className="pecas-field"><span>σ da medição do afastamento (m) — obrigatório</span>
-                                    <input type="number" min="0" step="any" value={chain.offsetSigma} placeholder="ex.: precisão da trena ou da imagem"
+                                    <input type="number" min="0" step="any" value={chain.offsetSigma} placeholder="ex.: 0,05"
                                       onChange={(e) => updatePaChain(chain.id, { offsetSigma: e.target.value })} /></label>}
+                                  {!chain.offsetPerPoint && (chain.offsetSource ?? (chain.offsetSigma !== "" && chain.offsetSigma !== "0" ? "MEDIDO" : "")) === "MEDIDO" &&
+                                    <OffsetSigmaHelper distance={chain.offset} onApply={(v) => updatePaChain(chain.id, { offsetSigma: v })} />}
                                   {chain.offsetPerPoint && (() => {
                                     const measured = (chain.offsetSource ?? "") === "MEDIDO";
                                     const last = chain.points.length - 1;
                                     const rows = chain.points.filter((n, i) => !((i === 0 || i === last) && isCornerMark(n)));
                                     const first = rows[0];
                                     return <div style={{gridColumn:"1/-1",display:"grid",gap:6}}>
+                                      {measured && <OffsetSigmaHelper distance={first ? (chain.offsets?.[first] ?? "") : ""}
+                                        onApply={(v) => updatePaChain(chain.id, { offsetSigmas: Object.fromEntries(rows.map((n) => [n, v])) })} />}
                                       <div className="pecas-table-wrap"><table className="pecas-table">
                                         <thead><tr><th>Ponto</th><th>Afastamento medido (m)</th>{measured && <th>σ da medição (m)</th>}</tr></thead>
                                         <tbody>{rows.map((n) => <tr key={n}><td>{n}</td>
