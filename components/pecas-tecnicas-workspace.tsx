@@ -1,7 +1,7 @@
 "use client";
 import {CartographicCatalog,type CartographicProfile} from "@/components/cartographic-catalog";
 
-import { useEffect, useRef, useState } from "react";
+import { Component, type ReactNode, useEffect, useRef, useState } from "react";
 import { ArrowLeft, ArrowRight, Check, Download, FileText, Map, X } from "lucide-react";
 import { SituationMapPreview, type SituationSnapshot } from "@/components/situation-map-preview";
 import { Pa2WitnessMap } from "@/components/pa2-witness-map";
@@ -252,6 +252,8 @@ export type TopconDraft = {
   premium_step?:number;
   step_order?:number;
   replaced_parcels?: string; replaced_justification?: string; replaced_kind?: string;
+  // Última análise de sobreposição (vale enquanto a assinatura da geometria e as parcelas substituídas forem as mesmas).
+  overlap_review?: Record<string, unknown> & { signature: string; analyzed_at?: string };
   ps4_closure?: { start: string; confirmed: boolean; signature?: string };
   ps4_selected_scene?: string;
   construction_skipped?: boolean;
@@ -706,9 +708,22 @@ const BASE_IMAGERY: Array<SketchImagery & { api?: boolean }> = [
   { id: "mapbox", label: "Mapbox Satélite", url: "/mapbox-satellite/tiles/{z}/{x}/{y}", maxZoom: 20, api: true },
   { id: "esri", label: "Esri World Imagery", url: "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}", maxZoom: 19 },
 ];
+// Um erro no desenho não pode derrubar a página (nem a peça aberta).
+class SketchBoundary extends Component<{ children: ReactNode }, { error: string }> {
+  state = { error: "" };
+  static getDerivedStateFromError(e: unknown) { return { error: e instanceof Error ? e.message : String(e) }; }
+  componentDidCatch(e: unknown) { console.error("Desenho da sobreposição", e); }
+  render() {
+    if (!this.state.error) return this.props.children;
+    return <div className="pecas-warning" role="alert" style={{ margin: "6px 0" }}>
+      O desenho teve um erro e foi fechado ({this.state.error}). A peça não foi alterada.{" "}
+      <button type="button" className="pecas-secondary" style={{ padding: "2px 8px" }} onClick={() => this.setState({ error: "" })}>Reabrir o desenho</button>
+    </div>;
+  }
+}
 const fmtLen = (m: number) => m < 1 ? `${Math.round(m * 100)} cm` : `${m.toLocaleString("pt-BR")} m`;
 
-function OverlapSketch({ item, parcels, odsVertices = [], simulationBody, imagery = [] }: {
+export function OverlapSketch({ item, parcels, odsVertices = [], simulationBody, imagery = [] }: {
   item: { overlap_geometry?: GeoJsonArea | null; other_geometry?: GeoJsonArea | null; vertex_hints?: VertexHint[];
     overlap_m2?: number; extent?: string; other_certified?: boolean; message?: string };
   parcels: Array<Array<{ code: string; lon: number; lat: number }>>;
@@ -728,6 +743,9 @@ function OverlapSketch({ item, parcels, odsVertices = [], simulationBody, imager
   const [googleReady, setGoogleReady] = useState(false);
   const [imgError, setImgError] = useState("");
   const [gap, setGap] = useState("0,10");
+  const [snapOn, setSnapOn] = useState(true);
+  const [esriMax, setEsriMax] = useState<Record<string, number>>({});
+  const [tileErrors, setTileErrors] = useState<Record<string, number>>({});
   const [typed, setTyped] = useState({ lat: "", lon: "", dist: "", az: "" });
   const wheelRef = useRef<(e: WheelEvent) => void>(() => {});
   useEffect(() => {
@@ -750,6 +768,22 @@ function OverlapSketch({ item, parcels, odsVertices = [], simulationBody, imager
       .catch(e => { if (active) setImgError(e instanceof Error ? e.message : "Falha Google."); });
     return () => { active = false; };
   }, [imgId, googleReady]);
+  const esriProbe = useRef("");
+  const probeEsri = (key: string, lon: number, lat: number) => {
+    if (esriProbe.current === key) return;
+    esriProbe.current = key;
+    void (async () => {
+      for (let z = 19; z >= 12; z--) {
+        const n = 2 ** z, x = Math.floor((lon + 180) / 360 * n), y = Math.floor((1 - Math.asinh(Math.tan(lat * Math.PI / 180)) / Math.PI) / 2 * n);
+        try {
+          const r = await fetch(`https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tilemap/${z}/${y}/${x}/1/1`);
+          const d = await r.json();
+          if (Array.isArray(d?.data) && d.data[0] === 1) { setEsriMax(old => ({ ...old, [key]: z })); return; }
+        } catch { setEsriMax(old => ({ ...old, [key]: 17 })); return; }
+      }
+      setEsriMax(old => ({ ...old, [key]: 12 }));
+    })();
+  };
   const svgRef = useRef<SVGSVGElement | null>(null);
   useEffect(() => {
     const el = svgRef.current; if (!el) return;
@@ -763,7 +797,7 @@ function OverlapSketch({ item, parcels, odsVertices = [], simulationBody, imager
   const [manualMode, setManualMode] = useState(false);
   const [manual, setManual] = useState<Record<string, [number, number]>>({});
   // Arrasto: vértice (posição nova) ou lado (recuo paralelo, pontas deslizando nos lados vizinhos).
-  const [drag, setDrag] = useState<{ kind: "v"; code: string; lon: number; lat: number }
+  const [drag, setDrag] = useState<{ kind: "v"; code: string; lon: number; lat: number; snap?: string }
     | { kind: "s"; i: number; start: [number, number]; cur: [number, number] } | null>(null);
   const overlap = geoRings(item.overlap_geometry);
   const other = geoRings(item.other_geometry);
@@ -778,10 +812,6 @@ function OverlapSketch({ item, parcels, odsVertices = [], simulationBody, imager
     odsVertices[0] ?? []);
   const codeOf = (v: Record<string, unknown>) => String(v.sigef_vertex_code ?? v.name ?? "");
   const baseLL: Array<[number, number]> = target.map(v => manual[codeOf(v)] ?? [Number(v.longitude), Number(v.latitude)]);
-  const proposed = manualMode ? previewRing() : correction ? target.map(v => {
-    const m = correction.vertices.find(c => c.vertex === String(v.sigef_vertex_code ?? v.name ?? ""));
-    return [m ? m.proposed.longitude : Number(v.longitude), m ? m.proposed.latitude : Number(v.latitude)] as [number, number];
-  }) : [];
   const lat0 = focus.reduce((a, p) => a + p[1], 0) / focus.length;
   const kx = 111320 * Math.cos(lat0 * Math.PI / 180), ky = 110540;
   const xs = focus.map(p => p[0] * kx), ys = focus.map(p => p[1] * ky);
@@ -815,9 +845,14 @@ function OverlapSketch({ item, parcels, odsVertices = [], simulationBody, imager
     e.preventDefault();
     const q = svgPoint(e); zoomAt(e.deltaY > 0 ? 1.25 : 0.8, q?.x, q?.y);
   };
-  const lib = [...BASE_IMAGERY.filter(i => i.id === "esri" || avail[i.id as "google" | "mapbox"])
-    .map(i => ({ ...i, url: i.api ? getApiUrl() + i.url : i.url })), ...imagery];
-  const img = lib.find(i => i.id === imgId);
+  // Esri: maior zoom com imagem neste local (acima dele, estica o último bloco em vez de "Map data not yet available").
+  const cLon = (minX + v.w / 2) / kx, cLat = (minY + Hm / 2) / ky;
+  const esriKey = `${Math.floor((cLon + 180) / 360 * 4096)}/${Math.floor((1 - Math.asinh(Math.tan(cLat * Math.PI / 180)) / Math.PI) / 2 * 4096)}`;
+  const lib = [...BASE_IMAGERY.map(i => ({ ...i, url: i.api ? getApiUrl() + i.url : i.url,
+      maxZoom: i.id === "esri" ? esriMax[esriKey] ?? 17 : i.maxZoom,
+      disabled: i.id !== "esri" && !avail[i.id as "google" | "mapbox"] })), ...imagery.map(i => ({ ...i, disabled: false }))];
+  const img = lib.find(i => i.id === imgId && !i.disabled);
+  if (imgId === "esri" && esriMax[esriKey] == null) probeEsri(esriKey, cLon, cLat);
   const tiles = img && (img.id !== "google" || googleReady)
     ? tilesForView(minX / kx, minY / ky, (minX + v.w) / kx, (minY + Hm) / ky, mpp, img.maxZoom) : [];
   const toLonLat = (ev: { clientX: number; clientY: number }): [number, number] | null => {
@@ -828,6 +863,10 @@ function OverlapSketch({ item, parcels, odsVertices = [], simulationBody, imager
   const lockedV = (code: string) => /-V-/.test(code);
   const toM = (p: [number, number]): [number, number] => [p[0] * kx, p[1] * ky];
   const fromM = (p: [number, number]): [number, number] => [p[0] / kx, p[1] / ky];
+  const proposed = manualMode ? previewRing() : correction ? target.map(v => {
+    const m = correction.vertices.find(c => c.vertex === String(v.sigef_vertex_code ?? v.name ?? ""));
+    return [m ? m.proposed.longitude : Number(v.longitude), m ? m.proposed.latitude : Number(v.latitude)] as [number, number];
+  }) : [];
   function previewRing(): Array<[number, number]> {
     if (!drag) return baseLL;
     if (drag.kind === "v") return target.map((v, i) => codeOf(v) === drag.code ? [drag.lon, drag.lat] : baseLL[i]);
@@ -903,22 +942,41 @@ function OverlapSketch({ item, parcels, odsVertices = [], simulationBody, imager
       <label style={{ display: "flex", gap: 4, alignItems: "center" }}>Imagem
         <select value={imgId} onChange={e => setImgId(e.target.value)}>
           <option value="none">Sem imagem</option>
-          {lib.map(i => <option key={i.id} value={i.id}>{i.label}</option>)}
+          {lib.map(i => <option key={i.id} value={i.id} disabled={i.disabled}>{i.label}{i.disabled ? " (sem chave neste ambiente)" : ""}</option>)}
         </select></label>
       {onImagery && <label style={{ display: "flex", gap: 4, alignItems: "center" }}>Opacidade
         <input type="range" min={0.2} max={1} step={0.05} value={imgOpacity} onChange={e => setImgOpacity(Number(e.target.value))} /></label>}
       <span style={{ color: "#555" }}>Escala ≈ 1:{Math.max(1, Math.round(mpp / 0.0002646)).toLocaleString("pt-BR")} · 1 px ≈ {mpp < 0.01 ? `${(mpp * 1000).toLocaleString("pt-BR", { maximumFractionDigits: 1 })} mm` : `${(mpp * 100).toLocaleString("pt-BR", { maximumFractionDigits: 1 })} cm`}</span>
     </div>
+    {manualMode && <div style={{ display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center", fontSize: 13 }}>
+      <label className="pecas-check" style={{ margin: 0 }}><input type="checkbox" checked={snapOn} onChange={e => setSnapOn(e.target.checked)} /> Snap na divisa vizinha</label>
+      {snapOn && <>folga <input style={{ width: 60 }} value={gap} onChange={e => setGap(e.target.value)} /> m
+        <small style={{ color: "#555" }}>(perto de um vértice da vizinha: cola nele; perto da divisa: fica do lado de fora com a folga)</small></>}
+    </div>}
     {imgError && <small role="alert" style={{ color: "#8d1f12" }}>{imgError}</small>}
-    <svg ref={svgRef} viewBox={`0 0 ${W} ${H}`} tabIndex={0} style={{ width: "100%", maxWidth: 960, background: onImagery ? "#222" : "#fbfaf6",
+    {img && tiles.length > 0 && (tileErrors[img.id] ?? 0) >= Math.ceil(tiles.length / 2) && <small role="alert" style={{ color: "#8d1f12" }}>
+      {img.label}: sem imagem neste local ou neste zoom. Escolha outra base.</small>}
+    {img?.id === "cbers" && <small style={{ color: "#555" }}>A cena CBERS só tem imagem dentro da área da cena escolhida; fora dela o fundo fica vazio.</small>}
+    <svg ref={svgRef} viewBox={`0 0 ${W} ${H}`} tabIndex={0} style={{ width: "100%", maxWidth: 960, background: onImagery ? "#dfe5e1" : "#fbfaf6",
       border: manualMode ? "2px solid #0b5cad" : "1px solid #d7e2dc", borderRadius: 8, touchAction: "none", cursor: pan ? "grabbing" : "grab", outline: "none" }}
       role="img" aria-label="Desenho da sobreposição"
       onPointerDown={e => { if (drag) return; (e.currentTarget as Element).setPointerCapture?.(e.pointerId);
         setPan({ x: e.clientX, y: e.clientY, cx: v.cx, cy: v.cy }); }}
       onPointerMove={e => {
         if (pan) { setView({ cx: pan.cx - (e.clientX - pan.x) * mpp, cy: pan.cy + (e.clientY - pan.y) * mpp, w: v.w }); return; }
-        if (!drag) return; const ll = toLonLat(e); if (!ll) return;
-        setDrag(drag.kind === "v" ? { ...drag, lon: ll[0], lat: ll[1] } : { ...drag, cur: ll }); }}
+        if (!drag) return; let ll = toLonLat(e); if (!ll) return;
+        if (drag.kind === "s") { setDrag({ ...drag, cur: ll }); return; }
+        let snap: string | undefined;
+        if (snapOn && otherM.length) {
+          const p = toM(ll), tol = 12 * mpp, g = num(gap);
+          const near = otherM.flat().reduce<{ q: [number, number]; d: number } | null>((best, q) => {
+            const d = Math.hypot(q[0] - p[0], q[1] - p[1]); return d < tol && (!best || d < best.d) ? { q, d } : best; }, null);
+          if (near) { ll = fromM(near.q); snap = "vértice da vizinha"; }
+          else if (Number.isFinite(g) && g >= 0 && Math.min(...otherM.map(r => distToRing(p, r))) < tol + g) {
+            const q = snapOutside(p, otherM, g); if (q) { ll = fromM(q); snap = `divisa + ${fmtLen(g)}`; }
+          }
+        }
+        setDrag({ ...drag, lon: ll[0], lat: ll[1], snap }); }}
       onPointerUp={() => { setPan(null); commit(); }} onPointerLeave={() => { setPan(null); commit(); }}
       onKeyDown={e => {
         const step = e.shiftKey ? 0.1 : e.altKey ? 0.001 : 0.01;
@@ -928,7 +986,8 @@ function OverlapSketch({ item, parcels, odsVertices = [], simulationBody, imager
         else if (e.key === "-") { e.preventDefault(); zoomAt(2); }
       }}>
       {onImagery && img && tiles.map(t => <image key={`${img.id}-${t.z}-${t.x}-${t.y}`} href={img.url.replace("{z}", String(t.z)).replace("{x}", String(t.x)).replace("{y}", String(t.y))}
-        x={X(t.west)} y={Y(t.north)} width={X(t.east) - X(t.west)} height={Y(t.south) - Y(t.north)} preserveAspectRatio="none" opacity={imgOpacity} />)}
+        x={X(t.west)} y={Y(t.north)} width={X(t.east) - X(t.west)} height={Y(t.south) - Y(t.north)} preserveAspectRatio="none" opacity={imgOpacity}
+        onError={() => setTileErrors(old => ({ ...old, [img.id]: (old[img.id] ?? 0) + 1 }))} />)}
       {manualMode && <defs>{other.map((r, k) => <clipPath key={k} id={"ov-clip-" + k}><path d={path(r)} /></clipPath>)}</defs>}
       {other.map((r, k) => <path key={"o" + k} d={path(r)} fill={onImagery ? "#ffffff22" : "#e9e9e9"} stroke={onImagery ? "#ffd54f" : "#777"} strokeWidth={onImagery ? 2 : 1.2} />)}
       {parcels.map((pc, k) => <path key={"p" + k} d={path(pc.map(v => [v.lon, v.lat] as [number, number]))} fill="#2f5d5022" stroke={onImagery ? "#5dff9e" : "#1d6b4f"} strokeWidth={2} />)}
@@ -981,6 +1040,7 @@ function OverlapSketch({ item, parcels, odsVertices = [], simulationBody, imager
         : nearest !== null && nearest < 0.1 ? `Sem sobreposição, mas encostando na divisa (${nearest.toLocaleString("pt-BR", { maximumFractionDigits: 2 })} m): deixe uma folga`
         : movedIdx.length ? "Sem sobreposição" + (nearest !== null ? ` · folga ${nearest.toLocaleString("pt-BR", { maximumFractionDigits: 2 })} m da divisa` : "")
         : "Arraste os vértices ou os lados azuis que entram na outra área."}
+      {drag?.kind === "v" && drag.snap && <span style={{ fontWeight: 400 }}> · snap: {drag.snap}</span>}
       <span style={{ fontWeight: 400 }}> · prévia; o servidor confirma ao soltar.</span></div>}
     {manualMode && <div className="pecas-card" style={{ display: "grid", gap: 6, fontSize: 13 }}>
       {!sel ? <span>Clique num vértice ou lado azul para selecionar. Depois use as setas do teclado: 1 cm por toque, Shift = 10 cm, Alt = 1 mm.</span> : <>
@@ -1757,7 +1817,7 @@ export function PecasTecnicasWorkspace({
     status: string; blocks_final_ods: boolean; complete: boolean;
     counts: Record<string, number>; items: OverlapItem[];
     layers: Array<{ source: string; slug?: string; role: string; status: string; reference_date: string|null; feature_count: number; message: string|null }>;
-    note: string; signature: string; replaced: string[]; justification: string; kind: string;
+    note: string; signature: string; replaced: string[]; justification: string; kind: string; analyzed_at?: string;
   } | null>(null);
   const [replacedParcelsText, setReplacedParcelsText] = useState("");
   const [replacedJustification, setReplacedJustification] = useState("");
@@ -1884,6 +1944,7 @@ export function PecasTecnicasWorkspace({
     const restoredStep = savedStep ?? (d.stage>0?[0,STEP_AREAS,7,8,9][d.stage]:(d.pb1_closure?.confirmed||d.ps4_closure?.confirmed)?STEP_BUILD:0);
     setReplacedParcelsText(d.replaced_parcels ?? ""); setReplacedJustification(d.replaced_justification ?? "");
     setReplacedKind(d.replaced_kind === "CANCELAMENTO" ? "CANCELAMENTO" : "SUBSTITUICAO");
+    setOverlapReview(d.overlap_review && Array.isArray(d.overlap_review.items) ? d.overlap_review as unknown as NonNullable<typeof overlapReview> : null);
     setStage(premiumSteps[restoredStep]?.stage ?? (d.stage >= 0 && d.stage <= 4 ? d.stage : 0));
     setPremiumStep(restoredStep);
     setTopconReview(null);
@@ -1932,6 +1993,7 @@ export function PecasTecnicasWorkspace({
     cns: sigefCns, registration: sigefRegistration,
     area_nature:areaNature, sncr, stage, premium_step:premiumStep, step_order:3,
     replaced_parcels: replacedParcelsText, replaced_justification: replacedJustification, replaced_kind: replacedKind,
+    ...(overlapReview ? { overlap_review: overlapReview as unknown as NonNullable<TopconDraft["overlap_review"]> } : {}),
     construction: {
       method: constructionMethod, pa2_variant: pa2Variant, pa_lines: paLines, pa_chains: paChains,
       witnesses: pa2Witnesses, distance: constructionDistance,
@@ -2280,7 +2342,7 @@ export function PecasTecnicasWorkspace({
       }, "Analisando sobreposições");
       const payload = await response.json().catch(() => null);
       if (!response.ok) throw new Error(typeof payload?.detail === "string" ? payload.detail : "A análise de sobreposição não foi concluída.");
-      setOverlapReview({...payload, signature, replaced, justification, kind: replacedKind}); setSketchItem(-1);
+      setOverlapReview({...payload, signature, replaced, justification, kind: replacedKind, analyzed_at: new Date().toISOString()}); setSketchItem(-1);
     } catch (error) {
       setOverlapError(error instanceof Error ? error.message : "Falha na análise de sobreposição.");
     } finally {
@@ -3689,6 +3751,7 @@ export function PecasTecnicasWorkspace({
                   {overlapBusy?"Analisando…":"Analisar sobreposições"}</button>
                 {overlapError&&<p role="alert" className="pecas-warning">{overlapError}</p>}
                 {overlapReview&&!overlapReviewCurrent()&&<p className="pecas-warning">A parcela ou a parcela substituída mudou: analise de novo.</p>}
+                {overlapReview&&overlapReviewCurrent()&&overlapReview.analyzed_at&&<small style={{color:"#555"}}>Análise de {new Date(overlapReview.analyzed_at).toLocaleString("pt-BR",{dateStyle:"short",timeStyle:"short"})}, salva com a peça. Só é preciso analisar de novo se a parcela mudar ou para consultar as bases outra vez.</small>}
                 {overlapReview&&<div role="status" style={{display:"grid",gap:6}}>
                   <strong>{({BLOQUEADO:"Há itens que impedem a ODS final",COM_AVISOS:"Sem impedimentos, com avisos graves",
                     SEM_PENDENCIAS:"Sem sobreposições nas bases consultadas",INCOMPLETO:"Verificação incompleta: há bases não consultadas"} as Record<string,string>)[overlapReview.status]??overlapReview.status}</strong>
@@ -3705,7 +3768,7 @@ export function PecasTecnicasWorkspace({
                         {i.source&&<small style={{color:"#666"}}> · {i.source}{i.reference_date?` (${i.reference_date})`:""}</small>}
                         {i.overlap_geometry&&<button type="button" className="pecas-secondary" style={{marginLeft:8,padding:"2px 8px"}}
                           onClick={()=>setSketchItem(sketchItem===idx?-1:idx)}>{sketchItem===idx?"Fechar desenho":"Ver no desenho"}</button>}
-                        {sketchItem===idx&&i.overlap_geometry&&<OverlapSketch item={i} parcels={(()=>{try{return parcelsForOds().map(pc=>pc.vertices.map(v=>({code:String(v.sigef_vertex_code||""),lon:Number(v.longitude),lat:Number(v.latitude)})));}catch{return [];}})()}
+                        {sketchItem===idx&&i.overlap_geometry&&<SketchBoundary><OverlapSketch item={i} parcels={(()=>{try{return parcelsForOds().map(pc=>pc.vertices.map(v=>({code:String(v.sigef_vertex_code||""),lon:Number(v.longitude),lat:Number(v.latitude)})));}catch{return [];}})()}
                           odsVertices={(()=>{try{return parcelsForOds().map(pc=>pc.vertices.map(v=>({sigef_vertex_code:v.sigef_vertex_code,name:v.name,longitude:v.longitude,latitude:v.latitude,boundary_type:v.boundary_type,sigef_method:v.sigef_method,parcel_number:pc.number})));}catch{return [];}})()}
                           imagery={[
                             ...(/^CBERS4A_WPM_PCA_RGB321_2026(?:1016|0815|0715)_214_113$/.test(ps4SceneId)?[{id:"cbers",label:"CBERS-4A WPM "+ps4SceneId.split("_")[4],url:getApiUrl()+"/inpe-cbers/tiles/"+ps4SceneId+"/{z}/{x}/{y}.png",maxZoom:18}]:[]),
@@ -3715,7 +3778,7 @@ export function PecasTecnicasWorkspace({
                           ]}
                           simulationBody={()=>({identification:makeSigefIdentity(),parcels:parcelsForOds(),piece_id:loadedPieceId||undefined,neighbors:[],
                             uf:municipalityUF.toLowerCase(),replaced_parcel_ids:overlapReview.replaced,replaced_justification:overlapReview.justification,
-                            replaced_kind:overlapReview.kind,sigef_unverified_justification:sigefUnverifiedJustification.trim()})}/>}
+                            replaced_kind:overlapReview.kind,sigef_unverified_justification:sigefUnverifiedJustification.trim()})}/></SketchBoundary>}
                       </li>;})}</ul>
                     </details>;
                   })}
