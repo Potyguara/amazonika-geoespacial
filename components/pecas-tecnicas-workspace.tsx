@@ -2228,6 +2228,13 @@ export function PecasTecnicasWorkspace({
     return [...kept.slice(0, pos), ...(chain.removed ?? []), ...kept.slice(pos)];
   };
   const resetInvalidations = () => { setTopconReview(null); setSigefParcelReview(null); setSigefValidatedSignature(""); };
+  // Remedíveis: marcos e P do perímetro + P que saíram do perímetro por servirem de apoio a uma paralela.
+  const remeasureCandidates = (): TopconBoundaryPoint[] => {
+    const out = [...topconBoundary];
+    for (const c of paChains) for (const r of c.removed ?? []) if (!out.some((b) => b.name === r.name)) out.push(r);
+    return out;
+  };
+  const supportOnly = (name: string) => !topconBoundary.some((b) => b.name === name);
   const loadRemeasure = async (file: File) => {
     setRemeasureError(""); setRemeasureNotice(""); setRemeasure(null); setRemeasureBusy(true);
     try {
@@ -2239,7 +2246,7 @@ export function PecasTecnicasWorkspace({
       const result = await response.json().catch(() => null);
       if (!response.ok) throw new Error(typeof result?.detail === "string" ? result.detail : "Relatório TOPCON não pôde ser interpretado.");
       const preview = result as TopconPreview;
-      const match = autoMatch(preview.points, topconBoundary);
+      const match = autoMatch(preview.points, remeasureCandidates());
       if (!Object.keys(match).length) throw new Error("O relatório não traz pontos além das bases de controle.");
       setRemeasure({ preview, match });
     } catch (e) {
@@ -2260,7 +2267,7 @@ export function PecasTecnicasWorkspace({
     const entries: RemeasureLogEntry[] = [];
     for (const [newName, mark] of pairs) {
       const np = byName.get(newName)!;
-      const old = topconBoundary.find((b) => b.name === mark)!;
+      const old = remeasureCandidates().find((b) => b.name === mark)!;
       if (np.latitude == null || np.longitude == null) { setRemeasureError("Sem latitude/longitude no relatório para " + newName + "."); return; }
       if (!hasSigmas(np)) { setRemeasureError("O ponto " + newName + " não traz os três desvios-padrão no relatório."); return; }
       if (old.latitude == null || old.longitude == null) { setRemeasureError("Marco " + mark + " sem coordenada anterior."); return; }
@@ -2292,8 +2299,12 @@ export function PecasTecnicasWorkspace({
     setVerticalConfirmed((old) => Object.fromEntries(Object.entries(old).filter(([k]) => !updates[k])));
     setVerticalCalculated(null);
     // Paralelas apoiadas nesses marcos precisam ser recalculadas.
-    const touched = paChains.filter((c) => c.points.some((n) => updates[n])).map((c) => c.id);
-    setPaChains((old) => old.map((c) => touched.includes(c.id) ? { ...c, result: null,
+    const touched = paChains.filter((c) => c.points.some((n) => updates[n]) || (c.removed ?? []).some((r) => updates[r.name])).map((c) => c.id);
+    const refreshed = (r: TopconBoundaryPoint): TopconBoundaryPoint => updates[r.name] ? { ...r, ...fresh(updates[r.name]),
+      ellipsoidal_height_m: updates[r.name].ellipsoidal_height_reported_m ?? null,
+      sigma_lat_m: updates[r.name].sigma_n_m, sigma_lon_m: updates[r.name].sigma_e_m, sigma_h_m: updates[r.name].sigma_u_m,
+      sigma_reference_confirmed: false, height_reference_confirmed: false } : r;
+    setPaChains((old) => old.map((c) => touched.includes(c.id) ? { ...c, result: null, removed: (c.removed ?? []).map(refreshed),
       error: "Marco remedido (" + c.points.filter((n) => updates[n]).join(", ") + "): desfaça a inserção, recalcule e insira de novo." } : c));
     resetInvalidations(); setOverlapReview(null);
     setRemeasureLog((old) => [...old, ...entries]);
@@ -3457,21 +3468,21 @@ export function PecasTecnicasWorkspace({
                   {remeasureError&&<p role="alert" className="pecas-warning" style={{margin:0}}>{remeasureError}</p>}
                   {remeasureNotice&&<p role="status" className="geo96-next-step" style={{margin:0}}>{remeasureNotice}</p>}
                   {remeasure&&(()=>{
-                    const marks=remeasurableMarks(topconBoundary);
+                    const marks=remeasurableMarks(remeasureCandidates());
                     const f=(x:number|null|undefined,d=3)=>x==null?"—":x.toLocaleString("pt-BR",{minimumFractionDigits:d,maximumFractionDigits:d});
                     return <div style={{display:"grid",gap:8}}>
                       <div className="pecas-table-wrap"><table className="pecas-table">
                         <thead><tr><th>Ponto no relatório</th><th>Marco do perímetro</th><th>Deslocamento</th><th>Azimute</th><th>σN / σE / σh novos (m)</th></tr></thead>
                         <tbody>{remeasure.preview.points.filter(p=>p.point_role!=="CONTROL").map(p=>{
                           const mark=remeasure.match[p.name]??"";
-                          const old=topconBoundary.find(b=>b.name===mark);
+                          const old=marks.find(b=>b.name===mark);
                           const sh=old&&old.latitude!=null&&old.longitude!=null&&p.latitude!=null&&p.longitude!=null
                             ?shiftBetween({latitude:old.latitude,longitude:old.longitude},{latitude:p.latitude,longitude:p.longitude}):null;
                           return <tr key={p.name}><td style={{whiteSpace:"nowrap"}}>{p.name}</td>
                             <td><select aria-label={"Marco para "+p.name} value={mark}
                               onChange={e=>setRemeasure(r=>r&&{...r,match:{...r.match,[p.name]:e.target.value}})}>
                               <option value="">Não usar este ponto</option>
-                              {marks.map(b=><option key={b.name} value={b.name}>{b.sigef_vertex_code||b.name}</option>)}
+                              {marks.map(b=><option key={b.name} value={b.name}>{(b.sigef_vertex_code||b.name)+(supportOnly(b.name)?" (P de apoio da paralela)":"")}</option>)}
                             </select></td>
                             <td style={{whiteSpace:"nowrap",color:sh&&sh.distance_m>50?"#a32020":undefined}}>
                               {sh?f(sh.distance_m,2)+" m"+(sh.distance_m>50?" — confira o ponto":""):"—"}</td>
@@ -3479,7 +3490,8 @@ export function PecasTecnicasWorkspace({
                             <td style={{whiteSpace:"nowrap"}}>{hasSigmas(p)?[p.sigma_n_m,p.sigma_e_m,p.sigma_u_m].map(v=>f(v)).join(" / ")
                               :<span className="pecas-warning">faltam σ</span>}</td></tr>;})}</tbody></table></div>
                       <small>Compare o deslocamento com o previsto na correção de sobreposição (CSV da ODS simulada).
-                        Depois de atualizar, refaça a análise de sobreposição: ela deve zerar.</small>
+                        Depois de atualizar, refaça a análise de sobreposição: ela deve zerar.
+                        Ponto P de apoio de paralela: a paralela fica marcada para recalcular e os V saem nas novas posições.</small>
                       <div style={{display:"flex",gap:8,flexWrap:"wrap"}}>
                         <button type="button" className="pecas-primary" onClick={applyRemeasure}>Atualizar estes marcos na peça</button>
                         <button type="button" className="pecas-secondary" onClick={()=>setRemeasure(null)}>Cancelar</button>
