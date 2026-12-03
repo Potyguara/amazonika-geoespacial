@@ -15,6 +15,7 @@ import { Pb1SheetLookup } from "@/components/pb1-sheet-lookup";
 import { getApiUrl } from "@/lib/api";
 import { buildPs4Closure } from "@/lib/ps4-closure";
 import { lonLatToSirgasUtm } from "@/lib/utm-sirgas-preview";
+import { autoMatch, hasSigmas, remeasurableMarks, shiftBetween } from "@/lib/remeasure-marks";
 import { estimatePs4NormalAltitudes } from "@/lib/ps4-normal-altitude-preview";
 import { evaluatePs4Controls, type Ps4Quality, type Ps4Control } from "@/lib/ps4-quality";
 import { autoPolygon } from "@/lib/auto-polygon";
@@ -221,8 +222,13 @@ const PB1_MODEL_OPTIONS=["MAPGEO2010","MAPGEO2015","hgeoHNOR2020","EGM96","EGM20
 const PB1_KIND_OPTIONS=[["NORMAL","Altitude normal (HN)"],["ORTHOMETRIC","Altitude ortométrica (H)"],["ELLIPSOIDAL","Altitude geométrica (h)"],["OTHER","Outra referência"]];
 const PB1_PEC_MM:Record<string,[number,number]>={"PEC A":[0.5,0.3],"PEC B":[0.8,0.5],"PEC C":[1,0.6]};
 
+export type RemeasureLogEntry = { at: string; file: string; reason: string; mark: string; code: string; new_point: string;
+  old: { latitude: number; longitude: number; h: number | null; sigma_n: number | null; sigma_e: number | null; sigma_u: number | null };
+  new: { latitude: number; longitude: number; h: number | null; sigma_n: number | null; sigma_e: number | null; sigma_u: number | null };
+  shift_m: number; azimuth_deg: number };
 export type TopconDraft = {
   version: 1;
+  remeasure_log?: RemeasureLogEntry[];
   preview: TopconPreview | null;
   boundary: TopconBoundaryPoint[];
   vertical_model: "hgeoHNOR2020" | "MAPGEO2015";
@@ -1234,6 +1240,13 @@ export function PecasTecnicasWorkspace({
   const [verticalError, setVerticalError] = useState("");
   const [verticalLoading, setVerticalLoading] = useState(false);
   const [ibgeBatchNotice, setIbgeBatchNotice] = useState("");
+  // Marcos remedidos em campo (relatório complementar), sem recomeçar a peça.
+  const [remeasure, setRemeasure] = useState<{ preview: TopconPreview; match: Record<string, string> } | null>(null);
+  const [remeasureReason, setRemeasureReason] = useState("Deslocamento para eliminar sobreposição com imóvel vizinho");
+  const [remeasureBusy, setRemeasureBusy] = useState(false);
+  const [remeasureError, setRemeasureError] = useState("");
+  const [remeasureNotice, setRemeasureNotice] = useState("");
+  const [remeasureLog, setRemeasureLog] = useState<RemeasureLogEntry[]>([]);
   const exportIbgeBatch = () => {
     setIbgeBatchNotice("");
     if (verticalModel !== "hgeoHNOR2020") {
@@ -1549,6 +1562,7 @@ export function PecasTecnicasWorkspace({
     setTopconPreview(d.preview);
     setTopconBoundary(d.boundary.map(p=>({...p,sigma_lon_m:p.sigma_lon_m??p.sigma_e_m??null,sigma_lat_m:p.sigma_lat_m??p.sigma_n_m??null,sigma_h_m:p.sigma_h_m??p.sigma_u_m??null})));
     setPs4Draft(d.ps4_draft ?? []);
+    setRemeasureLog(d.remeasure_log ?? []); setRemeasure(null); setRemeasureNotice(""); setRemeasureError("");
     setPb1Draft(d.pb1_draft ?? []);
     setPb1Start(d.pb1_closure?.start ?? "");
     setPb1ClosureConfirmed(Boolean(d.pb1_closure?.confirmed));
@@ -1612,6 +1626,7 @@ export function PecasTecnicasWorkspace({
   }, [loadedTopconRevision]);
   const draftForSave = (): TopconDraft => ({
     version: 1, preview: topconPreview, boundary: topconBoundary, ps4_draft: ps4Draft,
+    ...(remeasureLog.length ? { remeasure_log: remeasureLog } : {}),
     pb1_draft: pb1Draft, pb1_source: pb1Source,
     pb1_closure: {start:pb1Start,confirmed:pb1Ready,signature:pb1Ready?pb1ConfirmedSignature:""},
     ps4_selected_scene: ps4SceneId,
@@ -2213,6 +2228,81 @@ export function PecasTecnicasWorkspace({
     return [...kept.slice(0, pos), ...(chain.removed ?? []), ...kept.slice(pos)];
   };
   const resetInvalidations = () => { setTopconReview(null); setSigefParcelReview(null); setSigefValidatedSignature(""); };
+  const loadRemeasure = async (file: File) => {
+    setRemeasureError(""); setRemeasureNotice(""); setRemeasure(null); setRemeasureBusy(true);
+    try {
+      const payload = new FormData();
+      payload.append("file", file);
+      const response = await trackedFetch(`${getApiUrl()}/technical-pieces/import-topcon`, {
+        method: "POST", credentials: "include", body: payload,
+      }, "Lendo o relatório dos marcos remedidos");
+      const result = await response.json().catch(() => null);
+      if (!response.ok) throw new Error(typeof result?.detail === "string" ? result.detail : "Relatório TOPCON não pôde ser interpretado.");
+      const preview = result as TopconPreview;
+      const match = autoMatch(preview.points, topconBoundary);
+      if (!Object.keys(match).length) throw new Error("O relatório não traz pontos além das bases de controle.");
+      setRemeasure({ preview, match });
+    } catch (e) {
+      setRemeasureError(e instanceof Error ? e.message : "Falha ao ler o relatório.");
+    } finally { setRemeasureBusy(false); }
+  };
+  const applyRemeasure = () => {
+    if (!remeasure) return;
+    setRemeasureError("");
+    const pairs = Object.entries(remeasure.match).filter(([, mark]) => mark);
+    if (!pairs.length) { setRemeasureError("Indique a qual marco do perímetro cada ponto remedido corresponde."); return; }
+    const targets = pairs.map(([, mark]) => mark);
+    if (new Set(targets).size !== targets.length) { setRemeasureError("Dois pontos do relatório apontam para o mesmo marco."); return; }
+    if (!remeasureReason.trim()) { setRemeasureError("Informe o motivo da remedição (vai para o relatório técnico)."); return; }
+    const byName = new globalThis.Map(remeasure.preview.points.map((p) => [p.name, p]));
+    const now = new Date().toISOString();
+    const updates: Record<string, TopconPoint> = {};
+    const entries: RemeasureLogEntry[] = [];
+    for (const [newName, mark] of pairs) {
+      const np = byName.get(newName)!;
+      const old = topconBoundary.find((b) => b.name === mark)!;
+      if (np.latitude == null || np.longitude == null) { setRemeasureError("Sem latitude/longitude no relatório para " + newName + "."); return; }
+      if (!hasSigmas(np)) { setRemeasureError("O ponto " + newName + " não traz os três desvios-padrão no relatório."); return; }
+      if (old.latitude == null || old.longitude == null) { setRemeasureError("Marco " + mark + " sem coordenada anterior."); return; }
+      const sh = shiftBetween({ latitude: old.latitude, longitude: old.longitude }, { latitude: np.latitude, longitude: np.longitude });
+      updates[mark] = np;
+      entries.push({ at: now, file: remeasure.preview.filename, reason: remeasureReason.trim(), mark,
+        code: old.sigef_vertex_code || mark, new_point: newName,
+        old: { latitude: old.latitude, longitude: old.longitude, h: old.ellipsoidal_height_m,
+          sigma_n: old.sigma_lat_m, sigma_e: old.sigma_lon_m, sigma_u: old.sigma_h_m },
+        new: { latitude: np.latitude, longitude: np.longitude, h: np.ellipsoidal_height_reported_m ?? null,
+          sigma_n: np.sigma_n_m, sigma_e: np.sigma_e_m, sigma_u: np.sigma_u_m },
+        shift_m: sh.distance_m, azimuth_deg: sh.azimuth_deg });
+    }
+    const fresh = (np: TopconPoint) => ({ latitude: np.latitude, longitude: np.longitude, northing_m: np.northing_m,
+      easting_m: np.easting_m, elevation_reported_m: np.elevation_reported_m,
+      ellipsoidal_height_reported_m: np.ellipsoidal_height_reported_m ?? null,
+      sigma_n_m: np.sigma_n_m, sigma_e_m: np.sigma_e_m, sigma_hz_m: np.sigma_hz_m, sigma_u_m: np.sigma_u_m,
+      sigma_source: np.sigma_source ?? null, sigma_vector_estimate: null });
+    // Mantém nome, código SIGEF, confrontante e tipo de limite; troca só a medição.
+    setTopconBoundary((cur) => cur.map((b) => updates[b.name] ? { ...b, ...fresh(updates[b.name]),
+      ellipsoidal_height_m: updates[b.name].ellipsoidal_height_reported_m ?? null,
+      sigma_lat_m: updates[b.name].sigma_n_m, sigma_lon_m: updates[b.name].sigma_e_m, sigma_h_m: updates[b.name].sigma_u_m,
+      sigma_reference_confirmed: false, height_reference_confirmed: false,
+      derived_physical_altitude_m: null, derived_physical_model: null, derived_physical_official: false } : b));
+    setTopconPreview((old) => old && ({ ...old, points: old.points.map((p) => updates[p.name] ? { ...p, ...fresh(updates[p.name]) } : p) }));
+    // Fator do IBGE é por ponto: os remedidos precisam de novo fator.
+    setVerticalFactors((old) => Object.fromEntries(Object.entries(old).filter(([k]) => !updates[k])));
+    setVerticalFactorUncertainty((old) => Object.fromEntries(Object.entries(old).filter(([k]) => !updates[k])));
+    setVerticalConfirmed((old) => Object.fromEntries(Object.entries(old).filter(([k]) => !updates[k])));
+    setVerticalCalculated(null);
+    // Paralelas apoiadas nesses marcos precisam ser recalculadas.
+    const touched = paChains.filter((c) => c.points.some((n) => updates[n])).map((c) => c.id);
+    setPaChains((old) => old.map((c) => touched.includes(c.id) ? { ...c, result: null,
+      error: "Marco remedido (" + c.points.filter((n) => updates[n]).join(", ") + "): desfaça a inserção, recalcule e insira de novo." } : c));
+    resetInvalidations(); setOverlapReview(null);
+    setRemeasureLog((old) => [...old, ...entries]);
+    setRemeasure(null);
+    setRemeasureNotice(`${entries.length} marco(s) atualizado(s): ${entries.map((e) => e.code).join(", ")}. `
+      + "Refaça: fator do IBGE desses pontos (passo 3)"
+      + (touched.length ? ", as paralelas que usam esses marcos (passo 4)" : "")
+      + ", a análise de sobreposição e a ODS. O restante da peça foi mantido.");
+  };
   const undoPaChainInsertion = (chain: PaChain) => {
     setTopconBoundary(undoPaChain(chain)); resetInvalidations();
     updatePaChain(chain.id, { insertedNames: [], removed: [] }, true);
@@ -3352,11 +3442,65 @@ export function PecasTecnicasWorkspace({
               </div>
               {premiumStep===0 && <>
                 <h4>Importar processamento GNSS — TOPCON Tools</h4>
-                <label className="pecas-field"><span>Relatório TOPCON (HTML, XLSX ou PDF textual)</span>
+                {topconBoundary.length>0&&<section className="geo-help-box">
+                  <strong>Voltou a campo e deslocou marcos? Atualize só eles</strong>
+                  <p style={{margin:0}}>Importe o relatório de processamento dos marcos reocupados (pode ser só deles).
+                    O sistema troca a coordenada e os σ desses marcos, mantém nome, código SIGEF e o resto da peça,
+                    e indica o que precisa ser refeito.</p>
+                  <label className="pecas-field"><span>Motivo da remedição (vai para o relatório técnico)</span>
+                    <input value={remeasureReason} onChange={e=>setRemeasureReason(e.target.value)} /></label>
+                  <label className="geo-dropzone">
+                    <span>📂 Relatório TOPCON dos marcos remedidos (HTML, XLSX ou PDF)</span>
+                    <input type="file" accept=".html,.htm,.xlsx,.pdf" disabled={remeasureBusy} onChange={e=>{
+                      const file=e.currentTarget.files?.[0];if(file)void loadRemeasure(file);e.currentTarget.value="";}}/></label>
+                  {remeasureBusy&&<p role="status" style={{margin:0}}>Lendo o relatório…</p>}
+                  {remeasureError&&<p role="alert" className="pecas-warning" style={{margin:0}}>{remeasureError}</p>}
+                  {remeasureNotice&&<p role="status" className="geo96-next-step" style={{margin:0}}>{remeasureNotice}</p>}
+                  {remeasure&&(()=>{
+                    const marks=remeasurableMarks(topconBoundary);
+                    const f=(x:number|null|undefined,d=3)=>x==null?"—":x.toLocaleString("pt-BR",{minimumFractionDigits:d,maximumFractionDigits:d});
+                    return <div style={{display:"grid",gap:8}}>
+                      <div className="pecas-table-wrap"><table className="pecas-table">
+                        <thead><tr><th>Ponto no relatório</th><th>Marco do perímetro</th><th>Deslocamento</th><th>Azimute</th><th>σN / σE / σh novos (m)</th></tr></thead>
+                        <tbody>{remeasure.preview.points.filter(p=>p.point_role!=="CONTROL").map(p=>{
+                          const mark=remeasure.match[p.name]??"";
+                          const old=topconBoundary.find(b=>b.name===mark);
+                          const sh=old&&old.latitude!=null&&old.longitude!=null&&p.latitude!=null&&p.longitude!=null
+                            ?shiftBetween({latitude:old.latitude,longitude:old.longitude},{latitude:p.latitude,longitude:p.longitude}):null;
+                          return <tr key={p.name}><td style={{whiteSpace:"nowrap"}}>{p.name}</td>
+                            <td><select aria-label={"Marco para "+p.name} value={mark}
+                              onChange={e=>setRemeasure(r=>r&&{...r,match:{...r.match,[p.name]:e.target.value}})}>
+                              <option value="">Não usar este ponto</option>
+                              {marks.map(b=><option key={b.name} value={b.name}>{b.sigef_vertex_code||b.name}</option>)}
+                            </select></td>
+                            <td style={{whiteSpace:"nowrap",color:sh&&sh.distance_m>50?"#a32020":undefined}}>
+                              {sh?f(sh.distance_m,2)+" m"+(sh.distance_m>50?" — confira o ponto":""):"—"}</td>
+                            <td>{sh?f(sh.azimuth_deg,1)+"°":"—"}</td>
+                            <td style={{whiteSpace:"nowrap"}}>{hasSigmas(p)?[p.sigma_n_m,p.sigma_e_m,p.sigma_u_m].map(v=>f(v)).join(" / ")
+                              :<span className="pecas-warning">faltam σ</span>}</td></tr>;})}</tbody></table></div>
+                      <small>Compare o deslocamento com o previsto na correção de sobreposição (CSV da ODS simulada).
+                        Depois de atualizar, refaça a análise de sobreposição: ela deve zerar.</small>
+                      <div style={{display:"flex",gap:8,flexWrap:"wrap"}}>
+                        <button type="button" className="pecas-primary" onClick={applyRemeasure}>Atualizar estes marcos na peça</button>
+                        <button type="button" className="pecas-secondary" onClick={()=>setRemeasure(null)}>Cancelar</button>
+                      </div>
+                    </div>;})()}
+                  {remeasureLog.length>0&&<details><summary>Histórico de marcos remedidos ({remeasureLog.length})</summary>
+                    <div className="pecas-table-wrap"><table className="pecas-table">
+                      <thead><tr><th>Data</th><th>Marco</th><th>Deslocamento</th><th>Azimute</th><th>Relatório</th><th>Motivo</th></tr></thead>
+                      <tbody>{remeasureLog.map((e,i)=><tr key={i}><td>{new Date(e.at).toLocaleString("pt-BR")}</td><td>{e.code}</td>
+                        <td>{e.shift_m.toLocaleString("pt-BR",{maximumFractionDigits:2})} m</td>
+                        <td>{e.azimuth_deg.toLocaleString("pt-BR",{maximumFractionDigits:1})}°</td><td>{e.file}</td><td>{e.reason}</td></tr>)}</tbody>
+                    </table></div></details>}
+                </section>}
+                <label className="pecas-field"><span>{topconBoundary.length>0
+                  ?"Novo levantamento completo (recomeça a peça: apaga perímetro, construções e fatores)"
+                  :"Relatório TOPCON (HTML, XLSX ou PDF textual)"}</span>
                   <input type="file" accept=".html,.htm,.xlsx,.pdf"
                     disabled={topconLoading} onChange={event=>{
                       const file=event.currentTarget.files?.[0];
-                      if(file)void importTopcon(file);
+                      if(file&&(topconBoundary.length===0||window.confirm("Importar um levantamento completo recomeça a peça (perímetro, V construídos, fatores do IBGE). Para marcos deslocados, use “Atualizar só eles”. Continuar?")))
+                        void importTopcon(file);
                       event.currentTarget.value="";
                     }}/></label>
                 {topconLoading&&<p role="status">Lendo e interpretando o levantamento…</p>}
