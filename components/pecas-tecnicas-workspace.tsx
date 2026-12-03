@@ -1341,8 +1341,12 @@ export function PecasTecnicasWorkspace({
       const accepted = Object.keys(next);
       if (!accepted.length)
         throw new Error("Nenhum identificador do arquivo corresponde aos vértices selecionados.");
-      const missing = topconBoundary.filter(point =>
-        !Object.prototype.hasOwnProperty.call(next, point.name)).map(point => point.name);
+      const missingPoints = topconBoundary.filter(point =>
+        !Object.prototype.hasOwnProperty.call(next, point.name));
+      const missing = missingPoints.map(point => point.sigef_vertex_code || point.name);
+      // Arquivo gerado antes da construção: traz os P que os V substituíram e não traz os V.
+      const staleP = warnings.filter(id => Object.keys(replacedByVRecord).some(n => norm(n) === norm(id)));
+      const missingV = missingPoints.filter(point => Boolean(point.derived_calculation));
       // Commit all factors together; never retain stale values for points missing from this file.
       setVerticalFactors(next);
       setVerticalFactorUncertainty(uncertainties);
@@ -1350,6 +1354,13 @@ export function PecasTecnicasWorkspace({
         " (resultado declarado; origem e referencial sujeitos a conferência pelo RT)");
       setVerticalCalculated(null);
       setVerticalError("");
+      if (missingV.length) {
+        setIbgeBatchNotice(`Importados ${accepted.length} fator(es). Faltam os ${missingV.length} vértice(s) V construídos `
+          + `(${missingV.map(p => p.sigef_vertex_code || p.name).join(", ")}). `
+          + (staleP.length ? "Este saida.txt foi gerado antes da construção: traz os pontos P que os V substituíram. " : "")
+          + "Clique de novo em “Exportar pontos para o IBGE” (passo 1), rode no IBGE e importe o novo saida.txt.");
+        return;
+      }
       setIbgeBatchNotice("Importação concluída: " + accepted.length +
         " fator(es) preenchido(s) automaticamente." +
         (missing.length ? " Faltam: " + missing.join(", ") + "." : " Todos os pontos encontrados.") +
@@ -1371,7 +1382,9 @@ export function PecasTecnicasWorkspace({
     if (pending.length) {
       setIbgeBatchNotice(`Aguardando o arquivo do IBGE: faltam os fatores de ${pending.length} ponto(s) `
         + `(${pending.slice(0, 4).map(p => p.sigef_vertex_code || p.name).join(", ")}${pending.length > 4 ? "…" : ""}). `
-        + "Importe o saida.txt no passo 3.");
+        + (pending.some(p => p.derived_calculation)
+          ? "Os V construídos precisam de fator próprio: exporte de novo os pontos (passo 1), rode no IBGE e importe o novo saida.txt (passo 3)."
+          : "Importe o saida.txt no passo 3."));
       return;
     }
     setVerticalLoading(true);
@@ -3431,6 +3444,11 @@ export function PecasTecnicasWorkspace({
                     <span className="geo-step-num">1</span>
                     <div><strong>Baixe o arquivo de entrada</strong>
                       <p>{topconBoundary.length} vértices da sequência (ID, latitude e longitude em SIRGAS2000).</p>
+                      {(()=>{const sem=topconBoundary.filter(p=>String(verticalFactors[p.name]??"").trim()==="");
+                        const algum=topconBoundary.some(p=>String(verticalFactors[p.name]??"").trim()!=="");
+                        return algum&&sem.length>0&&<p className="pecas-warning" style={{marginTop:0}}>
+                          {sem.length} ponto(s) ainda sem fator do IBGE ({sem.slice(0,6).map(p=>p.sigef_vertex_code||p.name).join(", ")}{sem.length>6?"…":""}).
+                          Exporte de novo: o arquivo sai com todos os pontos atuais, incluindo os V construídos.</p>;})()}
                       <button type="button" className="pecas-primary" disabled={!topconBoundary.length} onClick={exportIbgeBatch}>
                         ⬇ Exportar pontos para o IBGE (.txt)</button></div>
                   </section>
@@ -3466,7 +3484,7 @@ export function PecasTecnicasWorkspace({
                   <thead><tr><th>Marco</th><th>h (m)</th><th>Fator η (m)</th><th>HN (m)</th></tr></thead>
                   <tbody>{topconBoundary.map(p=>{
                     const result=verticalCalculated?.find(x=>x.name===p.name);
-                    return <tr key={p.name}><td>{p.sigef_vertex_code||p.name}</td>
+                    return <tr key={p.name}><td style={{whiteSpace:"nowrap"}}>{p.sigef_vertex_code||p.name}</td>
                       <td>{p.ellipsoidal_height_m?.toFixed(3)??"—"}</td>
                       <td>{verticalFactors[p.name]??"—"}</td>
                       <td>{result?.normal_height_m?.toFixed(3)??"Pendente"}</td>

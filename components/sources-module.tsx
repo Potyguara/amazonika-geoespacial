@@ -2,6 +2,7 @@
 
 import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
 import { Button } from "@/components/ui/button";
+import { CartographicCatalog } from "@/components/cartographic-catalog";
 import { Switch } from "@/components/ui/switch";
 import { getApiUrl } from "@/lib/api";
 import {
@@ -2600,6 +2601,14 @@ export function SourcesModule() {
           </section>
         ))}
       </div>
+
+      <section className="custom-sources-section">
+        <div className="custom-sources-heading">
+          <div><p className="eyebrow">PEÇAS TÉCNICAS</p><h2>Bases cartográficas</h2></div>
+          <p>Cadastre uma vez os metadados e créditos das bases oficiais (cartas, ortofotos). Dentro de cada peça, no método PB1, basta escolher a base cadastrada.</p>
+        </div>
+        <CartographicCatalog />
+      </section>
 
       <section className="custom-sources-section">
         <div className="custom-sources-heading">

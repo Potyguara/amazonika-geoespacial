@@ -333,6 +333,7 @@ export function GeoMap({ onGeometryChange, layers, incraUf, resetNonce = 0, hide
     setImportedMetadata(null);
     setLegalMetadata({});
     setMemorialTitle("Novo projeto");
+    setProjectName("");
     setPlantHeading("PLANTA GEORREFERENCIADA");
     setMemorialHeading("MEMORIAL DESCRITIVO");
     setMemorialOwner("");
@@ -397,6 +398,8 @@ export function GeoMap({ onGeometryChange, layers, incraUf, resetNonce = 0, hide
   const [memorialText, setMemorialText] = useState("");
   const [editedMemorial, setEditedMemorial] = useState<string | null>(null);
   const [memorialTitle, setMemorialTitle] = useState("Área analisada");
+  // Nome do projeto na lista (renomeável); independente do título impresso na planta.
+  const [projectName, setProjectName] = useState("");
   const [legalMetadata,setLegalMetadata] = useState<Record<string,string>>({});
   const [plantHeading, setPlantHeading] = useState("PLANTA GEORREFERENCIADA");
   const [memorialHeading, setMemorialHeading] = useState("MEMORIAL DESCRITIVO");
@@ -891,6 +894,7 @@ export function GeoMap({ onGeometryChange, layers, incraUf, resetNonce = 0, hide
       generated_pdf_id: lastGeneratedPdfId,
       situation: situationSnapshot,
       topcon: topconDraft,
+      ...(projectName ? { project_name: projectName } : {}),
     };
     const url = currentPieceId
       ? `${getApiUrl()}/technical-pieces/${currentPieceId}`
@@ -899,7 +903,7 @@ export function GeoMap({ onGeometryChange, layers, incraUf, resetNonce = 0, hide
       method: currentPieceId ? "PUT" : "POST",
       credentials: "include",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ title: memorialTitle || "Imóvel sem nome", snapshot }),
+      body: JSON.stringify({ title: projectName || memorialTitle || "Imóvel sem nome", snapshot }),
     });
     const result = await response.json().catch(() => null);
     if (!response.ok) throw new Error(result?.detail ?? "Não foi possível salvar a peça.");
@@ -2868,6 +2872,7 @@ export function GeoMap({ onGeometryChange, layers, incraUf, resetNonce = 0, hide
       setImportedMetadata((snapshot.imported_sigef_metadata ?? null) as Record<string, string> | null);
       setLegalMetadata((snapshot.legal_metadata??{}) as Record<string,string>);
       setMemorialTitle(String(data.title ?? "Área analisada"));
+      setProjectName(typeof snapshot.project_name === "string" ? snapshot.project_name : "");
       setPlantHeading(String(data.plantHeading ?? "PLANTA GEORREFERENCIADA"));
       setMemorialHeading(String(data.memorialHeading ?? "MEMORIAL DESCRITIVO"));
       setMemorialOwner(String(data.owner ?? ""));

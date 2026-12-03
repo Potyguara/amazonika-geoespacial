@@ -112,3 +112,22 @@ class SimulatedOdsRouteTest(unittest.TestCase):
         with self.assertRaises(HTTPException) as ctx:
             routes.export_simulated_sigef_ods(routes.SimulatedSigefOdsInput(**case), MagicMock(), user)
         self.assertEqual(ctx.exception.status_code, 422)
+
+
+class RenamePieceRouteTest(unittest.TestCase):
+    def test_renomeia_projeto_sem_mexer_no_titulo_da_planta(self):
+        user = SimpleNamespace(id=uuid4())
+        piece = SimpleNamespace(id=uuid4(), title="Novo projeto", status="DRAFT", created_at=None, updated_at=None,
+                                snapshot={"data": {"title": "FAZENDA SHIKAMA"}})
+        db = MagicMock()
+        db.scalar.return_value = piece
+        res = routes.rename_piece(piece.id, routes.PieceRenameInput(title="  Fazenda   Shikama - Elmer "), db, user)
+        self.assertEqual(res["title"], "Fazenda Shikama - Elmer")
+        self.assertEqual(piece.snapshot["project_name"], "Fazenda Shikama - Elmer")
+        self.assertEqual(piece.snapshot["data"]["title"], "FAZENDA SHIKAMA")
+        db.commit.assert_called_once()
+
+    def test_nome_em_branco_recusado(self):
+        db = MagicMock()
+        with self.assertRaises(HTTPException):
+            routes.rename_piece(uuid4(), routes.PieceRenameInput(title="   "), db, SimpleNamespace(id=uuid4()))

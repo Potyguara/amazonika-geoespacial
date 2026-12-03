@@ -926,6 +926,27 @@ def update_piece(
     return {**_view(piece), "snapshot": piece.snapshot}
 
 
+class PieceRenameInput(BaseModel):
+    title: str = Field(min_length=1, max_length=180)
+
+
+@router.patch("/{piece_id}/title")
+def rename_piece(
+    piece_id: UUID, payload: PieceRenameInput,
+    db: Session = Depends(get_db), user: User = Depends(get_current_user),
+):
+    """Renomeia só o projeto. Não toca no título impresso na planta/memorial."""
+    title = " ".join(payload.title.split())
+    if not title:
+        raise HTTPException(422, "Informe um nome para o projeto.")
+    piece = _owned(piece_id, db, user)
+    piece.title = title
+    piece.snapshot = {**(piece.snapshot or {}), "project_name": title}
+    db.commit()
+    db.refresh(piece)
+    return _view(piece)
+
+
 @router.delete("/{piece_id}", status_code=204)
 def delete_piece(
     piece_id: UUID,
