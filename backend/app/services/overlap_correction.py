@@ -97,8 +97,10 @@ def _retreat_sides(coords, other, margin_m, rules, max_iter=12):
 
 
 def propose_correction(vertices: list[dict], other_geometry: dict, *, strategy: str = "PROPRIO",
-                       margin_m: float = 0.0, near_m: float = 0.5, other_certified: bool = False) -> dict:
-    if strategy not in ("ADOTAR_VIZINHO", "PROPRIO"):
+                       margin_m: float = 0.0, near_m: float = 0.5, other_certified: bool = False,
+                       manual: dict | None = None) -> dict:
+    """MANUAL: o RT arrastou vértices no desenho; `manual` = {código: [lon, lat]} (só avalia, não decide)."""
+    if strategy not in ("ADOTAR_VIZINHO", "PROPRIO", "MANUAL"):
         raise ValueError("Estratégia inválida.")
     if not (0 <= float(margin_m) <= 5):
         raise ValueError("Afastamento de segurança deve ficar entre 0 e 5 m.")
@@ -128,6 +130,14 @@ def propose_correction(vertices: list[dict], other_geometry: dict, *, strategy: 
     new_xy = list(xy)
     rules: dict[int, str] = {}
     meta: dict[int, dict] = {}
+    if strategy == "MANUAL":
+        manual = manual or {}
+        if not manual:
+            raise ValueError("Nenhum vértice ajustado no desenho.")
+        known = {p[0] for p in pts}
+        unknown = [c for c in manual if c not in known]
+        if unknown:
+            raise ValueError("Vértice ajustado não pertence à parcela: " + ", ".join(unknown[:5]) + ".")
     for i, (code, lon, lat, btype, bdetail, method) in enumerate(pts):
         p = Point(xy[i])
         inside = other.contains(p)
@@ -136,6 +146,13 @@ def propose_correction(vertices: list[dict], other_geometry: dict, *, strategy: 
         corner = min(corners, key=lambda c: (c[0] - p.x) ** 2 + (c[1] - p.y) ** 2) if corners else None
         corner_d = math.dist(corner, (p.x, p.y)) if corner else None
         meta[i] = {"inside": inside, "tolerance_m": tol, "corner_d": corner_d}
+        if strategy == "MANUAL":
+            if code in manual:
+                mlon, mlat = (float(manual[code][0]), float(manual[code][1]))
+                if math.dist(fwd.transform(mlon, mlat), xy[i]) > 50:
+                    raise ValueError(f"Vértice {code} arrastado mais de 50 m: confira.")
+                new_xy[i], rules[i] = fwd.transform(mlon, mlat), "MANUAL"
+            continue
         if not inside and to_div > near_m:
             continue
         if strategy == "ADOTAR_VIZINHO" and corner is not None and corner_d <= tol:

@@ -353,9 +353,10 @@ def overlap_review_route(
 class OverlapCorrectionInput(BaseModel):
     vertices: list[dict] = Field(min_length=3, max_length=2000)
     other_geometry: dict
-    strategy: Literal["ADOTAR_VIZINHO", "PROPRIO"] = "PROPRIO"
+    strategy: Literal["ADOTAR_VIZINHO", "PROPRIO", "MANUAL"] = "PROPRIO"
     margin_m: float = Field(default=0.0, ge=0, le=5)
     other_certified: bool = False
+    manual: dict[str, list[float]] = Field(default_factory=dict, max_length=200)
 
 
 @router.post("/sigef/overlap-correction")
@@ -367,7 +368,8 @@ def overlap_correction_route(
     from app.services.overlap_correction import propose_correction
     try:
         return propose_correction(payload.vertices, payload.other_geometry, strategy=payload.strategy,
-                                  margin_m=payload.margin_m, other_certified=payload.other_certified)
+                                  margin_m=payload.margin_m, other_certified=payload.other_certified,
+                                  manual=payload.manual)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
 
@@ -570,10 +572,11 @@ def export_reviewed_sigef_ods(
 class SimulatedCorrectionInput(BaseModel):
     parcel_number: str = Field(min_length=1, max_length=20)
     other_geometry: dict
-    strategy: Literal["ADOTAR_VIZINHO", "PROPRIO"] = "PROPRIO"
+    strategy: Literal["ADOTAR_VIZINHO", "PROPRIO", "MANUAL"] = "PROPRIO"
     margin_m: float = Field(default=0.0, ge=0, le=5)
     other_certified: bool = False
     other_label: str = Field(default="", max_length=300)
+    manual: dict[str, list[float]] = Field(default_factory=dict, max_length=200)
     # Código do vértice vizinho adotado (o SIGEF exige o mesmo código para a mesma coordenada).
     adopted_codes: dict[str, str] = Field(default_factory=dict, max_length=200)
 
@@ -591,7 +594,8 @@ def apply_overlap_correction(parcels: list[dict], correction: dict) -> tuple[lis
     result = propose_correction(target[0].get("vertices") or [], correction["other_geometry"],
                                 strategy=correction.get("strategy", "PROPRIO"),
                                 margin_m=float(correction.get("margin_m") or 0),
-                                other_certified=bool(correction.get("other_certified")))
+                                other_certified=bool(correction.get("other_certified")),
+                                manual=correction.get("manual") or None)
     if not result["vertices"]:
         raise ValueError("Nenhum vértice a deslocar: a simulação seria igual à ODS atual.")
     if not result["valid"]:

@@ -16,6 +16,7 @@ import { getApiUrl } from "@/lib/api";
 import { buildPs4Closure } from "@/lib/ps4-closure";
 import { lonLatToSirgasUtm } from "@/lib/utm-sirgas-preview";
 import { autoMatch, hasSigmas, remeasurableMarks, shiftBetween } from "@/lib/remeasure-marks";
+import { distToRing, intersectionArea, offsetSide, pointInRing, segmentTouches, selfIntersects } from "@/lib/overlap-edit";
 import { estimatePs4NormalAltitudes } from "@/lib/ps4-normal-altitude-preview";
 import { evaluatePs4Controls, type Ps4Quality, type Ps4Control } from "@/lib/ps4-quality";
 import { autoPolygon } from "@/lib/auto-polygon";
@@ -551,31 +552,45 @@ function OffsetSigmaHelper({ distance, onApply }: { distance: string; onApply: (
   </div>;
 }
 
-function OverlapCorrectionPanel({ item, vertices, onResult, simulationBody }: {
+function OverlapCorrectionPanel({ item, vertices, onResult, simulationBody, manual = {}, onManualMode, onManualReset }: {
   item: { other_geometry?: GeoJsonArea | null; other_certified?: boolean; message?: string };
   vertices: Array<Record<string, unknown>>;
   onResult: (r: OverlapCorrection | null) => void;
   simulationBody?: () => Record<string, unknown>;
+  manual?: Record<string, [number, number]>;
+  onManualMode?: (on: boolean) => void;
+  onManualReset?: () => void;
 }) {
   const [simBusy, setSimBusy] = useState(false);
   const [adoptedCodes, setAdoptedCodes] = useState<Record<string, string>>({});
   const [sim, setSim] = useState<{ ok: boolean; text: string } | null>(null);
-  const [option, setOption] = useState<"CERTIFICADOS" | "NAO_CERTIFICADOS" | "PROPRIOS">(item.other_certified ? "CERTIFICADOS" : "PROPRIOS");
+  const [option, setOption] = useState<"CERTIFICADOS" | "NAO_CERTIFICADOS" | "PROPRIOS" | "MANUAL">(item.other_certified ? "CERTIFICADOS" : "PROPRIOS");
   const [margin, setMargin] = useState("0,10");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [result, setResult] = useState<OverlapCorrection | null>(null);
-  const adopt = option !== "PROPRIOS";
+  const isManual = option === "MANUAL";
+  const adopt = option === "CERTIFICADOS" || option === "NAO_CERTIFICADOS";
+  const manualKey = JSON.stringify(manual);
+  // Ajuste no desenho: reavalia no servidor a cada vértice solto (área sobreposta, deslocamento, azimute).
+  useEffect(() => {
+    if (!isManual) return;
+    if (!Object.keys(manual).length) { setResult(null); onResult(null); return; }
+    const t = window.setTimeout(() => { void run(); }, 350);
+    return () => window.clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isManual, manualKey]);
   const mismatch = (option === "CERTIFICADOS" && !item.other_certified) || (option === "NAO_CERTIFICADOS" && item.other_certified);
   const run = async () => {
-    setBusy(true); setError(""); setResult(null); onResult(null); setSim(null);
+    setBusy(true); setError(""); if (!isManual) { setResult(null); onResult(null); } setSim(null);
     try {
-      const m = Number(margin.replace(",", "."));
+      const m = isManual ? 0 : Number(margin.replace(",", "."));
       if (!Number.isFinite(m) || m < 0 || m > 5) throw new Error("Informe o afastamento de segurança entre 0 e 5 m.");
       const res = await fetch(`${getApiUrl()}/technical-pieces/sigef/overlap-correction`, {
         method: "POST", credentials: "include", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ vertices, other_geometry: item.other_geometry, strategy: adopt ? "ADOTAR_VIZINHO" : "PROPRIO",
-          margin_m: m, other_certified: Boolean(item.other_certified) }),
+        body: JSON.stringify({ vertices, other_geometry: item.other_geometry,
+          strategy: isManual ? "MANUAL" : adopt ? "ADOTAR_VIZINHO" : "PROPRIO",
+          margin_m: m, other_certified: Boolean(item.other_certified), ...(isManual ? { manual } : {}) }),
       });
       const body = await res.json().catch(() => null);
       if (!res.ok) throw new Error(typeof body?.detail === "string" ? body.detail : "Não foi possível calcular a correção.");
@@ -593,6 +608,7 @@ function OverlapCorrectionPanel({ item, vertices, onResult, simulationBody }: {
         body: JSON.stringify({ ...base, correction: {
           parcel_number: String(vertices[0]?.parcel_number ?? "1"), other_geometry: item.other_geometry,
           strategy: result.strategy, margin_m: result.margin_m, other_certified: Boolean(item.other_certified),
+          ...(result.strategy === "MANUAL" ? { manual } : {}),
           other_label: String(item.message ?? "").slice(0, 300),
           adopted_codes: Object.fromEntries(Object.entries(adoptedCodes).filter(([, c]) => c.trim())) } }),
       });
@@ -615,7 +631,7 @@ function OverlapCorrectionPanel({ item, vertices, onResult, simulationBody }: {
   const csv = () => {
     if (!result) return;
     const head = "vertice;regra;E_original;N_original;lat_original;lon_original;E_proposto;N_proposto;lat_proposta;lon_proposta;deslocamento_m;azimute";
-    const rows = result.vertices.map(v => [v.vertex, v.rule === "ADOTAR_VIZINHO" ? "adotar vertice vizinho" : "vertice proprio",
+    const rows = result.vertices.map(v => [v.vertex, v.rule === "ADOTAR_VIZINHO" ? "adotar vertice vizinho" : v.rule === "MANUAL" ? "ajuste no desenho" : "vertice proprio",
       fmtN(v.original.easting_m), fmtN(v.original.northing_m), v.original.latitude.toFixed(9), v.original.longitude.toFixed(9),
       fmtN(v.proposed.easting_m), fmtN(v.proposed.northing_m), v.proposed.latitude.toFixed(9), v.proposed.longitude.toFixed(9),
       fmtN(v.displacement_m), azDms(v.azimuth_deg)].join(";"));
@@ -628,22 +644,29 @@ function OverlapCorrectionPanel({ item, vertices, onResult, simulationBody }: {
     <small>O sistema afasta os vértices desta parcela que entram na outra área e mostra as coordenadas finais, para relocar os marcos em campo. A peça não é alterada.</small>
     <div style={{ display: "flex", flexWrap: "wrap", gap: 12, alignItems: "end" }}>
       <label style={{ display: "grid", gap: 4 }}>Como corrigir
-        <select value={option} onChange={e => { setOption(e.target.value as typeof option); setResult(null); onResult(null); }}>
+        <select value={option} onChange={e => { const v = e.target.value as typeof option; setOption(v); setResult(null); onResult(null);
+          onManualMode?.(v === "MANUAL"); }}>
           <option value="CERTIFICADOS" disabled={!item.other_certified}>Usar vértices certificados{item.other_certified ? "" : " (a outra parcela não é certificada)"}</option>
           <option value="NAO_CERTIFICADOS" disabled={Boolean(item.other_certified)}>Usar vértices não certificados{item.other_certified ? " (a outra parcela é certificada)" : ""}</option>
           <option value="PROPRIOS">Utilizar vértices próprios</option>
+          <option value="MANUAL">Ajustar no desenho (arrastar os vértices)</option>
         </select></label>
-      <label style={{ display: "grid", gap: 4 }}>Afastamento de segurança da divisa (m)
+      {!isManual && <><label style={{ display: "grid", gap: 4 }}>Afastamento de segurança da divisa (m)
         <input inputMode="decimal" value={margin} onChange={e => setMargin(e.target.value)} style={{ width: 110 }} /></label>
       <button type="button" className="pecas-primary" disabled={busy || !item.other_geometry || vertices.length < 3} onClick={run}>
-        {busy ? "Calculando..." : "Corrigir sobreposição"}</button>
+        {busy ? "Calculando..." : "Corrigir sobreposição"}</button></>}
+      {isManual && <button type="button" className="pecas-secondary" disabled={!Object.keys(manual).length} onClick={() => onManualReset?.()}>
+        Desfazer ajustes</button>}
+      {isManual && busy && <small>Calculando…</small>}
     </div>
-    <small>{option === "PROPRIOS"
+    <small>{isManual
+      ? "Arraste no desenho acima os vértices M e P (os V construídos ficam travados: mude os pontos de apoio). A cada vértice solto, o servidor recalcula a área sobreposta, o deslocamento e o azimute. As coordenadas são proposta: a peça não muda e a ODS final continua bloqueada até você medir os marcos no local e importar o relatório."
+      : option === "PROPRIOS"
       ? "Vértices próprios: os seus marcos saem da outra área (até a divisa dela, mais o afastamento de segurança). Se a divisa vizinha entrar entre dois marcos, o lado inteiro recua paralelo até não sobrar sobreposição. Nenhum vértice da vizinha é adotado."
       : item.other_certified
         ? "A outra parcela é certificada: quando o vértice dela estiver dentro da tolerância, adote coordenadas e código dela com concordância em campo (MTGIR 2.3.1, responsabilidade solidária). Fora da tolerância, o sistema usa vértice próprio."
         : "A outra parcela é apenas georreferenciada: adote o vértice dela se concordar em campo; havendo divergência, use vértice próprio (MTGIR 2.3.1). Fora da tolerância, o sistema usa vértice próprio."}
-      {option !== "PROPRIOS" && " Ao adotar, o vértice precisa levar o código do vizinho (o SIGEF informa qual na simulação); com o código da sua parcela o SIGEF recusa."}
+      {adopt && " Ao adotar, o vértice precisa levar o código do vizinho (o SIGEF informa qual na simulação); com o código da sua parcela o SIGEF recusa."}
       {mismatch && <strong style={{ color: "#8d4437" }}> Atenção: a outra parcela {item.other_certified ? "é" : "não é"} certificada.</strong>}</small>
     {error && <small style={{ color: "#8d4437" }}>{error}</small>}
     {result && <>
@@ -652,7 +675,7 @@ function OverlapCorrectionPanel({ item, vertices, onResult, simulationBody }: {
         : <div className="pecas-table-wrap"><table className="pecas-table">
           <thead><tr><th>Vértice</th><th>Regra</th><th>Original E / N</th><th>Final E / N</th><th>Final latitude / longitude</th><th>Deslocamento</th><th>Azimute</th></tr></thead>
           <tbody>{result.vertices.map(v => <tr key={v.vertex}>
-            <td>{v.vertex}</td><td>{v.rule === "ADOTAR_VIZINHO" ? <>Adotar vértice vizinho
+            <td>{v.vertex}</td><td>{v.rule === "MANUAL" ? "Ajuste no desenho" : v.rule === "ADOTAR_VIZINHO" ? <>Adotar vértice vizinho
               <input aria-label={"Código do vértice vizinho para " + v.vertex} placeholder="código do vizinho (ex.: CB7-M-9921)"
                 value={adoptedCodes[v.vertex] ?? ""} style={{ display: "block", width: 190, marginTop: 4 }}
                 onChange={e => setAdoptedCodes(old => ({ ...old, [v.vertex]: e.target.value.toUpperCase() }))} /></> : "Vértice próprio"}</td>
@@ -686,6 +709,12 @@ function OverlapSketch({ item, parcels, odsVertices = [], simulationBody }: {
 }) {
   const [whole, setWhole] = useState(false);
   const [correction, setCorrection] = useState<OverlapCorrection | null>(null);
+  const [manualMode, setManualMode] = useState(false);
+  const [manual, setManual] = useState<Record<string, [number, number]>>({});
+  // Arrasto: vértice (posição nova) ou lado (recuo paralelo, pontas deslizando nos lados vizinhos).
+  const [drag, setDrag] = useState<{ kind: "v"; code: string; lon: number; lat: number }
+    | { kind: "s"; i: number; start: [number, number]; cur: [number, number] } | null>(null);
+  const svgRef = useRef<SVGSVGElement | null>(null);
   const overlap = geoRings(item.overlap_geometry);
   const other = geoRings(item.other_geometry);
   const hints = item.vertex_hints ?? [];
@@ -697,7 +726,9 @@ function OverlapSketch({ item, parcels, odsVertices = [], simulationBody }: {
   const target = odsVertices.reduce<Array<Record<string, unknown>>>((best, pc) =>
     pc.filter(v => hintCodes.has(String(v.sigef_vertex_code ?? ""))).length > best.filter(v => hintCodes.has(String(v.sigef_vertex_code ?? ""))).length ? pc : best,
     odsVertices[0] ?? []);
-  const proposed = correction ? target.map(v => {
+  const codeOf = (v: Record<string, unknown>) => String(v.sigef_vertex_code ?? v.name ?? "");
+  const baseLL: Array<[number, number]> = target.map(v => manual[codeOf(v)] ?? [Number(v.longitude), Number(v.latitude)]);
+  const proposed = manualMode ? previewRing() : correction ? target.map(v => {
     const m = correction.vertices.find(c => c.vertex === String(v.sigef_vertex_code ?? v.name ?? ""));
     return [m ? m.proposed.longitude : Number(v.longitude), m ? m.proposed.latitude : Number(v.latitude)] as [number, number];
   }) : [];
@@ -712,13 +743,79 @@ function OverlapSketch({ item, parcels, odsVertices = [], simulationBody }: {
   const path = (ring: Array<[number, number]>) => "M" + ring.map(([lo, la]) => X(lo).toFixed(1) + "," + Y(la).toFixed(1)).join("L") + "Z";
   const widthM = (maxX - minX);
   const bar = [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000].find(b => b * scale >= 80) ?? 2000;
+  const toLonLat = (ev: { clientX: number; clientY: number }): [number, number] | null => {
+    const svg = svgRef.current; const ctm = svg?.getScreenCTM(); if (!svg || !ctm) return null;
+    const pt = svg.createSVGPoint(); pt.x = ev.clientX; pt.y = ev.clientY;
+    const q = pt.matrixTransform(ctm.inverse());
+    return [(q.x / scale + minX) / kx, ((H - q.y) / scale + minY) / ky];
+  };
+  const metersBetween = (a: [number, number], b: [number, number]) => Math.hypot((b[0] - a[0]) * kx, (b[1] - a[1]) * ky);
+  const lockedV = (code: string) => /-V-/.test(code);
+  const toM = (p: [number, number]): [number, number] => [p[0] * kx, p[1] * ky];
+  const fromM = (p: [number, number]): [number, number] => [p[0] / kx, p[1] / ky];
+  function previewRing(): Array<[number, number]> {
+    if (!drag) return baseLL;
+    if (drag.kind === "v") return target.map((v, i) => codeOf(v) === drag.code ? [drag.lon, drag.lat] : baseLL[i]);
+    const ring = baseLL.map(toM);
+    const a = ring[drag.i], b = ring[(drag.i + 1) % ring.length];
+    const len = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1;
+    const [sx, sy] = toM(drag.start), [cx, cy] = toM(drag.cur);
+    const d = ((cx - sx) * -(b[1] - a[1]) + (cy - sy) * (b[0] - a[0])) / len;
+    const [na, nb] = offsetSide(ring, drag.i, d);
+    return baseLL.map((p, k) => k === drag.i ? fromM(na) : k === (drag.i + 1) % ring.length ? fromM(nb) : p);
+  }
+  // Prévia ao vivo (metros locais): a conta oficial vem do servidor ao soltar.
+  const otherM = other.map(r => r.map(p => toM(p as [number, number])));
+  const ringM = manualMode ? proposed.map(toM) : [];
+  const liveOverlap = manualMode ? otherM.reduce((acc, r) => acc + intersectionArea(ringM, r), 0) : 0;
+  const crosses = manualMode && selfIntersects(ringM);
+  const movedIdx = manualMode ? target.map((v, i) => i).filter(i => Math.hypot(...([0, 1].map(k => (ringM[i][k] - toM([Number(target[i].longitude), Number(target[i].latitude)])[k])) as [number, number])) > 0.001) : [];
+  const nearest = movedIdx.length && otherM.length ? Math.min(...movedIdx.map(i => Math.min(...otherM.map(r => distToRing(ringM[i], r))))) : null;
+  const editableSeg = (i: number) => manualMode && !lockedV(codeOf(target[i])) && !lockedV(codeOf(target[(i + 1) % target.length]))
+    && otherM.some(r => segmentTouches(ringM, i, r));
+  const editableV = (i: number) => manualMode && !lockedV(codeOf(target[i])) && (movedIdx.includes(i)
+    || otherM.some(r => pointInRing(ringM[i], r)) || editableSeg(i) || editableSeg((i - 1 + target.length) % target.length)
+    || (drag?.kind === "v" && drag.code === codeOf(target[i])));
+  const commit = () => {
+    if (!drag) return;
+    const ring = previewRing();
+    setManual(old => {
+      const next = { ...old };
+      target.forEach((v, i) => { const o = baseLL[i], p = ring[i]; if (o[0] !== p[0] || o[1] !== p[1]) next[codeOf(v)] = p; });
+      return next;
+    });
+    setDrag(null);
+  };
   return <div style={{ display: "grid", gap: 6, margin: "6px 0", color: "#222" }}>
-    <svg viewBox={`0 0 ${W} ${H}`} style={{ width: "100%", maxWidth: W, background: "#fbfaf6", border: "1px solid #d7e2dc", borderRadius: 8 }}
-      role="img" aria-label="Desenho da sobreposição">
+    <svg ref={svgRef} viewBox={`0 0 ${W} ${H}`} style={{ width: "100%", maxWidth: W, background: "#fbfaf6",
+      border: manualMode ? "2px solid #0b5cad" : "1px solid #d7e2dc", borderRadius: 8, touchAction: manualMode ? "none" : undefined }}
+      role="img" aria-label="Desenho da sobreposição"
+      onPointerMove={e => { if (!drag) return; const ll = toLonLat(e); if (!ll) return;
+        setDrag(drag.kind === "v" ? { ...drag, lon: ll[0], lat: ll[1] } : { ...drag, cur: ll }); }}
+      onPointerUp={commit} onPointerLeave={commit}>
+      {manualMode && <defs>{other.map((r, k) => <clipPath key={k} id={"ov-clip-" + k}><path d={path(r)} /></clipPath>)}</defs>}
       {other.map((r, k) => <path key={"o" + k} d={path(r)} fill="#e9e9e9" stroke="#777" strokeWidth={1.2} />)}
       {parcels.map((pc, k) => <path key={"p" + k} d={path(pc.map(v => [v.lon, v.lat] as [number, number]))} fill="#2f5d5022" stroke="#1d6b4f" strokeWidth={2} />)}
-      {overlap.map((r, k) => <path key={"x" + k} d={path(r)} fill="#c0392b88" stroke="#a5281b" strokeWidth={1.5} />)}
-      {proposed.length >= 3 && <path d={path(proposed)} fill="none" stroke="#d9822b" strokeWidth={2} strokeDasharray="6 4" />}
+      {!manualMode && overlap.map((r, k) => <path key={"x" + k} d={path(r)} fill="#c0392b88" stroke="#a5281b" strokeWidth={1.5} />)}
+      {manualMode && proposed.length >= 3 && other.map((_, k) => <path key={"lx" + k} d={path(proposed)} clipPath={`url(#ov-clip-${k})`} fill="#c0392b99" stroke="none" />)}
+      {proposed.length >= 3 && <path d={path(proposed)} fill="none" stroke={manualMode ? "#0b5cad" : "#d9822b"} strokeWidth={2} strokeDasharray="6 4" />}
+      {manualMode && proposed.map((p, i) => { if (!editableSeg(i)) return null; const q = proposed[(i + 1) % proposed.length];
+        return <line key={"sg" + i} x1={X(p[0])} y1={Y(p[1])} x2={X(q[0])} y2={Y(q[1])} stroke="#0b5cad" strokeOpacity={0.35} strokeWidth={12}
+          style={{ cursor: "move" }} onPointerDown={e => { e.preventDefault(); (e.target as Element).setPointerCapture?.(e.pointerId);
+            const ll = toLonLat(e); if (ll) setDrag({ kind: "s", i, start: ll, cur: ll }); }}>
+          <title>Arraste o lado: ele recua paralelo e as pontas deslizam nos lados vizinhos</title></line>; })}
+      {manualMode && target.map((v, k) => {
+        const c = codeOf(v); const o: [number, number] = [Number(v.longitude), Number(v.latitude)];
+        const at = proposed[k]; const moved = movedIdx.includes(k); const can = editableV(k);
+        return <g key={"m" + k}>
+          {moved && <line x1={X(o[0])} y1={Y(o[1])} x2={X(at[0])} y2={Y(at[1])} stroke="#0b5cad" strokeWidth={1.5} />}
+          <circle cx={X(at[0])} cy={Y(at[1])} r={can ? 7 : 3} fill={!can ? "#aaa" : moved ? "#0b5cad" : "#fff"} stroke={can ? "#0b5cad" : "#aaa"} strokeWidth={2}
+            style={{ cursor: can ? "grab" : "default" }}
+            onPointerDown={e => { if (!can) return; e.preventDefault(); e.stopPropagation(); (e.target as Element).setPointerCapture?.(e.pointerId);
+              setDrag({ kind: "v", code: c, lon: at[0], lat: at[1] }); }}>
+            <title>{lockedV(c) ? c + " (V construído: travado)" : can ? c + " — arraste" : c + " (não causa a sobreposição)"}</title></circle>
+          {moved && <text x={X(at[0]) + 9} y={Y(at[1]) + 16} fontSize={11} fill="#0b5cad">{c.replace(/^.*-([MPV]-)/, "$1")} {metersBetween(o, at).toLocaleString("pt-BR", { maximumFractionDigits: 2 })} m</text>}
+        </g>; })}
       {correction?.vertices.map((c, k) => <g key={"c" + k}>
         <line x1={X(c.original.longitude)} y1={Y(c.original.latitude)} x2={X(c.proposed.longitude)} y2={Y(c.proposed.latitude)} stroke="#d9822b" strokeWidth={1.5} />
         <rect x={X(c.proposed.longitude) - 4} y={Y(c.proposed.latitude) - 4} width={8} height={8} fill="#d9822b" />
@@ -736,6 +833,15 @@ function OverlapSketch({ item, parcels, odsVertices = [], simulationBody }: {
         <text x={0} y={-4} fontSize={11}>{bar} m</text></g>
       <text x={W - 12} y={18} fontSize={11} textAnchor="end">↑ N · largura {Math.round(widthM)} m</text>
     </svg>
+    {manualMode && <div role="status" aria-live="polite" style={{ padding: "8px 12px", borderRadius: 8, fontWeight: 700,
+      background: crosses || liveOverlap > 0.01 ? "#fde8e6" : nearest !== null && nearest < 0.1 ? "#fff4d6" : "#e3f4ea",
+      color: crosses || liveOverlap > 0.01 ? "#8d1f12" : nearest !== null && nearest < 0.1 ? "#6b4b00" : "#0f5a36" }}>
+      {crosses ? "A parcela ficou cruzada: desfaça o último movimento."
+        : liveOverlap > 0.01 ? `Ainda sobrepõe ${liveOverlap.toLocaleString("pt-BR", { maximumFractionDigits: 2 })} m²`
+        : nearest !== null && nearest < 0.1 ? `Sem sobreposição, mas encostando na divisa (${nearest.toLocaleString("pt-BR", { maximumFractionDigits: 2 })} m): deixe uma folga`
+        : movedIdx.length ? "Sem sobreposição" + (nearest !== null ? ` · folga ${nearest.toLocaleString("pt-BR", { maximumFractionDigits: 2 })} m da divisa` : "")
+        : "Arraste os vértices ou os lados azuis que entram na outra área."}
+      <span style={{ fontWeight: 400 }}> · prévia; o servidor confirma ao soltar.</span></div>}
     <label className="pecas-check"><input type="checkbox" checked={whole} onChange={e => setWhole(e.target.checked)} /> Mostrar a parcela inteira</label>
     <small>Verde: esta parcela. Cinza: a outra área. Vermelho: área sobreposta{item.overlap_m2 != null ? ` (${item.overlap_m2.toLocaleString("pt-BR", { maximumFractionDigits: 2 })} m²)` : ""}.
       Linha tracejada vermelha: menor distância do vértice até a divisa da outra área.</small>
@@ -761,7 +867,8 @@ function OverlapSketch({ item, parcels, odsVertices = [], simulationBody }: {
           <td>{h.tolerance_m.toLocaleString("pt-BR", { maximumFractionDigits: 2 })} m</td>
           <td style={{ whiteSpace: "normal", minWidth: 220 }}>{how}</td></tr>;
       })}</tbody></table></div>}
-    {item.other_geometry && target.length >= 3 && <OverlapCorrectionPanel item={item} vertices={target} onResult={setCorrection} simulationBody={simulationBody} />}
+    {item.other_geometry && target.length >= 3 && <OverlapCorrectionPanel item={item} vertices={target} onResult={setCorrection} simulationBody={simulationBody}
+      manual={manual} onManualMode={on => { setManualMode(on); if (on) setWhole(false); }} onManualReset={() => setManual({})} />}
   </div>;
 }
 

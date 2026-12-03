@@ -58,6 +58,23 @@ class OverlapCorrectionTest(unittest.TestCase):
         self.assertTrue(any("solidária" in n for n in r["notes"]))
         self.assertLess(r["overlap_after_m2"], 0.01)
 
+    def test_manual_avalia_os_vertices_arrastados(self):
+        w = 2.2 / 111320
+        manual = {"X-M-0002": [-51.0 + D - w, 0.0], "X-M-0003": [-51.0 + D - w, D]}
+        r = propose_correction(verts(), OTHER, strategy="MANUAL", manual=manual)
+        self.assertEqual(sorted(m["vertex"] for m in r["vertices"]), ["X-M-0002", "X-M-0003"])
+        self.assertTrue(all(m["rule"] == "MANUAL" for m in r["vertices"]))
+        self.assertLess(r["overlap_after_m2"], 0.01)
+        # Arrastar só um deixa sobreposição (triângulo).
+        r1 = propose_correction(verts(), OTHER, strategy="MANUAL", manual={"X-M-0002": manual["X-M-0002"]})
+        self.assertGreater(r1["overlap_after_m2"], 50)
+
+    def test_manual_recusa_vertice_estranho_e_salto_grande(self):
+        with self.assertRaises(ValueError):
+            propose_correction(verts(), OTHER, strategy="MANUAL", manual={"Y-M-9": [-51, 0]})
+        with self.assertRaises(ValueError):
+            propose_correction(verts(), OTHER, strategy="MANUAL", manual={"X-M-0002": [-50.99, 0.0]})
+
     def test_rejects_bad_strategy(self):
         with self.assertRaises(ValueError):
             propose_correction(verts(), OTHER, strategy="MOVER_TUDO")
