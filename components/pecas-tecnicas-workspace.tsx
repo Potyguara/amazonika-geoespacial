@@ -439,6 +439,29 @@ type Props = {
   loadedPieceId?: string | null;
 };
 
+// CPF 000.000.000-00 e CNPJ 00.000.000/0000-00: é o formato que a macro da planilha SIGEF confere.
+export function maskCpfCnpj(value: string): string {
+  const d = value.replace(/\D/g, "").slice(0, 14);
+  if (d.length <= 11) return d.replace(/^(\d{3})(\d)/, "$1.$2").replace(/^(\d{3})\.(\d{3})(\d)/, "$1.$2.$3").replace(/\.(\d{3})(\d{1,2})$/, ".$1-$2");
+  return d.replace(/^(\d{2})(\d{3})(\d{3})(\d{4})(\d{0,2})$/, "$1.$2.$3/$4-$5").replace(/-$/, "");
+}
+export function cpfCnpjProblem(value: string): string {
+  const d = value.replace(/\D/g, "");
+  if (!d) return "";
+  const dv = (base: string, weights: number[]) => { const r = base.split("").reduce((a, c, i) => a + Number(c) * weights[i], 0) % 11; return r < 2 ? 0 : 11 - r; };
+  if (d.length === 11) {
+    if (/^(\d)\1+$/.test(d)) return "CPF inválido.";
+    const a = dv(d.slice(0, 9), [10, 9, 8, 7, 6, 5, 4, 3, 2]), b = dv(d.slice(0, 10), [11, 10, 9, 8, 7, 6, 5, 4, 3, 2]);
+    return a === Number(d[9]) && b === Number(d[10]) ? "" : "CPF inválido: confira os dígitos.";
+  }
+  if (d.length === 14) {
+    if (/^(\d)\1+$/.test(d)) return "CNPJ inválido.";
+    const a = dv(d.slice(0, 12), [5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2]), b = dv(d.slice(0, 13), [6, 5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2]);
+    return a === Number(d[12]) && b === Number(d[13]) ? "" : "CNPJ inválido: confira os dígitos.";
+  }
+  return "Informe o CPF (11 dígitos) ou o CNPJ (14 dígitos).";
+}
+
 const premiumSteps = [
   { title: "Importação GNSS", detail: "Pontos e precisões TOPCON", stage: 0, target: "geo96-import" },
   { title: "Vértices do divisor", detail: "Seleção e ordenamento", stage: 0, target: "geo96-vertices" },
@@ -2379,6 +2402,10 @@ export function PecasTecnicasWorkspace({
       setReviewedOdsError("ODS final bloqueada: resolva os itens que impedem o lançamento na análise de sobreposição.");
       return;
     }
+    if (cpfCnpjProblem(String(data.cpf ?? "")) || !String(data.cpf ?? "").replace(/\D/g, "")) {
+      setReviewedOdsError("CPF/CNPJ do detentor inválido: a planilha do SIGEF recusa. Corrija em Identificação jurídica.");
+      return;
+    }
     if (sigefUnverifiedMissing) {
       setReviewedOdsError("O SIGEF Brasil do INCRA não foi consultado: informe a justificativa do RT para gerar a ODS final.");
       return;
@@ -2420,7 +2447,7 @@ export function PecasTecnicasWorkspace({
       }
       const blob = await response.blob();
       if (blob.size < 100) throw new Error("A planilha gerada está vazia ou incompleta.");
-      downloadBlob(blob, `SIGEF-PREVALIDACAO-${fileSlug(data.title)}.ods`);
+      downloadBlob(blob, `SIGEF-${fileSlug(data.title)}.ods`);
       setReviewedOdsNotice("ODS gerada para conferência técnica; não certificada pelo SIGEF.");
     } catch (error) {
       setReviewedOdsError(error instanceof Error ? error.message : "Falha no download ODS.");
@@ -3818,13 +3845,16 @@ export function PecasTecnicasWorkspace({
   useEffect(()=>{const message=actionError||pdfError||topconError||verticalError||pa2Error||reviewedOdsError||workingOdsError||blankOdsError||actionFeedback||pb1Notice||sigmaImportFeedback||savedPieceNotice; if(message)setFloatingFeedback({message,error:Boolean(actionError||pdfError||topconError||verticalError||pa2Error||reviewedOdsError||workingOdsError||blankOdsError)});},[actionError,pdfError,topconError,verticalError,pa2Error,reviewedOdsError,workingOdsError,blankOdsError,actionFeedback,pb1Notice,sigmaImportFeedback,savedPieceNotice]);
   if (!open) return null;
 
-  const field = (label: string, key: keyof PecasData, placeholder = "") => (
-    <label className="pecas-field" key={key}>
+  const field = (label: string, key: keyof PecasData, placeholder = "") => {
+    const isDoc = key === "cpf";
+    const problem = isDoc ? cpfCnpjProblem(String(data[key] ?? "")) : "";
+    return <label className="pecas-field" key={key}>
       <span>{label}</span>
-      <input value={String(data[key])} placeholder={placeholder}
-        onChange={(event) => onDataChange(key, event.target.value)} />
-    </label>
-  );
+      <input value={String(data[key])} placeholder={isDoc ? "000.000.000-00" : placeholder} inputMode={isDoc ? "numeric" : undefined}
+        onChange={(event) => onDataChange(key, isDoc ? maskCpfCnpj(event.target.value) : event.target.value)} />
+      {problem && <small className="pecas-warning">{problem}</small>}
+    </label>;
+  };
 
   const runAction = async (fn: () => Promise<void>) => {
     setActionError("");
@@ -5341,7 +5371,7 @@ export function PecasTecnicasWorkspace({
                   <small>{pb1OdsAudit.notice}</small>
                 </div>}
               {overlapSection}
-              <button type="button" className="pecas-primary" disabled={reviewedOdsBusy||sigefParcelReview?.status!=="PREVALIDATED"||sigefValidatedSignature!==sigefSignature()||!overlapReview||!overlapReviewCurrent()||overlapReview.blocks_final_ods||sigefUnverifiedMissing} onClick={()=>void downloadReviewedOds()}>{reviewedOdsBusy?"Gerando…":"Gerar ODS revisada"}</button>
+              <button type="button" className="pecas-primary" disabled={reviewedOdsBusy||sigefParcelReview?.status!=="PREVALIDATED"||sigefValidatedSignature!==sigefSignature()||!overlapReview||!overlapReviewCurrent()||overlapReview.blocks_final_ods||sigefUnverifiedMissing} onClick={()=>void downloadReviewedOds()}>{reviewedOdsBusy?"Gerando…":"Gerar ODS final"}</button>
               {reviewedOdsError&&<p role="alert" className="pecas-warning">{reviewedOdsError}</p>}
               {reviewedOdsNotice&&<p role="status">{reviewedOdsNotice}</p>}
             </section>

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from app.services.sigef_document import format_sigef_document
 import re
 
 from copy import deepcopy
@@ -513,7 +514,7 @@ def build_sigef_simulation_ods(
             identification,
             7,
             2,
-            holder_document,
+            format_sigef_document(holder_document),
         )
         _set_identification_value(
             identification,

@@ -5,6 +5,7 @@ Preserva coordenadas, nomes e atributos efetivamente informados. Campos ausentes
 Inclui aba de aviso explícito para impedir confusão com planilha certificável.
 """
 from __future__ import annotations
+from app.services.sigef_document import format_sigef_document
 from copy import deepcopy
 from io import BytesIO
 from math import isfinite
@@ -88,7 +89,7 @@ def _write_identification_draft(sheet, identity):
         2: str(identity.get("service_nature") or "Particular"),
         5: "Jurídica" if len(document) == 14 else "Física",
         6: str(identity.get("holder_name") or ""),
-        7: document,
+        7: format_sigef_document(document),
         10: str(identity.get("property_name") or ""),
         11: str(identity.get("situation") or ""),
         12: str(identity.get("area_nature") or "Particular"),

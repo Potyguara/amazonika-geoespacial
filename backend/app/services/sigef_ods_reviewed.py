@@ -5,6 +5,7 @@ oficial e a análise de conflitos permanecem sob responsabilidade do SIGEF.
 """
 from __future__ import annotations
 
+from app.services.sigef_document import format_sigef_document
 import io
 import math
 from copy import deepcopy
@@ -50,7 +51,7 @@ def _write_identification(sheet, identity: dict) -> None:
         2: str(identity.get("service_nature") or "Particular"),
         5: kind,
         6: _required_text(identity.get("holder_name"), "titular"),
-        7: doc,
+        7: format_sigef_document(doc),
         10: _required_text(identity.get("property_name"), "denominação"),
         11: _required_text(identity.get("situation"), "situação"),
         12: str(identity.get("area_nature") or "Particular"),
