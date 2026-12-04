@@ -21,10 +21,10 @@ from app.services.plant_memorial import _logo_path, load_document_template
 from app.services.sgl_metrics import sgl_metrics, puissant_azimuth
 
 DISCLAIMER = (
-    "Documento cartografico preliminar: os vertices devem ser avaliados conforme "
-    "o metodo de posicionamento utilizado. Marcos GNSS e vertices restituidos "
-    "por imagem possuem origens e precisões distintas. A emissao nao equivale "
-    "a certificacao pelo SIGEF/INCRA."
+    "Documento cartográfico preliminar: os vértices devem ser avaliados conforme "
+    "o método de posicionamento utilizado. Marcos GNSS e vértices restituídos "
+    "por imagem possuem origens e precisões distintas. A emissão não equivale "
+    "à certificação pelo SIGEF/INCRA."
 )
 SIZES = [("A3", landscape(A3)),
          ("A2", landscape(A2)), ("A1", landscape(A1)), ("A0", landscape(A0))]
