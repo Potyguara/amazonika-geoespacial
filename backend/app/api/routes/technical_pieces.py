@@ -1419,6 +1419,21 @@ def pb1_report_pdf(piece_id: UUID, db: Session = Depends(get_db), user: User = D
     })
 
 
+@router.get("/{piece_id}/pa/report.pdf")
+def pa_report_pdf(piece_id: UUID, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    """Memória de cálculo dos V por paralela (PA1), refeita a partir da peça salva."""
+    from app.services.pa_report import build_pa_report
+    piece = _owned(piece_id, db, user)
+    try:
+        data = build_pa_report(piece.title, str(piece.id), piece.snapshot or {})
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    return Response(content=data, media_type="application/pdf", headers={
+        "Content-Disposition": 'attachment; filename="RELATORIO_CALCULO_PA1.pdf"',
+        "Cache-Control": "private, no-store",
+    })
+
+
 @router.get("/{piece_id}/pb1/technical-preview")
 def get_pb1_technical_preview(piece_id: UUID, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     piece = _owned(piece_id, db, user)

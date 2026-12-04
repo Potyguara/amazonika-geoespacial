@@ -518,6 +518,7 @@ def offset_polyline(
     utm_zone: int | None = None,
     hemisphere: str | None = None,
     sirgas2000_confirmed: bool = False,
+    explain: bool = False,
 ) -> dict:
     """Vértices V de uma paralela à cadeia de pontos medidos (MTGIR 3.3.1).
 
@@ -742,7 +743,7 @@ def offset_polyline(
     if spikes:
         warnings.append(f"Mudança de direção acima de {SPIKE_TURN_DEG:g}° em {', '.join(spikes)}: o vértice fica distante do ponto; confira.")
 
-    return {
+    result = {
         "status": "DRAFT_REQUIRES_TECHNICAL_REVIEW",
         "method": method,
         "operation": "OFFSET_POLYLINE",
@@ -764,3 +765,22 @@ def offset_polyline(
         "warnings": warnings,
         "ready_for_sigef": False,
     }
+    if explain:
+        # Valores intermediários para o relatório técnico (mesmos números do cálculo).
+        labels = [f"{c}({nm})" for nm in names for c in ("e", "n")]
+        labels += [f"d({nm})" for nm in names] if per_point else ["d (afastamento)"]
+        result["_detail"] = {
+            "references": refs,
+            "origin_xyz": frame.origin,
+            "rotation": frame.rot,
+            "local": local,
+            "sign": sign,
+            "start_mode": start_mode,
+            "last_mode": last_mode,
+            "values": values,
+            "sigmas": sigmas,
+            "labels": labels,
+            "jacobian": None if missing else jac,
+            "base": base,
+        }
+    return result

@@ -3363,6 +3363,19 @@ export function PecasTecnicasWorkspace({
     }catch(e){setActionError(e instanceof Error?e.message:"Falha no relatório PB1.");}
     finally{setActionBusy(false);}
   };
+  const hasPaChainVertices=topconBoundary.some(p=>(p.derived_calculation as {operation?:string}|null|undefined)?.operation==="OFFSET_POLYLINE");
+  const downloadPaReport=async()=>{
+    setActionBusy(true);setActionError("");
+    try{
+      const id=await onSavePiece(editableMemorial.trim(),draftForSave());
+      const res=await trackedFetch(getApiUrl()+"/technical-pieces/"+id+"/pa/report.pdf",{credentials:"include",cache:"no-store"},"Gerando o relatório de cálculo PA1");
+      if(!res.ok){const body=await res.json().catch(()=>null);throw new Error(typeof body?.detail==="string"?body.detail:"Relatório de cálculo PA1 indisponível.");}
+      const blob=await res.blob();
+      downloadBlob(blob,`RELATORIO-CALCULO-PA1-${fileSlug(data.title)}.pdf`);
+      setSavedPieceNotice("Relatório técnico de cálculo PA1 gerado.");
+    }catch(e){setActionError(e instanceof Error?e.message:"Falha no relatório de cálculo PA1.");}
+    finally{setActionBusy(false);}
+  };
   const adoptPb1WorkingParcel=async(finish=false,processed:typeof pb1Partial=pb1Partial)=>{
     setTopconError("");setWorkflowNotice("");
     try{
@@ -5376,6 +5389,7 @@ export function PecasTecnicasWorkspace({
               {reviewedOdsNotice&&<p role="status">{reviewedOdsNotice}</p>}
             </section>
             {pb1Draft.length>0&&<button type="button" className="pecas-secondary" disabled={actionBusy} onClick={()=>void downloadPb1Report()}>Baixar relatório técnico PB1 (PDF)</button>}
+            {hasPaChainVertices&&<button type="button" className="pecas-secondary" disabled={actionBusy} onClick={()=>void downloadPaReport()}>Baixar relatório de cálculo PA1 (PDF)</button>}
             <p>Documentos gerados pelos serviços existentes. As exportações vetoriais são feitas individualmente por polígono.</p>
             <div className="pecas-export-grid">
               <button disabled={!pdfReady || actionBusy} onClick={() => { if (pdfReady && pdfBlob) downloadBlob(pdfBlob, `${fileSlug(data.title)}-planta-memorial.pdf`); }}>
