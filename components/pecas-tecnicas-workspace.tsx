@@ -2221,12 +2221,22 @@ export function PecasTecnicasWorkspace({
   const hasAdditionalVertices = ps1Points.length>0 || pb1Draft.length>0 || ps4Draft.length>0 ||
     topconBoundary.some(p=>Boolean(p.derived_calculation)) ||
     polygons.some(p=>p.vertexDetails?.some(d=>["PS1","PB1","PS4","PA1","PA2","PT8"].includes(String(d.sigef_method??""))));
+  // Método escolhido pelo usuário antes de abrir o editor (nada de cair direto no PS4).
+  const [pendingMethod,setPendingMethod]=useState<""|"PA1"|"PA2"|"PT8"|"PS4"|"PB1"|"PS1">("");
+  const chooseMethod=(m:"PA1"|"PA2"|"PT8"|"PS4"|"PB1"|"PS1")=>{
+    setConstructionMethod(m);
+    if(m==="PA1"||m==="PA2")setPa2Variant("OFFSET_LINES");
+    setPa2Witnesses([]);setPa2Result(null);setMapHint(null);
+    setConstructionSide(m==="PT8"?"FORWARD":"LEFT");
+  };
   const openAdditionalVertices = () => {
     setConstructionSkipped(false);setConstructionRequested(true);
-    if(pb1Draft.length) setConstructionMethod("PB1");
-    else if(ps4Draft.length || !verticalCalculated) setConstructionMethod("PS4");
+    const existing:""|"PB1"|"PS4"|"PS1"=pb1Draft.length?"PB1":ps4Draft.length?"PS4":ps1Points.length?"PS1":"";
+    const method=pendingMethod||existing||(hasAdditionalVertices?constructionMethod:"");
+    if(!method){setPa2Mode(false);setWorkflowNotice("Escolha primeiro o método de posicionamento.");return;}
+    if(method!==constructionMethod)chooseMethod(method);
     setPa2Mode(true);setPa2Error("");
-    setWorkflowNotice("Escolha o método no espaço de trabalho cartográfico.");
+    setWorkflowNotice("Espaço de trabalho aberto com o método "+method+".");
   };
   const skipAdditionalVertices = async () => {
     // Do not discard an existing draft or adopted geometry through a checkbox.
@@ -4180,14 +4190,25 @@ export function PecasTecnicasWorkspace({
                 <p>Se os marcos GNSS já definem todo o perímetro, dispense esta etapa. Caso contrário, abra o editor e escolha o método de posicionamento adequado.</p>
                 <label className="pecas-check">
                   <input type="checkbox" checked={constructionRequested||hasAdditionalVertices} disabled={actionBusy||!topconPreview||topconBoundary.length<2}
-                    onChange={e=>{if(e.target.checked)openAdditionalVertices();else void skipAdditionalVertices();}}/>
+                    onChange={e=>{if(e.target.checked){setConstructionSkipped(false);setConstructionRequested(true);setPendingMethod("");}else void skipAdditionalVertices();}}/>
                   Preciso construir vértices adicionais (facultativo)
                 </label>
                 <p className="pecas-note">{constructionSkipped?"Dispensado — prossiga com os vértices existentes.":constructionRequested||hasAdditionalVertices?"Construção habilitada — escolha o método no editor.":"Sem seleção — confirme a dispensa ou marque para construir."}</p>
                 {!constructionSkipped&&!constructionRequested&&!hasAdditionalVertices&&<button type="button" className="pecas-secondary" disabled={actionBusy} onClick={()=>void skipAdditionalVertices()}>Continuar sem vértices adicionais</button>}
                 {actionError&&<p role="alert" className="pecas-warning">{actionError}</p>}
+                {(constructionRequested||hasAdditionalVertices)&&<label className="pecas-field">
+                  <span>Método de posicionamento</span>
+                  <select value={pendingMethod||(hasAdditionalVertices?constructionMethod:"")} onChange={e=>setPendingMethod(e.target.value as typeof pendingMethod)}>
+                    <option value="" disabled>Escolha o método…</option>
+                    <option value="PA1">PA1 — Paralela (tipo V)</option>
+                    <option value="PA2">PA2 — Interseção (tipo V)</option>
+                    <option value="PT8">PT8 — Alinhamento (tipo M/P)</option>
+                    <option value="PS1">PS1 — Aerofotogrametria</option>
+                    <option value="PS4">PS4 — Sensores orbitais (tipo V, pré-restituição)</option>
+                    <option value="PB1">PB1 — Base cartográfica com precisão conhecida</option>
+                  </select></label>}
                 {(constructionRequested||hasAdditionalVertices)&&<button type="button" className="pecas-primary"
-                  disabled={!topconPreview||topconBoundary.length<2||actionBusy}
+                  disabled={!topconPreview||topconBoundary.length<2||actionBusy||!(pendingMethod||hasAdditionalVertices)}
                   onClick={openAdditionalVertices}>Abrir espaço de trabalho de vértices</button>}
                 {pb1Draft.length>0&&<button type="button" className="pecas-secondary" disabled={actionBusy} onClick={()=>void downloadPb1Report()}>Baixar relatório técnico PB1 (PDF)</button>}
                 {pb1Ready&&<p className="geo96-next-step">PB1: traçado preliminar com {pb1Draft.length} vértices V. Confira a parcela na próxima etapa.</p>}
@@ -4657,9 +4678,7 @@ export function PecasTecnicasWorkspace({
                         <button type="button" className="pecas-primary"
                           disabled={topconBoundary.length < 2}
                           onClick={() => {
-                            if (!verticalCalculated) setConstructionMethod("PS4");
                             openAdditionalVertices();
-                            setWorkflowNotice("Espaço de trabalho aberto. O PS4 pode criar rascunhos sem altitude calculada.");
                           }}>
                           Abrir espaço de trabalho cartográfico
                         </button>
@@ -5615,10 +5634,8 @@ export function PecasTecnicasWorkspace({
                         {pa2Mode && <label className="pecas-field">
                           <span>Método de posicionamento</span>
                           <select value={constructionMethod} onChange={e => {
-                            setConstructionMethod(e.target.value as "PA1" | "PA2" | "PT8" | "PS4" | "PB1" | "PS1");
-                            if (e.target.value === "PA1" || e.target.value === "PA2") setPa2Variant("OFFSET_LINES");
-                            setPa2Witnesses([]); setPa2Result(null); setMapHint(null);
-                            setConstructionSide(e.target.value === "PT8" ? "FORWARD" : "LEFT");
+                            const m = e.target.value as "PA1" | "PA2" | "PT8" | "PS4" | "PB1" | "PS1";
+                            chooseMethod(m); setPendingMethod(m);
                           }}>
                             <option value="PA1">PA1 — Paralela (tipo V)</option>
                             <option value="PA2">PA2 — Interseção (tipo V)</option>
