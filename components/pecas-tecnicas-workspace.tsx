@@ -750,6 +750,7 @@ export function OverlapSketch({ item, parcels, odsVertices = [], simulationBody,
   const [imgError, setImgError] = useState("");
   const [gap, setGap] = useState("0,10");
   const [snapOn, setSnapOn] = useState(true);
+  const [selectFirst, setSelectFirst] = useState(false);
   const [esriMax, setEsriMax] = useState<Record<string, number>>({});
   const [tileErrors, setTileErrors] = useState<Record<string, number>>({});
   const [typed, setTyped] = useState({ lat: "", lon: "", dist: "", az: "" });
@@ -964,10 +965,12 @@ export function OverlapSketch({ item, parcels, odsVertices = [], simulationBody,
       <span style={{ color: "#555" }}>Escala ≈ 1:{Math.max(1, Math.round(mpp / 0.0002646)).toLocaleString("pt-BR")} · 1 px ≈ {mpp < 0.01 ? `${(mpp * 1000).toLocaleString("pt-BR", { maximumFractionDigits: 1 })} mm` : `${(mpp * 100).toLocaleString("pt-BR", { maximumFractionDigits: 1 })} cm`}</span>
     </div>
     {manualMode && <div style={{ display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center", fontSize: 13 }}>
+      <label className="pecas-check" style={{ margin: 0 }}><input type="checkbox" checked={selectFirst} onChange={e => setSelectFirst(e.target.checked)} /> Selecionar antes de arrastar</label>
       <label className="pecas-check" style={{ margin: 0 }}><input type="checkbox" checked={snapOn} onChange={e => setSnapOn(e.target.checked)} /> Snap na divisa vizinha</label>
       {snapOn && <>folga <input style={{ width: 60 }} value={gap} onChange={e => setGap(e.target.value)} /> m
         <small style={{ color: "#555" }}>(perto de um vértice da vizinha: cola nele; perto da divisa: fica do lado de fora com a folga)</small></>}
     </div>}
+    {manualMode && <small style={{ color: "#555" }}>Vértice (cursor de mira): move só o ponto; mudam azimute e distância dos dois lados ligados a ele. Lado (cursor de mover): recua paralelo, mantém o azimute e move as duas pontas, que deslizam nos lados vizinhos.{selectFirst ? " Clique uma vez para selecionar e depois arraste." : ""}</small>}
     {imgError && <small role="alert" style={{ color: "#8d1f12" }}>{imgError}</small>}
     {img && tiles.length > 0 && (tileErrors[img.id] ?? 0) >= Math.ceil(tiles.length / 2) && <small role="alert" style={{ color: "#8d1f12" }}>
       {img.label}: sem imagem neste local ou neste zoom. Escolha outra base.</small>}
@@ -1012,9 +1015,10 @@ export function OverlapSketch({ item, parcels, odsVertices = [], simulationBody,
       {manualMode && proposed.map((p, i) => { if (!editableSeg(i)) return null; const q = proposed[(i + 1) % proposed.length];
         return <line key={"sg" + i} x1={X(p[0])} y1={Y(p[1])} x2={X(q[0])} y2={Y(q[1])} stroke="#0b5cad" strokeOpacity={0.35} strokeWidth={12}
           style={{ cursor: "move" }} onPointerDown={e => { e.preventDefault(); e.stopPropagation(); (e.target as Element).setPointerCapture?.(e.pointerId);
-            svgRef.current?.focus(); setSel({ kind: "s", i });
+            svgRef.current?.focus(); const already = sel?.kind === "s" && sel.i === i; setSel({ kind: "s", i });
+            if (selectFirst && !already) return;
             const ll = toLonLat(e); if (ll) setDrag({ kind: "s", i, start: ll, cur: ll }); }}>
-          <title>Arraste o lado: ele recua paralelo e as pontas deslizam nos lados vizinhos</title></line>; })}
+          <title>Arraste o lado: os dois vértices se movem juntos, o lado recua paralelo (mantém o azimute) e as pontas deslizam nos lados vizinhos</title></line>; })}
       {manualMode && target.map((v, k) => {
         const c = codeOf(v); const o: [number, number] = [Number(v.longitude), Number(v.latitude)];
         const at = proposed[k]; const moved = movedIdx.includes(k); const can = editableV(k);
@@ -1022,11 +1026,15 @@ export function OverlapSketch({ item, parcels, odsVertices = [], simulationBody,
           {moved && <line x1={X(o[0])} y1={Y(o[1])} x2={X(at[0])} y2={Y(at[1])} stroke="#0b5cad" strokeWidth={1.5} />}
           {sel?.kind === "v" && sel.code === c && <circle cx={X(at[0])} cy={Y(at[1])} r={12} fill="none" stroke="#ff9800" strokeWidth={2} />}
           <circle cx={X(at[0])} cy={Y(at[1])} r={can ? 7 : 3} fill={!can ? "#aaa" : moved ? "#0b5cad" : "#fff"} stroke={can ? "#0b5cad" : "#aaa"} strokeWidth={2}
-            style={{ cursor: can ? "grab" : "default" }}
+            style={{ pointerEvents: "none" }} />
+          {/* Área de pega maior que o desenho do vértice; cursor de mira distingue do lado (cursor de mover). */}
+          <circle className={can ? "sketch-vertex-hit" : undefined} cx={X(at[0])} cy={Y(at[1])} r={can ? 14 : 3} fill="transparent" stroke="none"
+            style={{ cursor: can ? "crosshair" : "default" }}
             onPointerDown={e => { if (!can) return; e.preventDefault(); e.stopPropagation(); (e.target as Element).setPointerCapture?.(e.pointerId);
-              svgRef.current?.focus(); setSel({ kind: "v", code: c });
+              svgRef.current?.focus(); const already = sel?.kind === "v" && sel.code === c; setSel({ kind: "v", code: c });
+              if (selectFirst && !already) return;
               setDrag({ kind: "v", code: c, lon: at[0], lat: at[1] }); }}>
-            <title>{lockedV(c) ? c + " (V construído: travado)" : can ? c + " — arraste" : c + " (não causa a sobreposição)"}</title></circle>
+            <title>{lockedV(c) ? c + " (V construído: travado)" : can ? c + " — arraste o vértice: só ele se move (mudam azimute e distância dos dois lados)" : c + " (não causa a sobreposição)"}</title></circle>
           {moved && <text x={X(at[0]) + 9} y={Y(at[1]) + 16} fontSize={11} fill="#0b5cad" stroke="#fff" strokeWidth={3} paintOrder="stroke">{c.replace(/^.*-([MPV]-)/, "$1")} {metersBetween(o, at).toLocaleString("pt-BR", { maximumFractionDigits: 3 })} m</text>}
         </g>; })}
       {correction?.vertices.map((c, k) => <g key={"c" + k}>
