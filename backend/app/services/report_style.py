@@ -91,14 +91,8 @@ def spaced_html(text: str) -> str:
 
 
 def logo_path() -> Path | None:
-    candidates = [Path(__file__).resolve().parents[1] / "assets" / "amazonika-logo.png"]
-    try:
-        from app.services.plant_memorial import _logo_path, load_document_template
-        found = _logo_path(load_document_template())
-        if found:
-            candidates.insert(0, Path(found))
-    except Exception:
-        pass
+    assets = Path(__file__).resolve().parents[1] / "assets"
+    candidates = [assets / "amazonika-logo-dossie.png", assets / "amazonika-logo.png"]
     return next((p for p in candidates if p.exists()), None)
 
 

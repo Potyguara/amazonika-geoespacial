@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+from xml.sax.saxutils import escape as _xml_escape
 import math
 import secrets
 from datetime import datetime, timezone
@@ -21,7 +22,9 @@ from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.platypus import (
     Image as RLImage,
+    LongTable,
     PageBreak,
+    CondPageBreak,
     Paragraph,
     SimpleDocTemplate,
     Spacer,
@@ -535,6 +538,172 @@ def _result_rows(
     ).all()
 
 
+
+def _territorial_feature_details(
+    db: Session,
+    analysis_id: UUID,
+    version_id: UUID,
+    area_hectares: float | None,
+    expected_count: int,
+    source_name: str,
+) -> list[dict]:
+    """Detalhamento geodésico individual, sem substituir a união por fonte."""
+    max_features = 500
+
+    if expected_count > max_features:
+        raise ValueError(
+            f"Detalhamento territorial possui {expected_count} feições "
+            f"em uma camada, acima do limite de {max_features}. "
+            "A emissão foi interrompida para evitar relatório incompleto."
+        )
+
+    query = text("""
+        SELECT
+            g.id::text AS feature_id,
+            g.external_id,
+            g.name AS feature_name,
+            g.properties,
+            ST_Area(
+                ST_CollectionExtract(
+                    ST_Force2D(g.geom), 3
+                )::geography
+            ) / 10000.0 AS feature_area_ha,
+            ST_Area(
+                ST_CollectionExtract(
+                    ST_Intersection(
+                        ST_Force2D(g.geom),
+                        ST_Force2D(a.input_geom)
+                    ), 3
+                )::geography
+            ) / 10000.0 AS overlap_ha
+        FROM geo_features g
+        JOIN analyses a ON a.id = :analysis_id
+        WHERE g.version_id = :version_id
+          AND g.geom IS NOT NULL
+          AND ST_Intersects(g.geom, a.input_geom)
+        ORDER BY
+            overlap_ha DESC,
+            g.external_id NULLS LAST,
+            g.id
+        LIMIT :row_limit
+    """)
+
+    records = db.execute(
+        query,
+        {
+            "analysis_id": analysis_id,
+            "version_id": version_id,
+            "row_limit": max_features + 1,
+        },
+    ).mappings().all()
+
+    if len(records) > max_features:
+        raise ValueError(
+            "O resultado excede 500 feições. "
+            "Emissão interrompida sem truncamento."
+        )
+
+    if len(records) != expected_count:
+        raise ValueError(
+            "A quantidade de feições mudou desde a análise: "
+            f"esperadas={expected_count}, encontradas={len(records)}. "
+            "Execute novamente a análise antes da emissão."
+        )
+
+    details = []
+
+    for item in records:
+        feature_area = max(
+            0.0, float(item["feature_area_ha"] or 0)
+        )
+        overlap = max(
+            0.0, float(item["overlap_ha"] or 0)
+        )
+
+        properties = item["properties"]
+        if not isinstance(properties, dict):
+            properties = {}
+
+        # GEO11_SAFE_ATTRIBUTES
+        # Lista explícita de campos cadastrais para relatório público.
+        # Dados pessoais e campos desconhecidos não são exportados.
+        sigef_fields = {
+            "codigo_imo", "parcela_co", "incra_cod_",
+            "nome_area", "municipio_", "uf_id",
+            "area_hecta", "data_aprov", "data_submi",
+            "situacao_i", "status", "natureza",
+            "tipo_envio", "orgao",
+            "registro_c", "registro_d", "registro_m",
+            "transcrica",
+        }
+
+        anm_fields = {
+            "PROCESSO", "DSProcesso", "ANO",
+            "FASE", "SUBS", "SUBSTANCIA", "USO",
+            "AREA_HA", "UF", "ULT_EVENTO",
+            "MUNICIPIO", "NUMERO", "SITUACAO",
+        }
+
+        generic_fields = {
+            "nome", "name", "denominacao", "codigo",
+            "id", "municipio", "municipio_", "uf",
+            "uf_id", "area_ha", "area_hecta",
+            "status", "situacao", "categoria",
+            "classe", "tipo", "data",
+        }
+
+        source_lower = source_name.casefold()
+
+        if "sigef" in source_lower:
+            allowed = sigef_fields
+        elif "miner" in source_lower or "anm" in source_lower:
+            allowed = anm_fields
+        else:
+            allowed = generic_fields
+
+        safe_attributes = {
+            str(key): str(value)
+            for key, value in properties.items()
+            if str(key) in allowed
+            and isinstance(value, (str, int, float, bool))
+            and value not in (None, "")
+        }
+
+        safe_name = (
+            item["feature_name"]
+            or properties.get("nome_area")
+            or properties.get("NOME")
+            or properties.get("nome")
+            or properties.get("denominacao")
+            or properties.get("PROCESSO")
+            or item["external_id"]
+        )
+
+        details.append({
+            "feature_id": item["feature_id"],
+            "external_id": item["external_id"],
+            "name": str(safe_name) if safe_name is not None else None,
+            "attributes": safe_attributes,
+            "feature_area_hectares": round(feature_area, 6),
+            "overlap_hectares": round(overlap, 6),
+            "percent_of_subject": (
+                round(min(100.0, overlap / area_hectares * 100), 4)
+                if area_hectares and area_hectares > 0
+                else None
+            ),
+            "percent_of_feature": (
+                round(min(100.0, overlap / feature_area * 100), 4)
+                if feature_area > 0
+                else None
+            ),
+            "spatial_relation": (
+                "AREA_OVERLAP" if overlap > 0 else "BOUNDARY_CONTACT"
+            ),
+        })
+
+    return details
+
+
 def _snapshot(
     db: Session,
     analysis: Analysis,
@@ -552,8 +721,28 @@ def _snapshot(
     rows = _result_rows(db, analysis.id)
 
     results = []
+    feature_sections = []
 
     for result, source, version in rows:
+        if result.intersects:
+            feature_sections.append({
+                "source_id": str(source.id),
+                "source_name": source.name,
+                "institution": source.institution,
+                "source_version_id": str(version.id),
+                "reference_date": (
+                    version.reference_date.isoformat()
+                    if version.reference_date else None
+                ),
+                "features": _territorial_feature_details(
+                    db,
+                    analysis.id,
+                    version.id,
+                    analysis.area_hectares,
+                    int(result.matched_features or 0),
+                    source.name,
+                ),
+            })
         results.append(
             {
                 "source_id": str(source.id),
@@ -609,7 +798,223 @@ def _snapshot(
         "warnings": list(analysis.warnings_json or []),
         "source_statuses": list(analysis.source_status_json or []),
         "results": results,
+        "feature_sections": feature_sections,
     }
+
+
+
+def _map_individual_feature_labels(
+    db: Session,
+    analysis: Analysis,
+    snapshot: dict,
+    draw: ImageDraw.ImageDraw,
+    project,
+    map_bounds: tuple[int, int, int, int],
+) -> list[dict]:
+    """
+    Identifica feições sobrepostas usando pontos interiores
+    das geometrias de interseção obtidas no PostGIS.
+
+    A identificação corresponde à ordem do snapshot/PDF.
+    """
+    sections = snapshot.get("feature_sections") or []
+    left, top, right, bottom = map_bounds
+
+    label_font = _font(19, True)
+    occupied = []
+    labeled = []
+
+    # Limite exclusivamente gráfico: o PDF continua detalhando
+    # todas as feições armazenadas no snapshot.
+    max_labels = 12
+
+    query = text("""
+        SELECT
+            g.id::text AS feature_id,
+            ST_AsGeoJSON(
+                ST_PointOnSurface(
+                    ST_CollectionExtract(
+                        ST_Intersection(
+                            ST_Force2D(g.geom),
+                            ST_Force2D(a.input_geom)
+                        ),
+                        3
+                    )
+                )
+            ) AS label_point
+        FROM geo_features g
+        JOIN analyses a ON a.id = :analysis_id
+        WHERE g.version_id = :version_id
+          AND g.id::text = ANY(CAST(:feature_ids AS text[]))
+          AND g.geom IS NOT NULL
+          AND ST_Intersects(g.geom, a.input_geom)
+    """)
+
+    for source_number, section in enumerate(sections, start=1):
+        features = section.get("features") or []
+
+        if not features:
+            continue
+
+        feature_ids = [
+            str(feature["feature_id"])
+            for feature in features
+            if feature.get("feature_id")
+        ]
+
+        if not feature_ids:
+            continue
+
+        rows = db.execute(
+            query,
+            {
+                "analysis_id": analysis.id,
+                "version_id": UUID(section["source_version_id"]),
+                "feature_ids": feature_ids,
+            },
+        ).mappings().all()
+
+        points = {}
+
+        for row in rows:
+            if not row["label_point"]:
+                continue
+
+            geometry = json.loads(row["label_point"])
+
+            if geometry.get("type") != "Point":
+                continue
+
+            points[str(row["feature_id"])] = geometry["coordinates"]
+
+        for feature_number, feature in enumerate(features, start=1):
+            if len(labeled) >= max_labels:
+                break
+
+            feature_id = str(feature.get("feature_id") or "")
+            coordinates = points.get(feature_id)
+
+            if coordinates is None:
+                continue
+
+            # A nomenclatura P01, P02... corresponde ao quadro
+            # individual do relatório. Para múltiplas fontes,
+            # acrescenta-se o número da camada para evitar
+            # identificadores cartográficos duplicados.
+            code = (
+                f"P{feature_number:02d}"
+                if len(sections) == 1
+                else f"C{source_number}-P{feature_number:02d}"
+            )
+
+            x, y = project(coordinates)
+
+            if not (
+                left + 8 <= x <= right - 8
+                and top + 8 <= y <= bottom - 8
+            ):
+                continue
+
+            bbox = draw.textbbox(
+                (0, 0),
+                code,
+                font=label_font,
+            )
+
+            text_width = bbox[2] - bbox[0]
+            text_height = bbox[3] - bbox[1]
+
+            width = text_width + 22
+            height = text_height + 16
+
+            positions = [
+                (0, 0),
+                (0, -38),
+                (0, 38),
+                (45, 0),
+                (-45, 0),
+                (45, -38),
+                (-45, -38),
+                (45, 38),
+                (-45, 38),
+            ]
+
+            placed = False
+
+            for dx, dy in positions:
+                cx = x + dx
+                cy = y + dy
+
+                rect = (
+                    int(cx - width / 2),
+                    int(cy - height / 2),
+                    int(cx + width / 2),
+                    int(cy + height / 2),
+                )
+
+                if (
+                    rect[0] < left + 5
+                    or rect[1] < top + 5
+                    or rect[2] > right - 5
+                    or rect[3] > bottom - 5
+                ):
+                    continue
+
+                collision = any(
+                    not (
+                        rect[2] + 8 < old[0]
+                        or rect[0] - 8 > old[2]
+                        or rect[3] + 8 < old[1]
+                        or rect[1] - 8 > old[3]
+                    )
+                    for old in occupied
+                )
+
+                if collision:
+                    continue
+
+                draw.rounded_rectangle(
+                    rect,
+                    radius=8,
+                    fill="#ffffffEE",
+                    outline="#173f32",
+                    width=2,
+                )
+
+                draw.text(
+                    (
+                        rect[0] + 11,
+                        rect[1] + 8 - bbox[1],
+                    ),
+                    code,
+                    font=label_font,
+                    fill="#173f32",
+                )
+
+                occupied.append(rect)
+
+                labeled.append({
+                    "code": code,
+                    "name": str(
+                        feature.get("name")
+                        or feature.get("external_id")
+                        or "Feição sem nome"
+                    ),
+                    "overlap_hectares": feature.get(
+                        "overlap_hectares"
+                    ),
+                    "percent_of_subject": feature.get(
+                        "percent_of_subject"
+                    ),
+                })
+
+                placed = True
+                break
+
+            if not placed:
+                continue
+
+    return labeled
 
 
 def build_analysis_map(
@@ -798,6 +1203,21 @@ def build_analysis_map(
         width=7,
     )
 
+    # GEO-19: identificação das feições individualizadas.
+    map_feature_labels = _map_individual_feature_labels(
+        db,
+        analysis,
+        snapshot,
+        draw,
+        project,
+        (
+            map_left + 5,
+            map_top + 5,
+            map_right - 5,
+            map_bottom - 5,
+        ),
+    )
+
     # Norte
     north_x = map_right - 65
     north_y = map_top + 55
@@ -909,6 +1329,38 @@ def build_analysis_map(
 
         legend_y += 30
 
+    # Correspondência entre os rótulos do mapa e o PDF.
+    if map_feature_labels:
+        label_y = max(legend_y + 4, 920)
+
+        for item in map_feature_labels[:3]:
+            if label_y > 990:
+                break
+
+            name = item["name"]
+
+            if len(name) > 57:
+                name = name[:54].rstrip() + "..."
+
+            text_label = f'{item["code"]} — {name}'
+
+            draw.text(
+                (55, label_y),
+                text_label,
+                font=small_font,
+                fill="#173f32",
+            )
+
+            label_y += 24
+
+        if len(map_feature_labels) > 3:
+            draw.text(
+                (55, min(label_y, 1012)),
+                "Demais feições: consultar as tabelas do relatório.",
+                font=small_font,
+                fill="#60736b",
+            )
+
     result_count = sum(
         1
         for row in snapshot["results"]
@@ -1013,11 +1465,9 @@ def _pdf_font(name: str, fallback: str) -> str:
 
 
 def _company_logo_path() -> Path:
-    return (
-        Path(__file__).resolve().parents[1]
-        / "assets"
-        / "amazonika-logo.png"
-    )
+    assets = Path(__file__).resolve().parents[1] / "assets"
+    specific = assets / "amazonika-logo-dossie.png"
+    return specific if specific.is_file() else assets / "amazonika-logo.png"
 
 
 def _sanitize_report_warning(value: str) -> str:
@@ -1213,883 +1663,852 @@ def _pdf_styles():
     return styles
 
 
+
+
+def _report_attribute_label(key: str) -> str:
+    """Rótulo legível, sem alterar o atributo original."""
+
+    labels = {
+        "area_hecta": "Área declarada na base (ha)",
+        "codigo_imo": "Código do imóvel",
+        "parcela_co": "Código cadastral da parcela",
+        "incra_cod_": "Referência INCRA",
+        "nome_area": "Denominação da área",
+        "municipio_": "Município (código IBGE)",
+        "uf_id": "UF (código IBGE)",
+        "data_aprov": "Data de aprovação",
+        "data_submi": "Data de submissão",
+        "natureza": "Natureza cadastral",
+        "situacao_i": "Situação do imóvel na base",
+        "status": "Status cadastral",
+        "tipo_envio": "Tipo de envio",
+        "orgao": "Órgão informado na base",
+        "registro_c": "Registro cadastral C",
+        "registro_d": "Registro cadastral D",
+        "registro_m": "Registro cadastral M",
+        "transcrica": "Transcrição",
+        "PROCESSO": "Processo ANM",
+        "DSProcesso": "Identificação do processo ANM",
+        "ANO": "Ano do processo",
+        "FASE": "Fase do processo",
+        "SUBS": "Substância mineral",
+        "SUBSTANCIA": "Substância mineral",
+        "USO": "Uso informado",
+        "AREA_HA": "Área declarada na base (ha)",
+        "UF": "Unidade da Federação",
+        "ULT_EVENTO": "Último evento registrado",
+    }
+
+    return labels.get(key, key.replace("_", " ").strip().capitalize())
+
+
+def _report_attribute_value(key: str, value: object) -> str:
+    """Formata datas conhecidas, preservando os demais valores."""
+
+    raw = str(value)
+
+    if key in {"data_aprov", "data_submi"}:
+        try:
+            return datetime.fromisoformat(
+                raw.replace("Z", "+00:00")
+            ).strftime("%d/%m/%Y")
+        except ValueError:
+            return raw
+
+    return raw
+
+
+def _append_individual_feature_sections(
+    story: list,
+    snapshot: dict,
+    styles: dict,
+) -> None:
+    """Capítulos individuais preservados no snapshot da emissão."""
+
+    sections = snapshot.get("feature_sections") or []
+
+    if not sections:
+        return
+
+    def safe(value, limit=450):
+        if value is None or value == "":
+            return "Não informado"
+        value = str(value).replace("\\n", " ").replace("\\r", " ")
+        return _xml_escape(value[:limit])
+
+    def number(value, decimals=4):
+        return _fmt_number(value, decimals) if value is not None else "—"
+
+    # Capítulo próprio: evita título órfão no fim da página.
+    story.append(PageBreak())
+
+    story.append(
+        Paragraph(
+            "5.1. DETALHAMENTO INDIVIDUAL DAS FEIÇÕES",
+            styles["AmazonikaSection"],
+        )
+    )
+
+    story.append(
+        Paragraph(
+            "As áreas de cada feição representam a interseção "
+            "individual com o imóvel. Quando houver coincidência "
+            "entre duas ou mais feições, a soma dessas áreas poderá "
+            "superar a área territorial única da fonte, apresentada "
+            "no resumo consolidado.",
+            styles["AmazonikaBody"],
+        )
+    )
+
+    for source_index, section in enumerate(sections, start=1):
+        features = section.get("features") or []
+
+        story.append(Spacer(1, 5 * mm))
+
+        story.append(
+            Paragraph(
+                f"5.1.{source_index}. "
+                f"{safe(section.get('source_name'), 180)}",
+                styles["AmazonikaSection"],
+            )
+        )
+
+        story.append(
+            Paragraph(
+                f"<b>Órgão/fonte:</b> "
+                f"{safe(section.get('institution'), 180)}"
+                f"<br/><b>Referência da base:</b> "
+                f"{safe(section.get('reference_date'))}"
+                f"<br/><b>Feições identificadas:</b> "
+                f"{len(features)}",
+                styles["AmazonikaBody"],
+            )
+        )
+
+        summary_rows = [[
+            "Feição",
+            "Área total (ha)",
+            "Interseção (ha)",
+            "% imóvel",
+            "% feição",
+        ]]
+
+        for feature_number, feature in enumerate(features, 1):
+            label = (
+                feature.get("name")
+                or feature.get("external_id")
+                or feature.get("feature_id")
+                or "Não informado"
+            )
+
+            summary_rows.append([
+                Paragraph(
+                    f"<b>P{feature_number:02d}</b> — {safe(label, 180)}",
+                    styles["AmazonikaTable"],
+                ),
+                number(feature.get("feature_area_hectares")),
+                number(feature.get("overlap_hectares")),
+                number(feature.get("percent_of_subject"), 2),
+                number(feature.get("percent_of_feature"), 2),
+            ])
+
+        summary = LongTable(
+            summary_rows,
+            repeatRows=1,
+            colWidths=[
+                48 * mm,
+                31 * mm,
+                31 * mm,
+                31 * mm,
+                31 * mm,
+            ],
+            hAlign="LEFT",
+        )
+
+        summary.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0),
+             colors.HexColor("#126145")),
+            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+            ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+            ("FONTSIZE", (0, 0), (-1, -1), 6.5),
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ("ROWBACKGROUNDS", (0, 1), (-1, -1),
+             [colors.white, colors.HexColor("#f1f6f3")]),
+            ("LINEBELOW", (0, 0), (-1, -1), 0.2,
+             colors.HexColor("#d5e2db")),
+            ("LEFTPADDING", (0, 0), (-1, -1), 5),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 5),
+            ("TOPPADDING", (0, 0), (-1, -1), 5),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+        ]))
+
+        story.append(Spacer(1, 3 * mm))
+        story.append(summary)
+
+        feature_title_style = ParagraphStyle(
+            "AmazonikaFeatureTitleGeo24",
+            parent=styles["AmazonikaBody"],
+            keepWithNext=True,
+            spaceAfter=3,
+        )
+
+        for index, feature in enumerate(features, start=1):
+            label = (
+                feature.get("name")
+                or feature.get("external_id")
+                or feature.get("feature_id")
+                or "Feição sem identificação"
+            )
+
+            # GEO-24: reserva de espaço para título e primeiras linhas.
+            # Não impede divisão de tabelas extensas.
+            story.append(CondPageBreak(68 * mm))
+            story.append(Spacer(1, 3 * mm))
+            story.append(
+                Paragraph(
+                    f"P{index:02d} — {safe(label, 180)}",
+                    feature_title_style,
+                )
+            )
+
+            relation = (
+                "Sobreposição de área"
+                if feature.get("spatial_relation") == "AREA_OVERLAP"
+                else "Contato geométrico sem área mensurável"
+            )
+
+            rows = [
+                ["INFORMAÇÃO", "VALOR"],
+                ["Identificador interno",
+                 safe(feature.get("feature_id"))],
+                ["Identificador na fonte",
+                 safe(feature.get("external_id"))],
+                ["Relação espacial", relation],
+                ["Área total da feição",
+                 f"{number(feature.get('feature_area_hectares'))} ha"],
+                ["Área sobreposta",
+                 f"{number(feature.get('overlap_hectares'))} ha"],
+                ["Percentual do imóvel",
+                 f"{number(feature.get('percent_of_subject'), 2)}%"],
+                ["Percentual da feição",
+                 f"{number(feature.get('percent_of_feature'), 2)}%"],
+            ]
+
+            for key, value in sorted(
+                (feature.get("attributes") or {}).items(),
+                key=lambda pair: str(pair[0]).casefold(),
+            ):
+                rows.append([
+                    safe(_report_attribute_label(str(key)), 100),
+                    safe(_report_attribute_value(str(key), value), 450),
+                ])
+
+            printable_rows = [
+                [
+                    Paragraph(str(row[0]), styles["AmazonikaTable"]),
+                    Paragraph(str(row[1]), styles["AmazonikaTable"]),
+                ]
+                for row in rows
+            ]
+
+            attributes_table = LongTable(
+                printable_rows,
+                repeatRows=1,
+                colWidths=[55 * mm, 117 * mm],
+                hAlign="LEFT",
+            )
+
+            attributes_table.setStyle(TableStyle([
+                ("BACKGROUND", (0, 0), (-1, 0),
+                 colors.HexColor("#e8f1eb")),
+                ("FONTNAME", (0, 0), (-1, 0),
+                 "Helvetica-Bold"),
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ("LINEBELOW", (0, 0), (-1, -1), 0.2,
+                 colors.HexColor("#d9e2dc")),
+                ("LEFTPADDING", (0, 0), (-1, -1), 6),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+                ("TOPPADDING", (0, 0), (-1, -1), 3),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+            ]))
+
+            story.append(attributes_table)
+
 def build_report_pdf(
     snapshot: dict,
     map_path: Path,
     pdf_path: Path,
     verification_url: str,
 ) -> None:
+    """Dossiê territorial (modelo editorial Amazonika).
+
+    Renderiza a identidade visual sem alterar snapshot, cálculo espacial,
+    registro de emissão ou arquivos emitidos pela camada de serviço.
+    """
+    from reportlab.pdfgen import canvas as pdf_canvas
+    from reportlab.lib.utils import ImageReader
+
     _register_pdf_fonts()
-    styles = _pdf_styles()
+    # Fontes do PDF de referência: Carlito Regular/Bold e Caladea Bold.
+    # DejaVu permanece fallback para ambientes sem Crosextra.
+    dossier_fonts = {
+        "DossierCarlito": "/usr/share/fonts/truetype/crosextra/Carlito-Regular.ttf",
+        "DossierCarlitoBold": "/usr/share/fonts/truetype/crosextra/Carlito-Bold.ttf",
+        "DossierCarlitoItalic": "/usr/share/fonts/truetype/crosextra/Carlito-Italic.ttf",
+        "DossierCaladeaBold": "/usr/share/fonts/truetype/crosextra/Caladea-Bold.ttf",
+    }
+    for font_id, font_path in dossier_fonts.items():
+        if font_id not in pdfmetrics.getRegisteredFontNames() and Path(font_path).is_file():
+            pdfmetrics.registerFont(TTFont(font_id, font_path))
+    sans = _pdf_font("DossierCarlito", _pdf_font("AmazonikaSans", "Helvetica"))
+    bold = _pdf_font("DossierCarlitoBold", _pdf_font("AmazonikaSansBold", "Helvetica-Bold"))
+    italic = _pdf_font("DossierCarlitoItalic", sans)
+    serif = _pdf_font("DossierCaladeaBold", _pdf_font("AmazonikaSerifBold", "Times-Bold"))
+    W, H = A4
+    M = 15 * mm
+    RIGHT = W - M
+    CW = W - 2 * M
+    BASE = 20 * mm
+    GREEN = colors.HexColor("#154B3B")
+    DARK = colors.HexColor("#123F34")
+    GOLD = colors.HexColor("#BE993C")
+    PALE = colors.HexColor("#F3F7F4")
+    LINE = colors.HexColor("#D9E2DC")
+    MUTED = colors.HexColor("#63776B")
+    INK = colors.HexColor("#23392F")
+    RED = colors.HexColor("#B52E2A")
+    RED_BG = colors.HexColor("#FBE9E8")
+    WARN = colors.HexColor("#FFF4D9")
+    WARN_INK = colors.HexColor("#886819")
+    WHITE = colors.white
+    track = str(snapshot.get("tracking_code") or "—")
+    is_test = track.upper().startswith("HOMOLOGACAO")
+    issuer = snapshot.get("issuer") or {}
+    executor = snapshot.get("executor") or {}
+    reports = snapshot.get("results") or []
+    execution = _execution_rows_for_report(snapshot)
+    analyzed = sum(r.get("status") == "ANALYZED" for r in execution)
+    hits = sum(r.get("status") == "ANALYZED" and r.get("intersects") is True for r in execution)
+    alerts = sum(r.get("status") in ("FAILED", "UNAVAILABLE") for r in execution)
+    clear = sum(r.get("status") == "ANALYZED" and r.get("intersects") is False for r in execution)
+    issued = datetime.fromisoformat(snapshot["issued_at"]) if snapshot.get("issued_at") else None
+    created = datetime.fromisoformat(snapshot["analysis_created_at"]) if snapshot.get("analysis_created_at") else None
+    title = str(snapshot.get("analysis_name") or "Análise territorial")
+    area = "Ponto" if snapshot.get("area_hectares") is None else f"{_fmt_number(snapshot.get('area_hectares'))} ha"
+    output = Path(pdf_path)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    c = pdf_canvas.Canvas(str(output), pagesize=A4, pageCompression=1)
+    c.setTitle(f"Relatório técnico · Dossiê — {track}")
+    c.setAuthor("Amazonika Engenharia Ltda")
+    page_number = 0
+    y = 0.0
 
-    sans = _pdf_font("AmazonikaSans", "Helvetica")
-    sans_bold = _pdf_font("AmazonikaSansBold", "Helvetica-Bold")
-    serif_bold = _pdf_font("AmazonikaSerifBold", "Times-Bold")
+    def box(x, top, width, height, bg=WHITE, stroke=LINE, radius=5, line_width=.65):
+        c.setLineWidth(line_width)
+        c.setStrokeColor(stroke)
+        c.setFillColor(bg)
+        c.roundRect(x, top - height, width, height, radius, stroke=1, fill=1)
 
-    green = colors.HexColor("#173f32")
-    green_2 = colors.HexColor("#245c49")
-    green_light = colors.HexColor("#eef5f1")
-    green_line = colors.HexColor("#b7cbc1")
-    text_dark = colors.HexColor("#263c33")
-    text_muted = colors.HexColor("#61736b")
-    red = colors.HexColor("#a33d36")
-    red_light = colors.HexColor("#faecea")
-    amber = colors.HexColor("#8a5a12")
-    amber_light = colors.HexColor("#fff4dd")
-
-    qr_buffer = io.BytesIO(_qr_png(verification_url))
-
-    execution_rows = _execution_rows_for_report(snapshot)
-
-    expected_count = len(execution_rows)
-    analyzed_count = sum(
-        1 for row in execution_rows
-        if row.get("status") == "ANALYZED"
-    )
-    overlap_count = sum(
-        1 for row in execution_rows
-        if row.get("status") == "ANALYZED"
-        and row.get("intersects") is True
-    )
-    clear_count = sum(
-        1 for row in execution_rows
-        if row.get("status") == "ANALYZED"
-        and row.get("intersects") is False
-    )
-    alert_count = sum(
-        1 for row in execution_rows
-        if row.get("status") in {"UNAVAILABLE", "FAILED"}
-    )
-
-    executor = snapshot["executor"]
-    issuer = snapshot["issuer"]
-
-    analysis_dt = (
-        datetime.fromisoformat(snapshot["analysis_created_at"])
-        if snapshot.get("analysis_created_at")
-        else None
-    )
-    issued_dt = datetime.fromisoformat(snapshot["issued_at"])
-
-    doc = SimpleDocTemplate(
-        str(pdf_path),
-        pagesize=A4,
-        rightMargin=14 * mm,
-        leftMargin=14 * mm,
-        topMargin=25 * mm,
-        bottomMargin=18 * mm,
-        title=f"Relatório Territorial {snapshot['tracking_code']}",
-        author="Amazonika Engenharia",
-        subject="Análise Territorial",
-    )
-
-    story = []
-
-    # --------------------------------------------------------
-    # CAPA / IDENTIFICAÇÃO INSTITUCIONAL
-    # --------------------------------------------------------
-
-    logo_path = _company_logo_path()
-
-    if logo_path.exists():
-        logo = RLImage(
-            str(logo_path),
-            width=24 * mm,
-            height=24 * mm,
-        )
-    else:
-        logo = Paragraph(
-            "<b>AMAZONIKA</b>",
-            styles["AmazonikaBody"],
-        )
-
-    company_text = Paragraph(
-        "<font size='12'><b>AMAZONIKA ENGENHARIA</b></font><br/>"
-        "<font size='7.5'>TOPOGRAFIA E MEIO AMBIENTE</font><br/>"
-        "<font size='6.5'>CNPJ 49.158.834/0001-19</font>",
-        styles["AmazonikaBody"],
-    )
-
-    company_contact = Paragraph(
-        "Av. Almirante Barroso, 620-B, Centro, Macapá/AP<br/>"
-        "amazonika@amazonikaengenharia.com.br",
-        styles["AmazonikaSmall"],
-    )
-
-    institutional_header = Table(
-        [
-            [logo, company_text, company_contact],
-        ],
-        colWidths=[28 * mm, 72 * mm, 72 * mm],
-        rowHeights=[28 * mm],
-    )
-
-    institutional_header.setStyle(
-        TableStyle(
-            [
-                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-                ("ALIGN", (2, 0), (2, 0), "RIGHT"),
-                ("LINEBELOW", (0, 0), (-1, 0), 1.2, green),
-                ("LEFTPADDING", (0, 0), (-1, -1), 0),
-                ("RIGHTPADDING", (0, 0), (-1, -1), 0),
-                ("TOPPADDING", (0, 0), (-1, -1), 0),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
-            ]
-        )
-    )
-
-    story.append(institutional_header)
-    story.append(Spacer(1, 7 * mm))
-
-    story.append(
-        Paragraph(
-            "RELATÓRIO DE ANÁLISE TERRITORIAL",
-            styles["AmazonikaCoverTitle"],
-        )
-    )
-
-    story.append(
-        Paragraph(
-            snapshot["analysis_name"],
-            styles["AmazonikaSubtitle"],
-        )
-    )
-
-    story.append(Spacer(1, 2 * mm))
-
-    tracking_box = Table(
-        [
-            [
-                Paragraph(
-                    "<b>CÓDIGO DE RASTREIO</b>",
-                    styles["AmazonikaCardLabel"],
-                ),
-                Paragraph(
-                    f"<b>{snapshot['tracking_code']}</b>",
-                    styles["AmazonikaCardValue"],
-                ),
-                Paragraph(
-                    f"Emitido em<br/><b>{_fmt_datetime(issued_dt)}</b>",
-                    styles["AmazonikaSmallCenter"],
-                ),
-            ]
-        ],
-        colWidths=[45 * mm, 72 * mm, 55 * mm],
-    )
-
-    tracking_box.setStyle(
-        TableStyle(
-            [
-                ("BACKGROUND", (0, 0), (-1, -1), green_light),
-                ("BOX", (0, 0), (-1, -1), 0.6, green_line),
-                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-                ("ALIGN", (0, 0), (-1, -1), "CENTER"),
-                ("TOPPADDING", (0, 0), (-1, -1), 5),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
-            ]
-        )
-    )
-
-    story.append(tracking_box)
-    story.append(Spacer(1, 5 * mm))
-
-    cards = Table(
-        [
-            [
-                Paragraph("ÁREA ANALISADA", styles["AmazonikaCardLabel"]),
-                Paragraph("BASES ANALISADAS", styles["AmazonikaCardLabel"]),
-                Paragraph("INTERFERÊNCIAS", styles["AmazonikaCardLabel"]),
-                Paragraph("ALERTAS", styles["AmazonikaCardLabel"]),
-            ],
-            [
-                Paragraph(
-                    (
-                        "Ponto"
-                        if snapshot.get("area_hectares") is None
-                        else f"{_fmt_number(snapshot.get('area_hectares'))} ha"
-                    ),
-                    styles["AmazonikaCardValue"],
-                ),
-                Paragraph(
-                    f"{analyzed_count}/{expected_count}",
-                    styles["AmazonikaCardValue"],
-                ),
-                Paragraph(
-                    str(overlap_count),
-                    styles["AmazonikaCardValue"],
-                ),
-                Paragraph(
-                    str(alert_count),
-                    styles["AmazonikaCardValue"],
-                ),
-            ],
-        ],
-        colWidths=[43 * mm, 43 * mm, 43 * mm, 43 * mm],
-    )
-
-    cards.setStyle(
-        TableStyle(
-            [
-                ("BACKGROUND", (0, 0), (-1, -1), colors.white),
-                ("BOX", (0, 0), (-1, -1), 0.5, green_line),
-                ("INNERGRID", (0, 0), (-1, -1), 0.3, green_line),
-                ("ALIGN", (0, 0), (-1, -1), "CENTER"),
-                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-                ("TOPPADDING", (0, 0), (-1, -1), 5),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
-            ]
-        )
-    )
-
-    story.append(cards)
-
-    story.append(
-        Paragraph(
-            "1. IDENTIFICAÇÃO DA ANÁLISE",
-            styles["AmazonikaSection"],
-        )
-    )
-
-    identification = [
-        ["Sistema emissor", snapshot["system"]],
-        ["Responsável pela análise", executor["name"]],
-        ["Usuário emissor", issuer["name"]],
-        ["Data/hora da análise", _fmt_datetime(analysis_dt)],
-        ["Data/hora da emissão", _fmt_datetime(issued_dt)],
-        ["Geometria", snapshot.get("geometry_kind") or "—"],
-        ["SRC", "SIRGAS 2000 · EPSG:4674"],
-        [
-            "Perímetro",
-            (
-                f"{_fmt_number(snapshot.get('perimeter_meters'), 2)} m"
-                if snapshot.get("perimeter_meters") is not None
-                else "—"
-            ),
-        ],
-    ]
-
-    info_table = Table(
-        identification,
-        colWidths=[48 * mm, 124 * mm],
-    )
-
-    info_table.setStyle(
-        TableStyle(
-            [
-                ("BACKGROUND", (0, 0), (0, -1), green_light),
-                ("TEXTCOLOR", (0, 0), (0, -1), green),
-                ("FONTNAME", (0, 0), (0, -1), sans_bold),
-                ("FONTNAME", (1, 0), (1, -1), sans),
-                ("FONTSIZE", (0, 0), (-1, -1), 7),
-                ("GRID", (0, 0), (-1, -1), 0.25, green_line),
-                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-                ("TOPPADDING", (0, 0), (-1, -1), 4),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
-            ]
-        )
-    )
-
-    story.append(info_table)
-
-    story.append(
-        Paragraph(
-            "2. MAPA DE CONTEXTO TERRITORIAL",
-            styles["AmazonikaSection"],
-        )
-    )
-
-    map_image = RLImage(
-        str(map_path),
-        width=172 * mm,
-        height=112.9 * mm,
-    )
-
-    map_panel = Table(
-        [[map_image]],
-        colWidths=[174 * mm],
-    )
-
-    map_panel.setStyle(
-        TableStyle(
-            [
-                ("BOX", (0, 0), (-1, -1), 0.6, green_line),
-                ("BACKGROUND", (0, 0), (-1, -1), colors.white),
-                ("LEFTPADDING", (0, 0), (-1, -1), 1),
-                ("RIGHTPADDING", (0, 0), (-1, -1), 1),
-                ("TOPPADDING", (0, 0), (-1, -1), 1),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 1),
-            ]
-        )
-    )
-
-    story.append(map_panel)
-
-    story.append(
-        Paragraph(
-            "Figura 1 — Contexto territorial da área analisada, incluindo "
-            "feições existentes no entorno e destaque das interferências "
-            "espaciais identificadas.",
-            styles["AmazonikaSmall"],
-        )
-    )
-
-    # --------------------------------------------------------
-    # BASES TERRITORIAIS
-    # --------------------------------------------------------
-
-    story.append(
-        Paragraph(
-            "3. BASES TERRITORIAIS CONSULTADAS",
-            styles["AmazonikaSection"],
-        )
-    )
-
-    execution_summary = Table(
-        [
-            [
-                "Previstas",
-                "Analisadas",
-                "Interferem",
-                "Sem interferência",
-                "Indisponíveis / falha",
-            ],
-            [
-                str(expected_count),
-                str(analyzed_count),
-                str(overlap_count),
-                str(clear_count),
-                str(alert_count),
-            ],
-        ],
-        colWidths=[
-            32 * mm,
-            32 * mm,
-            32 * mm,
-            38 * mm,
-            38 * mm,
-        ],
-    )
-
-    execution_summary.setStyle(
-        TableStyle(
-            [
-                ("BACKGROUND", (0, 0), (-1, 0), green),
-                ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-                ("BACKGROUND", (0, 1), (-1, 1), green_light),
-                ("TEXTCOLOR", (0, 1), (-1, 1), green),
-                ("FONTNAME", (0, 0), (-1, -1), sans_bold),
-                ("FONTSIZE", (0, 0), (-1, -1), 6.3),
-                ("ALIGN", (0, 0), (-1, -1), "CENTER"),
-                ("GRID", (0, 0), (-1, -1), 0.25, green_line),
-                ("TOPPADDING", (0, 0), (-1, -1), 4),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
-            ]
-        )
-    )
-
-    story.append(execution_summary)
-    story.append(Spacer(1, 3 * mm))
-
-    source_table = [
-        [
-            "Fonte",
-            "Órgão",
-            "Situação",
-            "Feições",
-            "Área (ha)",
-            "%",
-            "Distância",
-            "Referência",
-        ]
-    ]
-
-    row_states = []
-
-    for row in execution_rows:
-        status = row.get("status")
-
-        if status == "ANALYZED":
-            if row.get("intersects") is True:
-                situation = "INTERFERE"
-                state = "INTERFERE"
-            else:
-                situation = "SEM INTERFERÊNCIA"
-                state = "CLEAR"
-
-            features = str(row.get("matched_features") or 0)
-            area = _fmt_number(row.get("overlap_hectares") or 0)
-            percent = _fmt_number(row.get("overlap_percent") or 0, 2)
-
-            distance_value = row.get("nearest_distance_meters")
-            distance = (
-                f"{_fmt_number(distance_value, 2)} m"
-                if distance_value is not None
-                else "—"
-            )
-
-        elif status == "UNAVAILABLE":
-            situation = "INDISPONÍVEL"
-            state = "UNAVAILABLE"
-            features = "—"
-            area = "—"
-            percent = "—"
-            distance = "—"
-
+    def txt(value, x, top, size=8, face=None, color=INK, align="left"):
+        value = str(value if value is not None else "—")
+        c.setFillColor(color)
+        c.setFont(face or sans, size)
+        if align == "right":
+            c.drawRightString(x, top - size, value)
+        elif align == "center":
+            c.drawCentredString(x, top - size, value)
         else:
-            situation = "FALHA"
-            state = "FAILED"
-            features = "—"
-            area = "—"
-            percent = "—"
-            distance = "—"
+            c.drawString(x, top - size, value)
 
-        source_table.append(
-            [
-                Paragraph(
-                    str(row.get("source_name") or "—"),
-                    styles["AmazonikaTable"],
-                ),
-                Paragraph(
-                    str(row.get("institution") or "—"),
-                    styles["AmazonikaTable"],
-                ),
-                Paragraph(
-                    situation,
-                    styles["AmazonikaTableBold"],
-                ),
-                features,
-                area,
-                percent,
-                distance,
-                row.get("reference_date") or "—",
-            ]
+    def para(value, x, top, width, size=8, leading=None, face=None, color=INK, align=TA_LEFT, max_height=None):
+        face = face or sans
+        leading = leading or size * 1.44
+        p = Paragraph(
+            _xml_escape(str(value if value is not None else "—")).replace("\n", "<br/>"),
+            ParagraphStyle("DossierInternal", fontName=face, fontSize=size,
+                           leading=leading, textColor=color, alignment=align,
+                           spaceAfter=0, spaceBefore=0),
         )
+        _, h = p.wrap(width, H)
+        if max_height is not None and h > max_height:
+            return h
+        p.drawOn(c, x, top - h)
+        return h
 
-        row_states.append(state)
+    def elided(value, width, size, face=None):
+        value = str(value if value is not None else "—")
+        face = face or sans
+        if pdfmetrics.stringWidth(value, face, size) <= width:
+            return value
+        while value and pdfmetrics.stringWidth(value + "…", face, size) > width:
+            value = value[:-1]
+        return value.rstrip() + "…"
 
-    sources = Table(
-        source_table,
-        repeatRows=1,
-        colWidths=[
-            38 * mm,
-            21 * mm,
-            27 * mm,
-            13 * mm,
-            18 * mm,
-            11 * mm,
-            20 * mm,
-            24 * mm,
-        ],
-    )
+    def label(value, x, top, size=6.4, color=GOLD):
+        t = c.beginText(x, top-size)
+        t.setFont(bold, size)
+        t.setFillColor(color)
+        t.setCharSpace(.85)
+        t.textOut(str(value).upper())
+        # PDF text-state tracking (Tc) persists across BT/ET in some viewers.
+        # Reset explicitly to avoid spacing leaking into later paragraphs/footer.
+        t.setCharSpace(0)
+        c.drawText(t)
 
-    source_style = [
-        ("BACKGROUND", (0, 0), (-1, 0), green),
-        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-        ("FONTNAME", (0, 0), (-1, 0), sans_bold),
-        ("FONTNAME", (3, 1), (-1, -1), sans),
-        ("FONTSIZE", (0, 0), (-1, -1), 5.4),
-        ("GRID", (0, 0), (-1, -1), 0.22, colors.HexColor("#d3dfd9")),
-        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-        ("TOPPADDING", (0, 0), (-1, -1), 3.1),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 3.1),
-    ]
+    def page_footer():
+        c.setStrokeColor(LINE)
+        c.setLineWidth(.65)
+        c.line(M, 13 * mm, RIGHT, 13 * mm)
+        # Limit the code to the left third; never overlap CNPJ/page number.
+        footer_text = elided(f"Amazonika Geoespacial · {track}", 77 * mm, 5.8, sans)
+        txt(footer_text, M, 12.7 * mm, 5.8, sans, MUTED)
+        txt("CNPJ 49.158.834/0001-19", W/2, 12.7 * mm, 5.8, sans, MUTED, "center")
+        txt(f"Página {page_number}", RIGHT, 12.7 * mm, 6.2, bold, DARK, "right")
 
-    for table_row, state in enumerate(row_states, start=1):
-        if table_row % 2 == 0:
-            source_style.append(
-                (
-                    "BACKGROUND",
-                    (0, table_row),
-                    (-1, table_row),
-                    colors.HexColor("#f8faf9"),
-                )
-            )
+    def small_header():
+        draw_logo(M, H - 5.4*mm, 13.5*mm, 13.5*mm)
+        label("A M A Z O N I K A   E N G E N H A R I A", M + 16*mm, H-11*mm, 6.3, GREEN)
+        txt("RELATÓRIO DE ANÁLISE TERRITORIAL", RIGHT, H-12.6*mm, 5.9, sans, MUTED, "right")
+        c.setStrokeColor(LINE)
+        c.line(M, H - 21.0*mm, RIGHT, H - 21.0*mm)
 
-        if state == "INTERFERE":
-            source_style.extend(
-                [
-                    ("BACKGROUND", (2, table_row), (2, table_row), red_light),
-                    ("TEXTCOLOR", (2, table_row), (2, table_row), red),
-                ]
-            )
+    def next_page(heading=None):
+        nonlocal page_number, y
+        if page_number:
+            page_footer()
+            c.showPage()
+        page_number += 1
+        small_header()
+        y = H - 29 * mm
+        if heading:
+            heading_bar(heading)
 
-        elif state == "CLEAR":
-            source_style.extend(
-                [
-                    ("BACKGROUND", (2, table_row), (2, table_row), green_light),
-                    ("TEXTCOLOR", (2, table_row), (2, table_row), green_2),
-                ]
-            )
+    def ensure(height, heading=None):
+        nonlocal y
+        if y - height < BASE:
+            next_page(heading)
 
+    def heading_bar(value, index=None, color=GREEN):
+        nonlocal y
+        ensure(21 * mm)
+        if index is not None:
+            box(M, y, 9 * mm, 9 * mm, color, color, radius=2)
+            txt(str(index), M+4.5*mm, y-1.1*mm, 9, bold, WHITE, "center")
+            x = M+13*mm
         else:
-            source_style.extend(
-                [
-                    ("BACKGROUND", (2, table_row), (2, table_row), amber_light),
-                    ("TEXTCOLOR", (2, table_row), (2, table_row), amber),
-                ]
-            )
+            x = M
+        txt(str(value).upper(), x, y-1*mm, 9.5, bold, DARK)
+        c.setStrokeColor(LINE)
+        c.line(x, y - 12 * mm, RIGHT, y - 12 * mm)
+        y -= 17 * mm
 
-    sources.setStyle(TableStyle(source_style))
-    story.append(sources)
+    def metric_card(x, top, width, height, name, value, accent=GREEN):
+        box(x, top, width, height, WHITE, LINE, radius=5)
+        c.setFillColor(accent)
+        c.roundRect(x+1, top-2.8, width-2, 2.8, 1.2, stroke=0, fill=1)
+        label(name, x+9, top-10, 6.1, GOLD)
+        val = elided(value, width-18, 15.2, serif)
+        txt(val, x+9, top-24, 15.2, serif, accent)
 
-    unavailable_or_failed = [
-        row for row in execution_rows
-        if row.get("status") in {"UNAVAILABLE", "FAILED"}
+    def draw_logo(x, top, width=20*mm, height=16*mm, bg=WHITE):
+        path = _company_logo_path()
+        if path.exists():
+            try:
+                c.drawImage(str(path), x, top-height, width, height,
+                            preserveAspectRatio=True, anchor="c", mask="auto")
+                return
+            except Exception:
+                pass
+        box(x, top, width, height, bg, bg, radius=4)
+        txt("A", x+width/2, top-2, 20, serif, GREEN, "center")
+
+    def draw_map(x, top, width, height):
+        box(x, top, width, height, WHITE, LINE, radius=2)
+        try:
+            c.drawImage(ImageReader(str(map_path)), x+2, top-height+2,
+                        width-4, height-4, preserveAspectRatio=True,
+                        anchor="c", mask="auto")
+        except Exception:
+            para("Mapa não disponível neste documento.", x+8, top-15, width-16, 8)
+
+    def note_block(top, text_value, *, danger=False, width=CW, x=M):
+        sz=7.4
+        measure = Paragraph(_xml_escape(str(text_value)), ParagraphStyle(
+            "DossierNoteMeasured", fontName=sans, fontSize=sz, leading=10.6,
+            textColor=INK))
+        _, height = measure.wrap(width-29, H)
+        h = max(29*mm, height+30)
+        box(x, top, width, h, RED_BG if danger else PALE, RED if danger else LINE)
+        c.setFillColor(RED if danger else GREEN)
+        c.rect(x+1, top-h+3, 3.3, h-6, fill=1, stroke=0)
+        txt("INTERFERÊNCIAS IDENTIFICADAS" if danger else "RESULTADO DA ANÁLISE", x+15, top-8, 7, bold, RED if danger else DARK)
+        para(text_value, x+15, top-20, width-29, sz, leading=10.6, color=INK)
+        return h
+
+    def qr_box(x, top, width, height):
+        box(x, top, width, height, WHITE, LINE)
+        box(x, top, width, 12*mm, GREEN, GREEN, radius=4)
+        label("VERIFICAÇÃO", x+8, top-3.3*mm, 7, WHITE)
+        if is_test:
+            para("DOCUMENTO DE TESTE\nSEM VALIDADE OFICIAL\nSEM QR CODE", x+10, top-21*mm, width-20, 7, 11, bold, RED, TA_CENTER)
+        else:
+            try:
+                qr = ImageReader(io.BytesIO(_qr_png(verification_url)))
+                side = min(width-23, 42*mm)
+                c.drawImage(qr, x+(width-side)/2, top-14*mm-side,
+                            side, side, preserveAspectRatio=True, mask="auto")
+            except Exception:
+                para("Verificação: " + verification_url, x+8, top-21*mm, width-16, 6)
+        label("CÓDIGO", x+10, top-height+21*mm, 6, GOLD)
+        txt(elided(track, width-18, 8.1, bold), x+10, top-height+16*mm, 8.1, bold, DARK)
+        para("Consulte a autenticidade pelo QR Code." if not is_test else
+             "Documento não registrado como emissão oficial.",
+             x+10, top-height+12*mm, width-20, 6.2, 8, color=MUTED)
+
+    # PÁGINA 1 · CAPA TÉCNICA (referência: relatorio-2-dossie.pdf)
+    page_number=1
+    c.setFillColor(GREEN)
+    c.rect(0, H-81*mm, W, 81*mm, fill=1, stroke=0)
+    c.setFillColor(GOLD)
+    c.rect(0, H-81*mm, W, 1.5*mm, fill=1, stroke=0)
+    c.rect(0, H-2.0*mm, 48*mm, 2*mm, fill=1, stroke=0)
+    # Topografia minimalista: curvas de nível gráficas originais, sem mapas externos.
+    c.saveState()
+    c.setStrokeColor(colors.HexColor("#356A56"))
+    c.setLineWidth(.35)
+    for k in range(11):
+        p=c.beginPath()
+        base_x=71*mm+(k%3)*4*mm
+        base_y=H-(12+k*5.3)*mm
+        p.moveTo(base_x,base_y)
+        p.curveTo(base_x+24*mm,base_y+13*mm,base_x+35*mm,base_y-13*mm,base_x+63*mm,base_y+4*mm)
+        c.drawPath(p,stroke=1,fill=0)
+    c.restoreState()
+    # Selo branco da capa com a logomarca fornecida pelo cliente.
+    box(M, H-11*mm, 19*mm, 19*mm, WHITE, WHITE, radius=5)
+    draw_logo(M+1.5*mm, H-12.5*mm, 16*mm, 16*mm)
+    txt("AMAZONIKA ENGENHARIA LTDA", M+24*mm, H-17.0*mm, 8.4, bold, WHITE)
+    label("T O P O G R A F I A  E  M E I O  A M B I E N T E", M+24*mm, H-24.2*mm, 4.6, colors.HexColor("#DAE8DE"))
+    txt("CNPJ 49.158.834/0001-19", RIGHT, H-17.0*mm, 6.1, sans, WHITE, "right")
+    txt("www.amazonikaengenharia.com.br", RIGHT, H-24.2*mm, 6.1, sans, WHITE, "right")
+    label("R E L A T Ó R I O   T É C N I C O   ·   D O S S I Ê", M, H-39*mm, 7.2, GOLD)
+    txt("Análise Territorial", M, H-45*mm, 26, serif, WHITE)
+    para(title, M, H-64*mm, 102*mm, 10.3, 13, color=colors.HexColor("#E4EDE7"))
+    label("ÁREA ANALISADA", RIGHT-46*mm, H-53*mm, 6.2, GOLD)
+    txt(elided(area, 46*mm, 13, serif), RIGHT, H-61*mm, 13, serif, GOLD, "right")
+    txt(elided(str(snapshot.get("geometry_kind") or "—"), 23*mm, 6.2, bold), RIGHT-47*mm, H-72*mm, 6.2, bold, WHITE)
+    txt("SIRGAS 2000 · EPSG:4674", RIGHT, H-72*mm, 5.7, sans, WHITE, "right")
+
+    y=H-88*mm
+    left_w=55*mm
+    gap=6*mm
+    right_x=M+left_w+gap
+    right_w=RIGHT-right_x
+    # Ficha de identificação na coluna esquerda.
+    id_h=92*mm
+    box(M,y,left_w,id_h,WHITE,LINE)
+    box(M,y,left_w,12*mm,GREEN,GREEN)
+    label("IDENTIFICAÇÃO",M+7,y-3*mm,7,WHITE)
+    identification=[
+        ("SISTEMA EMISSOR",snapshot.get("system") or "Amazonika Geoespacial"),
+        ("RESPONSÁVEL PELA ANÁLISE",executor.get("name") or "Não identificado"),
+        ("USUÁRIO EMISSOR",issuer.get("name") or "Não identificado"),
+        ("DATA/HORA DA ANÁLISE",_fmt_datetime(created)),
+        ("DATA/HORA DA EMISSÃO",_fmt_datetime(issued)),
+        ("GEOMETRIA",snapshot.get("geometry_kind") or "—"),
+        ("SRC","SIRGAS 2000 · EPSG:4674"),
+        ("PERÍMETRO",f"{_fmt_number(snapshot.get('perimeter_meters'),2)} m" if snapshot.get("perimeter_meters") is not None else "—"),
     ]
+    cursor=y-15*mm
+    for k,v in identification:
+        label(k,M+7,cursor,5.3,GOLD)
+        cursor-=6.0*mm
+        h=para(v,M+7,cursor,left_w-14*mm,6.2,7.5,bold,INK)
+        cursor-=max(h,8)+4.7
+        if cursor<y-id_h+5*mm:
+            break
+    qr_top=y-id_h-5*mm
+    qr_h=78*mm
+    qr_box(M,qr_top,left_w,qr_h)
+    # Card de indicadores 2x2.
+    card_gap=3.4*mm
+    card_w=(right_w-card_gap)/2
+    card_h=25*mm
+    metric_card(right_x,y,card_w,card_h,"ÁREA ANALISADA",area,GREEN)
+    metric_card(right_x+card_w+card_gap,y,card_w,card_h,"BASES ANALISADAS",f"{analyzed}/{len(execution)}",GREEN)
+    metric_card(right_x,y-card_h-card_gap,card_w,card_h,"INTERFERÊNCIAS",str(hits),RED if hits else GREEN)
+    metric_card(right_x+card_w+card_gap,y-card_h-card_gap,card_w,card_h,"ALERTAS",str(alerts),GREEN if alerts==0 else WARN_INK)
+    verdict_top=y-2*card_h-card_gap-4*mm
+    verdict_h=19*mm
+    box(right_x,verdict_top,right_w,verdict_h,RED_BG if hits else PALE,RED if hits else LINE)
+    c.setFillColor(RED if hits else GREEN)
+    c.rect(right_x+.7,verdict_top-verdict_h+2,2.6,verdict_h-4,stroke=0,fill=1)
+    label("VEREDITO DA ANÁLISE",right_x+9,verdict_top-4.2*mm,6.3,RED if hits else GREEN)
+    txt(f"{hits} interferência(s) identificada(s)" if hits else "Sem interferência identificada",
+        right_x+9,verdict_top-10.0*mm,11,serif,RED if hits else GREEN)
+    map_top=verdict_top-verdict_h-4*mm
+    map_h=61*mm
+    draw_map(right_x,map_top,right_w,map_h)
+    c.setFillColor(GOLD)
+    c.rect(right_x,map_top-map_h-3.5*mm,1.2*mm,5.3*mm,stroke=0,fill=1)
+    para("Figura 1 — Contexto territorial e interferências identificadas.",right_x+4*mm,
+         map_top-map_h-3.7*mm,right_w-4*mm,6.1,8,color=MUTED)
+    summary_top=map_top-map_h-12*mm
+    if summary_top-26*mm>BASE:
+        desc=(f"Foram identificadas interferências em {hits} fonte(s) territorial(is). "
+              "A interpretação deve considerar as bases e suas datas de referência."
+              if hits else "Não foram identificadas interferências nas bases efetivamente consultadas.")
+        note_block(summary_top,desc,danger=bool(hits),width=right_w,x=right_x)
+    # PÁGINA 2 · RESULTADOS CONSOLIDADOS E FICHAS DE INTERFERÊNCIA
+    next_page()
+    heading_bar("BASES TERRITORIAIS CONSULTADAS",1)
+    widths=[(CW-4*3.1*mm)/5]*5
+    for i,(k,v) in enumerate([
+        ("PREVISTAS",len(execution)),("ANALISADAS",analyzed),
+        ("INTERFEREM",hits),("SEM INTERFERÊNCIA",clear),("INDISPONÍVEIS",alerts),
+    ]):
+        x=M+i*(widths[0]+3.1*mm)
+        metric_card(x,y,widths[0],20*mm,k,str(v),RED if i==2 and hits else GREEN)
+    y-=25*mm
 
-    if unavailable_or_failed:
-        story.append(Spacer(1, 3 * mm))
-        story.append(
-            Paragraph(
-                "<b>Nota de cobertura:</b> fontes classificadas como "
-                "INDISPONÍVEL ou FALHA não foram utilizadas para concluir "
-                "ausência ou presença de sobreposição. A situação corresponde "
-                "ao momento exato desta análise.",
-                styles["AmazonikaSmall"],
-            )
-        )
+    # Quadro de fontes: linhas proporcionais com quebra automática.
+    col=[52*mm,24*mm,30*mm,18*mm,24*mm]
+    col.append(CW-sum(col))
+    headers=["FONTE / INSTITUIÇÃO","SITUAÇÃO","FEIÇÕES","ÁREA (ha)","% DA ÁREA","REFERÊNCIA"]
+    def source_table_header():
+        nonlocal y
+        c.setFillColor(GREEN)
+        c.rect(M,y-10*mm,CW,10*mm,stroke=0,fill=1)
+        left=M
+        for label_value,w in zip(headers,col):
+            txt(label_value,left+3,y-3*mm,5.45,bold,WHITE)
+            left+=w
+        y-=10*mm
+    source_table_header()
+    for row in execution:
+        ensure(17*mm,"BASES TERRITORIAIS CONSULTADAS — CONTINUAÇÃO")
+        if y==H-46*mm:
+            source_table_header()
+        h=14*mm
+        c.setFillColor(WHITE if int((H-y)//h)%2 else PALE)
+        c.rect(M,y-h,CW,h,fill=1,stroke=0)
+        name=f"{row.get('source_name') or '—'}\n{row.get('institution') or '—'}"
+        para(name,M+3,y-3*mm,col[0]-6,5.8,7.6)
+        status=("INTERFERE" if row.get("intersects") is True else
+                "SEM INTERFERÊNCIA" if row.get("status")=="ANALYZED" else str(row.get("status") or "—"))
+        txt(elided(status,col[1]-5,5.3,bold),M+col[0]+3,y-4*mm,5.3,bold,RED if status=="INTERFERE" else GREEN)
+        x=M+col[0]+col[1]
+        vals=[str(row.get("matched_features") or 0),_fmt_number(row.get("overlap_hectares") or 0),
+              _fmt_number(row.get("overlap_percent") or 0,2),str(row.get("reference_date") or "—")]
+        for v,w in zip(vals,col[2:]):
+            txt(elided(v,w-5,5.9),x+3,y-4*mm,5.9,sans,INK)
+            x+=w
+        c.setStrokeColor(LINE)
+        c.line(M,y-h,RIGHT,y-h)
+        y-=h
+    y-=8*mm
 
-    # --------------------------------------------------------
-    # RESULTADO EXECUTIVO
-    # --------------------------------------------------------
+    # Resultado executivo.
+    desc=(f"Foram identificadas interferências espaciais em {hits} fonte(s) territorial(is). "
+          "Os percentuais de fontes distintas não devem ser somados como área única; "
+          "cada ato cadastral deve ser confirmado junto ao órgão competente."
+          if hits else "Não foram identificadas sobreposições nas bases efetivamente consultadas. "
+          "A ausência de resultado não equivale a certidão negativa.")
+    ensure(40*mm)
+    nh=note_block(y,desc,danger=bool(hits))
+    y-=nh+9*mm
 
-    overlaps = [
-        row for row in snapshot.get("results", [])
-        if row.get("intersects")
-    ]
-
-    story.append(
-        Paragraph(
-            "4. RESULTADO DA ANÁLISE",
-            styles["AmazonikaSection"],
-        )
-    )
-
-    if overlaps:
-        conclusion = (
-            f"Foram identificadas interferências espaciais em "
-            f"{len(overlaps)} fonte(s) territorial(is). "
-            "As ocorrências devem ser avaliadas em conjunto com os atos, "
-            "cadastros e documentos emitidos pelos órgãos responsáveis. "
-            "Os percentuais apresentados por fonte não devem ser somados "
-            "como área territorial única quando houver coincidência entre "
-            "bases ou recortes do mesmo universo cadastral."
-        )
-        result_bg = red_light
-        result_color = red
-        result_title = "INTERFERÊNCIAS IDENTIFICADAS"
-    else:
-        conclusion = (
-            "Não foram identificadas sobreposições espaciais entre a "
-            "geometria analisada e as feições disponíveis nas bases "
-            "territoriais efetivamente consultadas, consideradas suas "
-            "respectivas versões e datas de atualização."
-        )
-        result_bg = green_light
-        result_color = green_2
-        result_title = "SEM INTERFERÊNCIA IDENTIFICADA"
-
-    result_box = Table(
-        [
-            [
-                Paragraph(
-                    f"<b>{result_title}</b><br/><br/>{conclusion}",
-                    styles["AmazonikaBody"],
-                )
-            ]
-        ],
-        colWidths=[172 * mm],
-    )
-
-    result_box.setStyle(
-        TableStyle(
-            [
-                ("BACKGROUND", (0, 0), (-1, -1), result_bg),
-                ("BOX", (0, 0), (-1, -1), 0.7, result_color),
-                ("LEFTPADDING", (0, 0), (-1, -1), 8),
-                ("RIGHTPADDING", (0, 0), (-1, -1), 8),
-                ("TOPPADDING", (0, 0), (-1, -1), 7),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 7),
-            ]
-        )
-    )
-
-    story.append(result_box)
-
-    if overlaps:
-        story.append(
-            Paragraph(
-                "5. INTERFERÊNCIAS RELEVANTES",
-                styles["AmazonikaSection"],
-            )
-        )
-
-        overlap_table = [
-            ["Fonte", "Órgão", "Feições", "Área (ha)", "% da área"]
-        ]
-
-        for row in overlaps:
-            overlap_table.append(
-                [
-                    Paragraph(
-                        str(row.get("source_name") or "—"),
-                        styles["AmazonikaTable"],
-                    ),
-                    Paragraph(
-                        str(row.get("institution") or "—"),
-                        styles["AmazonikaTable"],
-                    ),
-                    str(row.get("matched_features") or 0),
-                    _fmt_number(row.get("overlap_hectares") or 0),
-                    _fmt_number(row.get("overlap_percent") or 0, 2),
-                ]
-            )
-
-        overlap_tbl = Table(
-            overlap_table,
-            repeatRows=1,
-            colWidths=[
-                62 * mm,
-                32 * mm,
-                22 * mm,
-                29 * mm,
-                27 * mm,
-            ],
-        )
-
-        overlap_tbl.setStyle(
-            TableStyle(
-                [
-                    ("BACKGROUND", (0, 0), (-1, 0), red),
-                    ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-                    ("FONTNAME", (0, 0), (-1, 0), sans_bold),
-                    ("FONTNAME", (2, 1), (-1, -1), sans),
-                    ("FONTSIZE", (0, 0), (-1, -1), 6),
-                    ("GRID", (0, 0), (-1, -1), 0.25, colors.HexColor("#dfcbc8")),
-                    ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-                    ("TOPPADDING", (0, 0), (-1, -1), 4),
-                    ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
-                ]
-            )
-        )
-
-        story.append(overlap_tbl)
-
-    # --------------------------------------------------------
-    # ADVERTÊNCIAS SANITIZADAS
-    # --------------------------------------------------------
-
-    sanitized_warnings = []
-
+    if hits:
+        heading_bar("FICHA DAS INTERFERÊNCIAS",2)
+        for row in reports:
+            if not row.get("intersects"):
+                continue
+            ensure(41*mm,"FICHA DAS INTERFERÊNCIAS — CONTINUAÇÃO")
+            h=34*mm
+            box(M,y,CW,h,WHITE,LINE)
+            c.setFillColor(RED)
+            c.rect(M+1,y-h+3,3,h-6,stroke=0,fill=1)
+            txt(elided(row.get("source_name") or "Fonte",CW-42*mm,10,serif),M+10,y-7*mm,10,serif,GREEN)
+            label(f"{row.get('institution') or '—'} · Referência {row.get('reference_date') or '—'}",
+                  M+10,y-15*mm,5.8,MUTED)
+            data=[("FEIÇÕES",str(row.get("matched_features") or 0)),
+                  ("ÁREA (ha)",_fmt_number(row.get("overlap_hectares") or 0)),
+                  ("% DA ÁREA",_fmt_number(row.get("overlap_percent") or 0,2))]
+            for i,(k,v) in enumerate(data):
+                x=M+10*mm+i*52*mm
+                label(k,x,y-22*mm,5.3,GOLD)
+                txt(v,x,y-26*mm,7.9,bold,INK)
+            y-=h+5*mm
+    sanitized=[]
     for warning in snapshot.get("warnings") or []:
-        cleaned = _sanitize_report_warning(str(warning))
-        if cleaned and cleaned not in sanitized_warnings:
-            sanitized_warnings.append(cleaned)
+        msg=_sanitize_report_warning(str(warning))
+        if msg and msg not in sanitized:
+            sanitized.append(msg)
+    if sanitized:
+        ensure(24*mm,"ADVERTÊNCIAS DA EXECUÇÃO")
+        heading_bar("ADVERTÊNCIAS DA EXECUÇÃO")
+        for item in sanitized:
+            ph=Paragraph(_xml_escape(item),ParagraphStyle("warn",fontName=sans,fontSize=7,leading=10))
+            _,h=ph.wrap(CW-18,H)
+            ensure(h+18)
+            box(M,y,CW,h+15,WARN,LINE)
+            para(item,M+9,y-7,CW-18,7,10,color=WARN_INK)
+            y-=h+20
+    ensure(29*mm)
+    box(M,y,CW,26*mm,WARN,colors.HexColor("#DCC78C"))
+    label("LIMITAÇÕES E RESPONSABILIDADE TÉCNICA",M+9,y-5*mm,6.6,WARN_INK)
+    para("Resultados limitados às bases, versões e geometrias efetivamente processadas. "
+         "A ausência de interferência não constitui certidão negativa e não substitui "
+         "atos, anuências ou manifestações dos órgãos competentes.",
+         M+9,y-12*mm,CW-18,7.1,10,color=INK)
+    y-=31*mm
 
-    if sanitized_warnings:
-        story.append(
-            Paragraph(
-                "6. ADVERTÊNCIAS DA EXECUÇÃO",
-                styles["AmazonikaSection"],
-            )
-        )
+    # DETALHAMENTO INDIVIDUAL DAS FEIÇÕES · FICHAS EDITORIAIS
+    sections=snapshot.get("feature_sections") or []
+    if sections:
+        next_page()
+        heading_bar("DETALHAMENTO INDIVIDUAL DAS FEIÇÕES",3)
+        para("As áreas de interseção são individuais. Havendo feições coincidentes, a soma pode "
+             "superar a área territorial única informada no resumo por fonte.",M,y,CW,7.1,10,color=MUTED)
+        y-=16*mm
+        for source_idx, section in enumerate(sections,1):
+            features=section.get("features") or []
+            ensure(25*mm,"DETALHAMENTO DAS FEIÇÕES — CONTINUAÇÃO")
+            box(M,y,CW,20*mm,GREEN,GREEN)
+            txt(elided(section.get("source_name") or "Fonte territorial",CW-20,11,bold),
+                M+9,y-4*mm,11,bold,WHITE)
+            txt(f"{section.get('institution') or '—'} · Base {section.get('reference_date') or '—'} · {len(features)} feição(ões)",
+                M+9,y-12*mm,6.4,sans,colors.HexColor("#DCE9E1"))
+            y-=27*mm
+            for feature_idx, feature in enumerate(features,1):
+                # Uma ficha por página em conjuntos reduzidos evita
+                # continuação de poucas linhas e facilita impressão.
+                if feature_idx > 1 and len(features) <= 12:
+                    next_page("DETALHAMENTO INDIVIDUAL DAS FEIÇÕES")
+                identifier=(f"P{feature_idx:02d}" if len(sections)==1 else f"C{source_idx}-P{feature_idx:02d}")
+                feature_name=str(feature.get("name") or feature.get("external_id") or feature.get("feature_id") or "Sem identificação")
+                attrs=sorted((feature.get("attributes") or {}).items(),key=lambda v:str(v[0]).casefold())
+                relations="Sobreposição de área" if feature.get("spatial_relation")=="AREA_OVERLAP" else "Contato geométrico sem área mensurável"
+                pairs=[("Identificador na fonte",feature.get("external_id") or "—"),
+                       ("Relação espacial",relations),
+                       ("Identificador interno",feature.get("feature_id") or "—")]
+                pairs += [(_report_attribute_label(str(k)),_report_attribute_value(str(k),v)) for k,v in attrs]
+                ensure(50*mm,"DETALHAMENTO DAS FEIÇÕES — CONTINUAÇÃO")
+                title_h=16*mm
+                box(M,y,CW,title_h,PALE,LINE)
+                box(M+4,y-3*mm,17*mm,10*mm,GREEN,GREEN,radius=2)
+                txt(identifier,M+12.5*mm,y-4.2*mm,7.4,bold,WHITE,"center")
+                para(elided(feature_name,CW-34*mm,9,bold),M+25*mm,y-4.5*mm,CW-33*mm,9,11,bold,GREEN)
+                y-=title_h+4*mm
+                metrics=[("ÁREA TOTAL",f"{_fmt_number(feature.get('feature_area_hectares'))} ha"),
+                         ("SOBREPOSIÇÃO",f"{_fmt_number(feature.get('overlap_hectares'))} ha"),
+                         ("% DO IMÓVEL",f"{_fmt_number(feature.get('percent_of_subject'),2)}%"),
+                         ("% DA FEIÇÃO",f"{_fmt_number(feature.get('percent_of_feature'),2)}%")]
+                g=2.6*mm
+                w=(CW-3*g)/4
+                for i,(k,v) in enumerate(metrics):
+                    x=M+i*(w+g)
+                    box(x,y,w,18*mm,WHITE,LINE)
+                    label(k,x+6,y-4*mm,5.6,GOLD)
+                    txt(elided(v,w-12,8.5,bold),x+6,y-9*mm,8.5,bold,GREEN)
+                y-=23*mm
+                # Atributos originais: paginação por registro, sem truncar informação.
+                for k,v in pairs:
+                    k=str(k)
+                    v=str(v if v not in (None,"") else "Não informado")
+                    max_label_w=62*mm
+                    value_w=CW-max_label_w-18
+                    key_p=Paragraph(_xml_escape(k),ParagraphStyle("k",fontName=bold,fontSize=6.5,leading=9,textColor=MUTED))
+                    val_p=Paragraph(_xml_escape(v),ParagraphStyle("v",fontName=sans,fontSize=6.7,leading=9.2,textColor=INK))
+                    _,kh=key_p.wrap(max_label_w,H)
+                    _,vh=val_p.wrap(value_w,H)
+                    # Compact editorial attributes: retain readable text and
+                    # preserve room for the mandatory end-of-report certificate.
+                    row_h=max(6.35*mm,max(kh,vh)+4.2)
+                    if y-row_h<BASE:
+                        next_page("FICHA DE FEIÇÃO — CONTINUAÇÃO")
+                        box(M,y,CW,13*mm,PALE,LINE)
+                        txt(elided(identifier+" — "+feature_name,CW-18,8,bold),M+7,y-3*mm,8,bold,GREEN)
+                        y-=17*mm
+                    c.setFillColor(WHITE)
+                    c.rect(M,y-row_h,CW,row_h,fill=1,stroke=0)
+                    c.setStrokeColor(LINE)
+                    c.line(M,y-row_h,RIGHT,y-row_h)
+                    key_p.drawOn(c,M+7,y-2.1-kh)
+                    val_p.drawOn(c,M+max_label_w+10,y-2.1-vh)
+                    y-=row_h
+                y-=5*mm
 
-        warning_rows = []
+    if not sections:
+        ensure(22*mm)
+        label("DETALHAMENTO INDIVIDUAL",M,y,7,GREEN)
+        para("Nenhuma feição individualizada foi registrada para as fontes consultadas.",
+             M,y-10,CW,8)
+        y-=22*mm
 
-        for warning in sanitized_warnings:
-            warning_rows.append(
-                [
-                    Paragraph("!", styles["AmazonikaCardValue"]),
-                    Paragraph(warning, styles["AmazonikaBody"]),
-                ]
-            )
+    # Fechamento obrigatório do dossiê. A ficha de rastreabilidade pertence
+    # ao FINAL do relatório, após todas as feições, mesmo com muitas páginas.
+    def final_verification():
+        nonlocal y
+        required = 62 * mm
+        if y - required < BASE:
+            next_page()
+        top = y
+        height = 61 * mm
+        box(M, top, CW, height, WHITE, LINE, radius=5)
+        c.setFillColor(GREEN)
+        c.roundRect(M, top-12*mm, CW, 12*mm, 4, fill=1, stroke=0)
+        c.setFillColor(GOLD)
+        c.rect(M+0.8, top-12*mm+0.8, 2.8, 11*mm, fill=1, stroke=0)
+        label("VERIFICAÇÃO E RASTREABILIDADE", M+9*mm, top-4.1*mm, 7.2, WHITE)
 
-        warning_table = Table(
-            warning_rows,
-            colWidths=[10 * mm, 162 * mm],
-        )
+        content_top=top-15*mm
+        qr_side=37*mm
+        qr_x=M+8*mm
+        qr_bottom=top-55*mm
+        box(qr_x, content_top, qr_side, qr_side, WHITE, LINE, radius=4)
+        if is_test:
+            para("DOCUMENTO DE TESTE\nSEM VALIDADE OFICIAL\nSEM QR CODE", qr_x+3*mm,
+                 content_top-12*mm, qr_side-6*mm, 6.8, 10, bold, RED, TA_CENTER)
+        else:
+            try:
+                c.drawImage(ImageReader(io.BytesIO(_qr_png(verification_url))),
+                            qr_x+2*mm, content_top-qr_side+2*mm,
+                            qr_side-4*mm, qr_side-4*mm,
+                            preserveAspectRatio=True, mask="auto")
+            except Exception:
+                para("Consulte a autenticidade pelo código de rastreio.",
+                     qr_x+3*mm, content_top-11*mm, qr_side-6*mm, 6.4)
 
-        warning_table.setStyle(
-            TableStyle(
-                [
-                    ("BACKGROUND", (0, 0), (-1, -1), amber_light),
-                    ("BOX", (0, 0), (-1, -1), 0.5, colors.HexColor("#e6c681")),
-                    ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-                    ("TEXTCOLOR", (0, 0), (0, -1), amber),
-                    ("LEFTPADDING", (0, 0), (-1, -1), 6),
-                    ("RIGHTPADDING", (0, 0), (-1, -1), 6),
-                    ("TOPPADDING", (0, 0), (-1, -1), 5),
-                    ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
-                ]
-            )
-        )
+        mid_x=M+51*mm
+        mid_w=69*mm
+        label("CÓDIGO",mid_x, content_top-1*mm, 6.4, GOLD)
+        txt(elided(track, mid_w, 12, serif),mid_x,content_top-6*mm,12,serif,GREEN)
+        data=[("Sistema",snapshot.get("system") or "Amazonika Geoespacial"),
+              ("Emissor",issuer.get("name") or "Não identificado"),
+              ("Emissão",_fmt_datetime(issued))]
+        cur=content_top-16*mm
+        for field,value in data:
+            txt(field,mid_x,cur,6.4,sans,MUTED)
+            para(value,mid_x+17*mm,cur,mid_w-18*mm,6.5,8.2,bold,INK)
+            cur-=7*mm
+        para("Documento não oficial; não registrado como emissão." if is_test else
+             "Aponte a câmera para consultar a emissão registrada.",
+             mid_x,content_top-39*mm,mid_w,6.3,8.5,italic,MUTED)
+        c.setStrokeColor(LINE)
+        c.line(M+123*mm,top-14*mm,M+123*mm,top-56*mm)
+        company_x=M+126*mm
+        company_w=CW-130*mm
+        para("AMAZONIKA ENGENHARIA LTDA",company_x,content_top-1*mm,company_w,6.4,8.3,bold,GREEN)
+        para("Av. Almirante Barroso 620-B\nCEP 68900-401\nBairro Central · Macapá/AP\n"
+             "CNPJ 49.158.834/0001-19\n96 98803-6439 / 96 9141-0943\n"
+             "www.amazonikaengenharia.com.br\namazonika@amazonikaengenharia.com.br",
+             company_x,content_top-9*mm,company_w,5.35,7.2,sans,MUTED)
+        y-=height+5*mm
 
-        story.append(warning_table)
-
-    # --------------------------------------------------------
-    # LIMITAÇÕES + VERIFICAÇÃO, SEM PÁGINA VAZIA FORÇADA
-    # --------------------------------------------------------
-
-    story.append(
-        Paragraph(
-            "LIMITAÇÕES E RESPONSABILIDADE TÉCNICA",
-            styles["AmazonikaSection"],
-        )
-    )
-
-    story.append(
-        Paragraph(
-            "Os resultados refletem exclusivamente as bases, versões e "
-            "geometrias efetivamente disponíveis e processadas na data da "
-            "análise. A ausência de interferência não constitui certidão "
-            "negativa e não substitui documentos, anuências, certidões ou "
-            "manifestações formais dos órgãos competentes.",
-            styles["AmazonikaBody"],
-        )
-    )
-
-    story.append(Spacer(1, 5 * mm))
-
-    qr_image = RLImage(
-        qr_buffer,
-        width=31 * mm,
-        height=31 * mm,
-    )
-
-    verification = Table(
-        [
-            [
-                qr_image,
-                Paragraph(
-                    "<font size='9'><b>VERIFICAÇÃO E RASTREABILIDADE</b></font>"
-                    "<br/><br/>"
-                    f"Código: <b>{snapshot['tracking_code']}</b><br/>"
-                    f"Sistema: {snapshot['system']}<br/>"
-                    f"Emissor: {issuer['name']}<br/>"
-                    f"Emissão: {_fmt_datetime(issued_dt)}<br/><br/>"
-                    "Aponte a câmera do celular para o QR Code para consultar "
-                    "a emissão registrada e acessar o documento vinculado.",
-                    styles["AmazonikaBody"],
-                ),
-                Paragraph(
-                    "<b>AMAZONIKA ENGENHARIA</b><br/>"
-                    "CNPJ 49.158.834/0001-19<br/>"
-                    "Av. Almirante Barroso, 620-B<br/>"
-                    "Centro · Macapá/AP<br/>"
-                    "amazonika@amazonikaengenharia.com.br",
-                    styles["AmazonikaSmall"],
-                ),
-            ]
-        ],
-        colWidths=[36 * mm, 87 * mm, 49 * mm],
-    )
-
-    verification.setStyle(
-        TableStyle(
-            [
-                ("BACKGROUND", (0, 0), (-1, -1), green_light),
-                ("BOX", (0, 0), (-1, -1), 0.8, green_line),
-                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-                ("LEFTPADDING", (0, 0), (-1, -1), 6),
-                ("RIGHTPADDING", (0, 0), (-1, -1), 6),
-                ("TOPPADDING", (0, 0), (-1, -1), 6),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
-            ]
-        )
-    )
-
-    story.append(verification)
-
-    # --------------------------------------------------------
-    # CABEÇALHO / RODAPÉ DE TODAS AS PÁGINAS
-    # --------------------------------------------------------
-
-    def page_decoration(canvas, doc):
-        canvas.saveState()
-
-        page_width, page_height = A4
-
-        # Cabeçalho discreto nas páginas internas.
-        if doc.page > 1:
-            canvas.setStrokeColor(green_line)
-            canvas.setLineWidth(0.6)
-            canvas.line(
-                14 * mm,
-                page_height - 15 * mm,
-                page_width - 14 * mm,
-                page_height - 15 * mm,
-            )
-
-            if logo_path.exists():
-                try:
-                    canvas.drawImage(
-                        str(logo_path),
-                        14 * mm,
-                        page_height - 13.2 * mm,
-                        width=8 * mm,
-                        height=8 * mm,
-                        preserveAspectRatio=True,
-                        mask="auto",
-                    )
-                except Exception:
-                    pass
-
-            canvas.setFont(sans_bold, 6.8)
-            canvas.setFillColor(green)
-            canvas.drawString(
-                24 * mm,
-                page_height - 10.5 * mm,
-                "AMAZONIKA ENGENHARIA",
-            )
-
-            canvas.setFont(sans, 5.8)
-            canvas.setFillColor(text_muted)
-            canvas.drawRightString(
-                page_width - 14 * mm,
-                page_height - 10.5 * mm,
-                "RELATÓRIO DE ANÁLISE TERRITORIAL",
-            )
-
-        # Rodapé.
-        canvas.setStrokeColor(green_line)
-        canvas.setLineWidth(0.5)
-        canvas.line(
-            14 * mm,
-            13 * mm,
-            page_width - 14 * mm,
-            13 * mm,
-        )
-
-        canvas.setFont(sans, 6)
-        canvas.setFillColor(text_muted)
-
-        canvas.drawString(
-            14 * mm,
-            8 * mm,
-            f"Amazonika Geoespacial · {snapshot['tracking_code']}",
-        )
-
-        canvas.drawCentredString(
-            page_width / 2,
-            8 * mm,
-            "CNPJ 49.158.834/0001-19",
-        )
-
-        canvas.drawRightString(
-            page_width - 14 * mm,
-            8 * mm,
-            f"Página {doc.page}",
-        )
-
-        canvas.restoreState()
-
-    pdf_path.parent.mkdir(parents=True, exist_ok=True)
-
-    doc.build(
-        story,
-        onFirstPage=page_decoration,
-        onLaterPages=page_decoration,
-    )
+    final_verification()
+    page_footer()
+    c.save()
 
 
 def issue_territorial_report(
