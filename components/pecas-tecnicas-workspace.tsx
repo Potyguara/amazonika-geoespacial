@@ -251,7 +251,7 @@ export type TopconDraft = {
   stage: number;
   premium_step?:number;
   step_order?:number;
-  replaced_parcels?: string; replaced_justification?: string; replaced_kind?: string;
+  replaced_parcels?: string; replaced_justification?: string; replaced_kind?: string; replaced_kinds?: Record<string, string>;
   // Última análise de sobreposição (vale enquanto a assinatura da geometria e as parcelas substituídas forem as mesmas).
   overlap_review?: Record<string, unknown> & { signature: string; analyzed_at?: string };
   overlap_plans?: Record<string, Record<string, [number, number]>>;
@@ -1868,18 +1868,22 @@ export function PecasTecnicasWorkspace({
   type OverlapItem = { severity: "BLOQUEIA"|"AVISO_GRAVE"|"NAO_VERIFICADO"|"INFORMATIVO"; category: string;
     message: string; parcel?: string; source?: string; reference_date?: string|null;
     extent?: "QUASE_TOTAL"|"GRANDE"|"PEQUENA"; overlap_m2?: number; overlap_percent?: number;
-    overlap_geometry?: GeoJsonArea|null; other_geometry?: GeoJsonArea|null; vertex_hints?: VertexHint[]; other_certified?: boolean };
+    overlap_geometry?: GeoJsonArea|null; other_geometry?: GeoJsonArea|null; vertex_hints?: VertexHint[]; other_certified?: boolean;
+    feature?: { id?: string; name?: string; parcel_code?: string } };
   const [overlapReview, setOverlapReview] = useState<{
     status: string; blocks_final_ods: boolean; complete: boolean;
     counts: Record<string, number>; items: OverlapItem[];
     layers: Array<{ source: string; slug?: string; role: string; status: string; reference_date: string|null; feature_count: number; message: string|null }>;
-    note: string; signature: string; replaced: string[]; justification: string; kind: string; analyzed_at?: string;
+    note: string; signature: string; replaced: string[]; justification: string; kind: string; kinds?: Record<string, string>; analyzed_at?: string;
   } | null>(null);
   const [replacedParcelsText, setReplacedParcelsText] = useState("");
   const [replacedJustification, setReplacedJustification] = useState("");
   // SUBSTITUICAO: retificação/reenvio desta parcela. CANCELAMENTO: pedido de cancelamento de parcela
   // inserida irregularmente (a ODS sai qualquer que seja o tamanho da sobreposição com ela).
   const [replacedKind, setReplacedKind] = useState<"SUBSTITUICAO"|"CANCELAMENTO">("SUBSTITUICAO");
+  // Tipo por código: com várias parcelas, uma pode ser cancelamento e outra substituição.
+  const [replacedKinds, setReplacedKinds] = useState<Record<string, "SUBSTITUICAO"|"CANCELAMENTO">>({});
+  const justificationRef = useRef<HTMLTextAreaElement|null>(null);
   const [sketchItem, setSketchItem] = useState(-1);
   // Ajustes confirmados no desenho, por área sobreposta: proposta de relocação salva com a peça.
   const [overlapPlans, setOverlapPlans] = useState<Record<string, Record<string, [number, number]>>>({});
@@ -1902,10 +1906,26 @@ export function PecasTecnicasWorkspace({
     return { area, marks };
   };
   const replacedParcelIds = () => Array.from(new Set(replacedParcelsText.split(/[\s,;]+/).map(v=>v.trim()).filter(Boolean))).slice(0,20);
+  const effectiveKinds = (codes: string[] = replacedParcelIds()) =>
+    Object.fromEntries(codes.map(c => [c, replacedKinds[c] ?? replacedKind])) as Record<string, "SUBSTITUICAO"|"CANCELAMENTO">;
   const overlapReviewCurrent = () => !!overlapReview && overlapReview.signature===sigefSignature()
     && overlapReview.replaced.join("|")===replacedParcelIds().join("|")
     && overlapReview.justification===replacedJustification.trim()
-    && overlapReview.kind===replacedKind;
+    && overlapReview.kind===replacedKind
+    && JSON.stringify(overlapReview.kinds ?? effectiveKinds(overlapReview.replaced))===JSON.stringify(effectiveKinds());
+  // Botão no item que bloqueia: põe o código da parcela SIGEF na lista com o tipo escolhido.
+  const markParcel = (code: string, kind: "SUBSTITUICAO"|"CANCELAMENTO") => {
+    const codes = replacedParcelIds();
+    if (!codes.some(c => c.toLowerCase() === code.toLowerCase())) setReplacedParcelsText([...codes, code].join(", "));
+    const next = { ...replacedKinds, [code]: kind }; setReplacedKinds(next);
+    const all = [...codes.filter(c => c.toLowerCase() !== code.toLowerCase()), code].map(c => next[c] ?? replacedKind);
+    if (all.every(k => k === kind)) setReplacedKind(kind);
+    setTimeout(() => { justificationRef.current?.focus(); justificationRef.current?.scrollIntoView({ block: "center", behavior: "smooth" }); }, 50);
+  };
+  const unmarkParcel = (code: string) => {
+    setReplacedParcelsText(replacedParcelIds().filter(c => c !== code).join(", "));
+    setReplacedKinds(k => { const n = { ...k }; delete n[code]; return n; });
+  };
   const [overlapBusy, setOverlapBusy] = useState(false);
   // SIGEF Brasil do INCRA sem resposta completa: a ODS final exige justificativa do RT (decisão de 01/12/2026).
   const [sigefUnverifiedJustification, setSigefUnverifiedJustification] = useState("");
@@ -2020,6 +2040,7 @@ export function PecasTecnicasWorkspace({
     const restoredStep = savedStep ?? (d.stage>0?[0,STEP_AREAS,7,8,9][d.stage]:(d.pb1_closure?.confirmed||d.ps4_closure?.confirmed)?STEP_BUILD:0);
     setReplacedParcelsText(d.replaced_parcels ?? ""); setReplacedJustification(d.replaced_justification ?? "");
     setReplacedKind(d.replaced_kind === "CANCELAMENTO" ? "CANCELAMENTO" : "SUBSTITUICAO");
+    setReplacedKinds(Object.fromEntries(Object.entries(d.replaced_kinds ?? {}).map(([c, k]) => [c, k === "CANCELAMENTO" ? "CANCELAMENTO" : "SUBSTITUICAO"])) as Record<string, "SUBSTITUICAO"|"CANCELAMENTO">);
     setOverlapPlans(d.overlap_plans ?? {});
     setOverlapReview(d.overlap_review && Array.isArray(d.overlap_review.items) ? d.overlap_review as unknown as NonNullable<typeof overlapReview> : null);
     setStage(premiumSteps[restoredStep]?.stage ?? (d.stage >= 0 && d.stage <= 4 ? d.stage : 0));
@@ -2069,7 +2090,7 @@ export function PecasTecnicasWorkspace({
     municipalities: sigefMunicipalities, situation: sigefSituation,
     cns: sigefCns, registration: sigefRegistration,
     area_nature:areaNature, sncr, stage, premium_step:premiumStep, step_order:3,
-    replaced_parcels: replacedParcelsText, replaced_justification: replacedJustification, replaced_kind: replacedKind,
+    replaced_parcels: replacedParcelsText, replaced_justification: replacedJustification, replaced_kind: replacedKind, replaced_kinds: replacedKinds,
     ...(Object.keys(overlapPlans).length ? { overlap_plans: overlapPlans } : {}),
     ...(overlapReview ? { overlap_review: overlapReview as unknown as NonNullable<TopconDraft["overlap_review"]> } : {}),
     construction: {
@@ -2385,6 +2406,7 @@ export function PecasTecnicasWorkspace({
           replaced_parcel_ids: overlapReview.replaced,
           replaced_justification: overlapReview.justification,
           replaced_kind: overlapReview.kind,
+          replaced_kinds: overlapReview.kinds ?? {},
           sigef_unverified_justification: sigefBrasilUnverified ? sigefUnverifiedJustification.trim() : "",
         }),
       }, "Gerando a ODS revisada");
@@ -2420,6 +2442,7 @@ export function PecasTecnicasWorkspace({
           replaced_parcel_ids: replaced,
           replaced_justification: justification,
           replaced_kind: replacedKind,
+          replaced_kinds: effectiveKinds(replaced),
           parcels: current.map(({number,name,vertices})=>{
             const ring=vertices.map(v=>[v.longitude,v.latitude]);
             return {number,name,geometry:{type:"Polygon",coordinates:[[...ring,ring[0]]]},
@@ -2430,7 +2453,7 @@ export function PecasTecnicasWorkspace({
       }, "Analisando sobreposições");
       const payload = await response.json().catch(() => null);
       if (!response.ok) throw new Error(typeof payload?.detail === "string" ? payload.detail : "A análise de sobreposição não foi concluída.");
-      setOverlapReview({...payload, signature, replaced, justification, kind: replacedKind, analyzed_at: new Date().toISOString()}); setSketchItem(-1);
+      setOverlapReview({...payload, signature, replaced, justification, kind: replacedKind, kinds: effectiveKinds(replaced), analyzed_at: new Date().toISOString()}); setSketchItem(-1);
     } catch (error) {
       setOverlapError(error instanceof Error ? error.message : "Falha na análise de sobreposição.");
     } finally {
@@ -3827,7 +3850,17 @@ export function PecasTecnicasWorkspace({
                   </select>
                   <input value={replacedParcelsText} onChange={e=>setReplacedParcelsText(e.target.value)}
                     placeholder="Código da parcela SIGEF (não o nome da área); separe vários por vírgula" />
-                  {replacedParcelsText.trim()&&<textarea value={replacedJustification} onChange={e=>setReplacedJustification(e.target.value)}
+                  {replacedParcelIds().length>0&&<ul style={{margin:0,paddingLeft:0,listStyle:"none",display:"grid",gap:4}}>
+                    {replacedParcelIds().map(code=><li key={code} style={{display:"flex",gap:6,alignItems:"center",flexWrap:"wrap"}}>
+                      <code style={{fontSize:12}}>{code}</code>
+                      <select value={replacedKinds[code]??replacedKind} onChange={e=>setReplacedKinds(k=>({...k,[code]:e.target.value as "SUBSTITUICAO"|"CANCELAMENTO"}))}>
+                        <option value="SUBSTITUICAO">Substituída por esta peça</option>
+                        <option value="CANCELAMENTO">Pedido de cancelamento</option>
+                      </select>
+                      <button type="button" className="pecas-secondary" style={{padding:"2px 8px"}} onClick={()=>unmarkParcel(code)}>Tirar</button>
+                    </li>)}
+                  </ul>}
+                  {replacedParcelsText.trim()&&<textarea ref={justificationRef} value={replacedJustification} onChange={e=>setReplacedJustification(e.target.value)}
                     rows={2} placeholder={replacedKind==="CANCELAMENTO"
                       ? "Justificativa (obrigatória): por que a parcela informada foi inserida irregularmente"
                       : "Justificativa (obrigatória): por que esta peça substitui a parcela informada"} />}
@@ -3853,6 +3886,14 @@ export function PecasTecnicasWorkspace({
                         {i.extent&&<strong style={{marginRight:6,padding:"0 6px",borderRadius:6,background:i.extent==="PEQUENA"?"#fdf0d5":"#f6dcd6",color:"#5a3b00"}}>
                           {({QUASE_TOTAL:"Quase total",GRANDE:"Grande parte",PEQUENA:"Pequena parte"} as Record<string,string>)[i.extent]}</strong>}
                         {i.message}
+                        {i.severity==="BLOQUEIA"&&i.category==="SIGEF_CERTIFIED"&&i.feature?.parcel_code&&(()=>{const code=i.feature.parcel_code!;
+                          const marked=replacedParcelIds().some(c=>c.toLowerCase()===code.toLowerCase());
+                          return <span style={{display:"block",marginTop:4,color:"#333"}}>
+                            <small>Código da parcela SIGEF: <code>{code}</code></small>
+                            {marked?<small style={{marginLeft:8,color:"#0b5cad"}}>Marcada ({(replacedKinds[code]??replacedKind)==="CANCELAMENTO"?"pedido de cancelamento":"substituída"}): escreva a justificativa e analise de novo.</small>
+                            :<><button type="button" className="pecas-secondary" style={{marginLeft:8,padding:"2px 8px"}} onClick={()=>markParcel(code,"CANCELAMENTO")}>Marcar como pedido de cancelamento</button>
+                              <button type="button" className="pecas-secondary" style={{marginLeft:6,padding:"2px 8px"}} onClick={()=>markParcel(code,"SUBSTITUICAO")}>Marcar como substituída por esta peça</button></>}
+                          </span>;})()}
                         {i.source&&<small style={{color:"#666"}}> · {i.source}{i.reference_date?` (${i.reference_date})`:""}</small>}
                         {i.overlap_geometry&&<button type="button" className="pecas-secondary" style={{marginLeft:8,padding:"2px 8px"}}
                           onClick={()=>setSketchItem(sketchItem===idx?-1:idx)}>{sketchItem===idx?"Fechar desenho":"Ver no desenho"}</button>}
@@ -3874,7 +3915,7 @@ export function PecasTecnicasWorkspace({
                           ]}
                           simulationBody={()=>({identification:makeSigefIdentity(),parcels:parcelsForOds(),piece_id:loadedPieceId||undefined,neighbors:[],
                             uf:municipalityUF.toLowerCase(),replaced_parcel_ids:overlapReview.replaced,replaced_justification:overlapReview.justification,
-                            replaced_kind:overlapReview.kind,sigef_unverified_justification:sigefUnverifiedJustification.trim()})}/></SketchBoundary>}
+                            replaced_kind:overlapReview.kind,replaced_kinds:overlapReview.kinds??{},sigef_unverified_justification:sigefUnverifiedJustification.trim()})}/></SketchBoundary>}
                       </li>;})}</ul>
                     </details>;
                   })}

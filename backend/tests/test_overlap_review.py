@@ -288,6 +288,25 @@ class OverlapReviewTests(unittest.TestCase):
         self.assertIn("cancelamento", item["message"])
         self.assertEqual(item["extent"], "QUASE_TOTAL")
 
+    def test_blocking_item_carries_parcel_code_and_kinds_per_code(self):
+        # Caso Shinzo: duas parcelas em sobreposição, uma a cancelar (em titulação) e outra substituída.
+        cancel = Feature("f1", "AGROPECUARIA N SRA DE FATIMA - PARTE 1", box(-51.01, -0.01, -50.99, 0.01),
+                         {"natureza": "Particular", "status": "TITULACAO", "parcela_codigo": "0eaa6a71-25b4"})
+        swap = Feature("f2", "OUTRA", box(-51.01, -0.01, -50.99, 0.01),
+                       {"status": "CERTIFICADA", "parcela_codigo": "bbb-222"})
+        bases = full_bases(layer("SIGEF_CERTIFIED", cancel, swap), layer("GLEBA", gleba_covering()))
+        blocked = review_overlaps([parcel()], bases)
+        self.assertTrue(blocked["blocks_final_ods"])
+        codes = sorted(i["feature"].get("parcel_code") for i in blocked["items"] if i["severity"] == BLOCKS)
+        self.assertEqual(codes, ["0eaa6a71-25b4", "bbb-222"])
+        result = review_overlaps([parcel()], bases, replaced_parcel_ids=["0EAA6A71-25B4", "bbb-222"],
+                                 replacement_note={"kind": "SUBSTITUICAO", "justification": "x" * 20,
+                                                   "kinds": {"0EAA6A71-25B4": "CANCELAMENTO", "bbb-222": "SUBSTITUICAO"}})
+        self.assertFalse(result["blocks_final_ods"])
+        cats = {i["feature"]["parcel_code"]: i["category"] for i in result["items"]
+                if i["category"] in ("PARCELA_CANCELAMENTO", "PARCELA_SUBSTITUIDA")}
+        self.assertEqual(cats, {"0eaa6a71-25b4": "PARCELA_CANCELAMENTO", "bbb-222": "PARCELA_SUBSTITUIDA"})
+
     def test_overlap_extent_classes_and_geometry(self):
         from app.services.overlap_review import overlap_extent
         self.assertEqual([overlap_extent(v) for v in (99.7, 50, 10, 9.9, 0.19)],

@@ -255,8 +255,17 @@ class Layer:
         return self.status in ("CONSULTADO", "TRUNCADO", "DESATUALIZADO")
 
 
+def _parcel_code(feature) -> str:
+    lowered = {str(k).lower(): v for k, v in (feature.properties or {}).items()}
+    return next((str(lowered[k]).strip() for k in PARCEL_CODE_KEYS if lowered.get(k) not in (None, "")), "")
+
+
 def _feature_ref(feature: Feature) -> dict:
-    return {"id": feature.id, "name": feature.name}
+    ref = {"id": feature.id, "name": feature.name}
+    code = _parcel_code(feature)
+    if code:
+        ref["parcel_code"] = code
+    return ref
 
 
 def overlap_extent(percent_of_parcel: float) -> str:
@@ -456,7 +465,9 @@ def review_overlaps(parcels: list[dict], layers: Iterable[Layer], *,
                 overlap = area_m2(intersection)
                 if role == "SIGEF_CERTIFIED" and overlap > MIN_OVERLAP_M2 and _is_replaced(feature, replaced):
                     pct = 100 * overlap / parcel_area if parcel_area else 0.0
-                    cancel = (replacement_note or {}).get("kind") == "CANCELAMENTO"
+                    note = replacement_note or {}
+                    kinds = {_plain(k): v for k, v in (note.get("kinds") or {}).items()}
+                    cancel = kinds.get(_plain(_parcel_code(feature)), note.get("kind")) == "CANCELAMENTO"
                     items.append(_item(INFO, "PARCELA_CANCELAMENTO" if cancel else "PARCELA_SUBSTITUIDA",
                                        f"Parcela {number} sobrepõe a parcela SIGEF {feature.name or feature.id} "
                                        f"em {_fmt_area(overlap)} ({_br(pct, 2)}% da parcela, {EXTENT_LABEL[overlap_extent(pct)]}), "

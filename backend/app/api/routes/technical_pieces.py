@@ -315,9 +315,12 @@ class OverlapReviewInput(BaseModel):
     # SUBSTITUICAO (retificação/reenvio desta parcela) ou CANCELAMENTO (pedido de cancelamento
     # de parcela inserida irregularmente). Nos dois casos a sobreposição com elas não impede a ODS.
     replaced_kind: Literal["SUBSTITUICAO", "CANCELAMENTO"] = "SUBSTITUICAO"
+    # Tipo por código quando há várias parcelas (uma cancelada, outra substituída).
+    replaced_kinds: dict[str, Literal["SUBSTITUICAO", "CANCELAMENTO"]] = Field(default_factory=dict, max_length=20)
 
 
-def _replacement_note(ids: list[str], justification: str, user, kind: str = "SUBSTITUICAO") -> dict | None:
+def _replacement_note(ids: list[str], justification: str, user, kind: str = "SUBSTITUICAO",
+                      kinds: dict[str, str] | None = None) -> dict | None:
     """Parcela substituída exige justificativa; fica registrada com usuário e data."""
     if not [i for i in ids if str(i).strip()]:
         return None
@@ -327,7 +330,11 @@ def _replacement_note(ids: list[str], justification: str, user, kind: str = "SUB
                             if kind == "CANCELAMENTO" else
                             "Informe a justificativa da parcela SIGEF substituída (retificação ou reenvio).")
     from datetime import datetime, timezone
-    return {"kind": kind, "codes": [str(i).strip() for i in ids if str(i).strip()], "justification": text,
+    codes = [str(i).strip() for i in ids if str(i).strip()]
+    per_code = {c: (kinds or {}).get(c, kind) for c in codes}
+    if per_code and all(v == "CANCELAMENTO" for v in per_code.values()):
+        kind = "CANCELAMENTO"
+    return {"kind": kind, "kinds": per_code, "codes": codes, "justification": text,
             "informed_by": getattr(user, "full_name", None) or getattr(user, "email", None),
             "informed_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
 
@@ -340,7 +347,8 @@ def overlap_review_route(
 ):
     """Sobreposição avançada: bloqueios da ODS final e avisos (gleba, SPU, áreas protegidas)."""
     from app.services.overlap_review import load_layers, review_overlaps
-    note = _replacement_note(payload.replaced_parcel_ids, payload.replaced_justification, user, payload.replaced_kind)
+    note = _replacement_note(payload.replaced_parcel_ids, payload.replaced_justification, user, payload.replaced_kind,
+                                payload.replaced_kinds)
     try:
         layers = load_layers(db, payload.parcels, uf=payload.uf, near_m=payload.near_m)
         # Severidades são regra do sistema (decisão do RT em 01/12/2026), não parâmetro da requisição.
@@ -400,6 +408,8 @@ class ReviewedSigefOdsInput(BaseModel):
     # SUBSTITUICAO (retificação/reenvio desta parcela) ou CANCELAMENTO (pedido de cancelamento
     # de parcela inserida irregularmente). Nos dois casos a sobreposição com elas não impede a ODS.
     replaced_kind: Literal["SUBSTITUICAO", "CANCELAMENTO"] = "SUBSTITUICAO"
+    # Tipo por código quando há várias parcelas (uma cancelada, outra substituída).
+    replaced_kinds: dict[str, Literal["SUBSTITUICAO", "CANCELAMENTO"]] = Field(default_factory=dict, max_length=20)
     # Justificativa do RT quando o SIGEF Brasil do INCRA não pôde ser consultado.
     sigef_unverified_justification: str = Field(default="", max_length=1000)
     identification: dict = Field(default_factory=dict)
@@ -518,7 +528,8 @@ def export_reviewed_sigef_ods(
     # Sobreposição avançada: o que BLOQUEIA impede a ODS final (gleba, SPU e
     # demais avisos não impedem). Base indisponível fica "não verificada".
     from app.services.overlap_review import final_ods_check
-    replacement = _replacement_note(payload.replaced_parcel_ids, payload.replaced_justification, user, payload.replaced_kind)
+    replacement = _replacement_note(payload.replaced_parcel_ids, payload.replaced_justification, user, payload.replaced_kind,
+                                payload.replaced_kinds)
     check = final_ods_check(db, payload.parcels, uf=payload.uf,
                             replaced_parcel_ids=payload.replaced_parcel_ids)
     blockers = check["blockers"]
