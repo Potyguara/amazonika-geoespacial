@@ -254,6 +254,7 @@ export type TopconDraft = {
   replaced_parcels?: string; replaced_justification?: string; replaced_kind?: string;
   // Última análise de sobreposição (vale enquanto a assinatura da geometria e as parcelas substituídas forem as mesmas).
   overlap_review?: Record<string, unknown> & { signature: string; analyzed_at?: string };
+  overlap_plans?: Record<string, Record<string, [number, number]>>;
   ps4_closure?: { start: string; confirmed: boolean; signature?: string };
   ps4_selected_scene?: string;
   construction_skipped?: boolean;
@@ -554,7 +555,7 @@ function OffsetSigmaHelper({ distance, onApply }: { distance: string; onApply: (
   </div>;
 }
 
-function OverlapCorrectionPanel({ item, vertices, onResult, simulationBody, manual = {}, onManualMode, onManualReset }: {
+function OverlapCorrectionPanel({ item, vertices, onResult, simulationBody, manual = {}, onManualMode, onManualReset, initialManual = false }: {
   item: { other_geometry?: GeoJsonArea | null; other_certified?: boolean; message?: string };
   vertices: Array<Record<string, unknown>>;
   onResult: (r: OverlapCorrection | null) => void;
@@ -562,11 +563,12 @@ function OverlapCorrectionPanel({ item, vertices, onResult, simulationBody, manu
   manual?: Record<string, [number, number]>;
   onManualMode?: (on: boolean) => boolean | void;
   onManualReset?: () => void;
+  initialManual?: boolean;
 }) {
   const [simBusy, setSimBusy] = useState(false);
   const [adoptedCodes, setAdoptedCodes] = useState<Record<string, string>>({});
   const [sim, setSim] = useState<{ ok: boolean; text: string } | null>(null);
-  const [option, setOption] = useState<"CERTIFICADOS" | "NAO_CERTIFICADOS" | "PROPRIOS" | "MANUAL">(item.other_certified ? "CERTIFICADOS" : "PROPRIOS");
+  const [option, setOption] = useState<"CERTIFICADOS" | "NAO_CERTIFICADOS" | "PROPRIOS" | "MANUAL">(initialManual ? "MANUAL" : item.other_certified ? "CERTIFICADOS" : "PROPRIOS");
   const [margin, setMargin] = useState("0,10");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -724,13 +726,16 @@ class SketchBoundary extends Component<{ children: ReactNode }, { error: string 
 }
 const fmtLen = (m: number) => m < 1 ? `${Math.round(m * 100)} cm` : `${m.toLocaleString("pt-BR")} m`;
 
-export function OverlapSketch({ item, parcels, odsVertices = [], simulationBody, imagery = [] }: {
+export function OverlapSketch({ item, parcels, odsVertices = [], simulationBody, imagery = [], plan, onPlan }: {
   item: { overlap_geometry?: GeoJsonArea | null; other_geometry?: GeoJsonArea | null; vertex_hints?: VertexHint[];
     overlap_m2?: number; extent?: string; other_certified?: boolean; message?: string };
   parcels: Array<Array<{ code: string; lon: number; lat: number }>>;
   odsVertices?: Array<Array<Record<string, unknown>>>;
   simulationBody?: () => Record<string, unknown>;
   imagery?: SketchImagery[];
+  // Ajuste confirmado salvo na peça (proposta de relocação; as coordenadas medidas não mudam).
+  plan?: Record<string, [number, number]>;
+  onPlan?: (p: Record<string, [number, number]>) => void;
 }) {
   const [whole, setWhole] = useState(false);
   // Janela do desenho em metros locais (centro e largura); null = enquadrar a sobreposição.
@@ -795,10 +800,14 @@ export function OverlapSketch({ item, parcels, odsVertices = [], simulationBody,
     return () => { el.removeEventListener("wheel", onWheel); ro?.disconnect(); };
   }, []);
   const [correction, setCorrection] = useState<OverlapCorrection | null>(null);
-  const [manualMode, setManualMode] = useState(false);
-  const [manual, setManualRaw] = useState<Record<string, [number, number]>>({});
+  const hasPlan = !!plan && Object.keys(plan).length > 0;
+  const [manualMode, setManualMode] = useState(hasPlan);
+  const [manual, setManualRaw] = useState<Record<string, [number, number]>>(plan ?? {});
   // Enviado ao servidor só quando o usuário confirma (todos, ou vértice a vértice).
-  const [confirmed, setConfirmed] = useState<Record<string, [number, number]>>({});
+  const [confirmed, setConfirmed] = useState<Record<string, [number, number]>>(plan ?? {});
+  const confirmedKey = JSON.stringify(confirmed);
+  useEffect(() => { onPlan?.(confirmed); // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [confirmedKey]);
   const history = useRef<Array<Record<string, [number, number]>>>([]);
   const setManual = (f: (old: Record<string, [number, number]>) => Record<string, [number, number]>) =>
     setManualRaw(old => { const next = f(old); if (next !== old) history.current = [...history.current.slice(-99), old]; return next; });
@@ -1130,7 +1139,7 @@ export function OverlapSketch({ item, parcels, odsVertices = [], simulationBody,
         const pending = JSON.stringify(manual) !== JSON.stringify(confirmed);
         if (!on && pending && !window.confirm("Há vértices mexidos que não foram confirmados. Sair do ajuste no desenho mesmo assim?")) return false;
         setManualMode(on); if (on) setWhole(false); return true; }}
-      onManualReset={() => { setManual(() => ({})); setConfirmed({}); }} />}
+      onManualReset={() => { setManual(() => ({})); setConfirmed({}); }} initialManual={hasPlan} />}
   </div>;
 }
 
@@ -1864,6 +1873,26 @@ export function PecasTecnicasWorkspace({
   // inserida irregularmente (a ODS sai qualquer que seja o tamanho da sobreposição com ela).
   const [replacedKind, setReplacedKind] = useState<"SUBSTITUICAO"|"CANCELAMENTO">("SUBSTITUICAO");
   const [sketchItem, setSketchItem] = useState(-1);
+  // Ajustes confirmados no desenho, por área sobreposta: proposta de relocação salva com a peça.
+  const [overlapPlans, setOverlapPlans] = useState<Record<string, Record<string, [number, number]>>>({});
+  const planKey = (i: { source?: string; parcel?: string; message: string }) => `${i.source ?? ""}|${i.parcel ?? i.message}`;
+  // Situação da proposta: área que sobraria com os marcos propostos e se a medição nova já os pôs no lugar.
+  const planStatus = (i: OverlapItem) => {
+    const plan = overlapPlans[planKey(i)]; if (!plan || !Object.keys(plan).length) return null;
+    let rings: Array<Array<{ code: string; lon: number; lat: number }>> = [];
+    try { rings = parcelsForOds().map(pc => pc.vertices.map(v => ({ code: String(v.sigef_vertex_code || ""), lon: Number(v.longitude), lat: Number(v.latitude) }))); } catch { return null; }
+    const ring = rings.reduce((best, r) => r.filter(v => plan[v.code]).length > best.filter(v => plan[v.code]).length ? r : best, rings[0] ?? []);
+    if (ring.length < 3) return null;
+    const lat0 = ring[0].lat, kx = 111320 * Math.cos(lat0 * Math.PI / 180), ky = 110540;
+    const m = (p: [number, number]): [number, number] => [p[0] * kx, p[1] * ky];
+    const proposed = ring.map(v => m(plan[v.code] ?? [v.lon, v.lat]));
+    const others = geoRings(i.other_geometry).map(r => r.map(p => m(p as [number, number])));
+    const area = others.reduce((a, r) => a + intersectionArea(proposed, r), 0);
+    const marks = Object.keys(plan).map(code => { const v = ring.find(x => x.code === code);
+      const d = v ? Math.hypot((v.lon - plan[code][0]) * kx, (v.lat - plan[code][1]) * ky) : null;
+      return { code, d, done: d !== null && d <= 0.1 }; });
+    return { area, marks };
+  };
   const replacedParcelIds = () => Array.from(new Set(replacedParcelsText.split(/[\s,;]+/).map(v=>v.trim()).filter(Boolean))).slice(0,20);
   const overlapReviewCurrent = () => !!overlapReview && overlapReview.signature===sigefSignature()
     && overlapReview.replaced.join("|")===replacedParcelIds().join("|")
@@ -1983,6 +2012,7 @@ export function PecasTecnicasWorkspace({
     const restoredStep = savedStep ?? (d.stage>0?[0,STEP_AREAS,7,8,9][d.stage]:(d.pb1_closure?.confirmed||d.ps4_closure?.confirmed)?STEP_BUILD:0);
     setReplacedParcelsText(d.replaced_parcels ?? ""); setReplacedJustification(d.replaced_justification ?? "");
     setReplacedKind(d.replaced_kind === "CANCELAMENTO" ? "CANCELAMENTO" : "SUBSTITUICAO");
+    setOverlapPlans(d.overlap_plans ?? {});
     setOverlapReview(d.overlap_review && Array.isArray(d.overlap_review.items) ? d.overlap_review as unknown as NonNullable<typeof overlapReview> : null);
     setStage(premiumSteps[restoredStep]?.stage ?? (d.stage >= 0 && d.stage <= 4 ? d.stage : 0));
     setPremiumStep(restoredStep);
@@ -2032,6 +2062,7 @@ export function PecasTecnicasWorkspace({
     cns: sigefCns, registration: sigefRegistration,
     area_nature:areaNature, sncr, stage, premium_step:premiumStep, step_order:3,
     replaced_parcels: replacedParcelsText, replaced_justification: replacedJustification, replaced_kind: replacedKind,
+    ...(Object.keys(overlapPlans).length ? { overlap_plans: overlapPlans } : {}),
     ...(overlapReview ? { overlap_review: overlapReview as unknown as NonNullable<TopconDraft["overlap_review"]> } : {}),
     construction: {
       method: constructionMethod, pa2_variant: pa2Variant, pa_lines: paLines, pa_chains: paChains,
@@ -3807,7 +3838,15 @@ export function PecasTecnicasWorkspace({
                         {i.source&&<small style={{color:"#666"}}> · {i.source}{i.reference_date?` (${i.reference_date})`:""}</small>}
                         {i.overlap_geometry&&<button type="button" className="pecas-secondary" style={{marginLeft:8,padding:"2px 8px"}}
                           onClick={()=>setSketchItem(sketchItem===idx?-1:idx)}>{sketchItem===idx?"Fechar desenho":"Ver no desenho"}</button>}
-                        {sketchItem===idx&&i.overlap_geometry&&<SketchBoundary><OverlapSketch item={i} parcels={(()=>{try{return parcelsForOds().map(pc=>pc.vertices.map(v=>({code:String(v.sigef_vertex_code||""),lon:Number(v.longitude),lat:Number(v.latitude)})));}catch{return [];}})()}
+                        {(overlapPlans[planKey(i)]&&Object.keys(overlapPlans[planKey(i)]).length>0)&&<small style={{display:"block",color:"#0b5cad"}}>
+                          {(()=>{const st=planStatus(i);if(!st)return null;const fmt=(x:number)=>x.toLocaleString("pt-BR",{maximumFractionDigits:2});
+                            return <>Medido: {fmt(i.overlap_m2??0)} m². Proposto (ajuste salvo): {fmt(st.area)} m²
+                              {st.marks.every(k=>k.done)?" · os marcos já foram medidos no lugar proposto: analise de novo.":
+                                ` · aguardando remedição de ${st.marks.filter(k=>!k.done).map(k=>k.code.replace(/^.*-([MPV]-)/,"$1")+(k.d!=null?` (a ${fmt(k.d)} m do proposto)`:"")).join(", ")}.`}
+                              {" "}A análise usa as coordenadas medidas; a ODS final libera quando a medição nova não sobrepuser.</>;})()}</small>}
+                        {sketchItem===idx&&i.overlap_geometry&&<SketchBoundary><OverlapSketch item={i} plan={overlapPlans[planKey(i)]}
+                          onPlan={p=>setOverlapPlans(old=>{const k=planKey(i);if(JSON.stringify(old[k]??{})===JSON.stringify(p))return old;
+                            const n={...old};if(Object.keys(p).length)n[k]=p;else delete n[k];return n;})} parcels={(()=>{try{return parcelsForOds().map(pc=>pc.vertices.map(v=>({code:String(v.sigef_vertex_code||""),lon:Number(v.longitude),lat:Number(v.latitude)})));}catch{return [];}})()}
                           odsVertices={(()=>{try{return parcelsForOds().map(pc=>pc.vertices.map(v=>({sigef_vertex_code:v.sigef_vertex_code,name:v.name,longitude:v.longitude,latitude:v.latitude,boundary_type:v.boundary_type,sigef_method:v.sigef_method,parcel_number:pc.number})));}catch{return [];}})()}
                           imagery={[
                             ...(/^CBERS4A_WPM_PCA_RGB321_2026(?:1016|0815|0715)_214_113$/.test(ps4SceneId)?[{id:"cbers",label:"CBERS-4A WPM "+ps4SceneId.split("_")[4],url:getApiUrl()+"/inpe-cbers/tiles/"+ps4SceneId+"/{z}/{x}/{y}.png",maxZoom:18}]:[]),
