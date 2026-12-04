@@ -200,12 +200,30 @@ limpar
 docker network create --internal "$NET" >/dev/null
 docker run -d --name "$TDB" --network "$NET" --memory 1536m --cpus 0.75 \
   -e POSTGRES_USER=teste -e POSTGRES_PASSWORD=teste -e POSTGRES_DB=teste postgis/postgis:16-3.4 >/dev/null
-for i in $(seq 1 60); do docker exec "$TDB" pg_isready -U teste -d teste >/dev/null 2>&1 && break; sleep 2; done
-sleep 3
+# A imagem postgis reinicia o servidor depois dos scripts de inicialização: só segue quando
+# a extensão postgis existe e o banco responde duas vezes seguidas.
+PRONTO=0
+for i in $(seq 1 90); do
+  if docker exec "$TDB" psql -U teste -d teste -Atc "select 1 from pg_extension where extname='postgis'" 2>/dev/null | grep -q 1; then
+    sleep 5
+    if docker exec "$TDB" pg_isready -U teste -d teste >/dev/null 2>&1; then PRONTO=1; break; fi
+  fi
+  sleep 2
+done
+[ $PRONTO = 1 ] || { echo "ERRO: o banco temporário não ficou pronto; nada foi testado."; exit 1; }
 echo "   copiando (pg_dump só lê a produção)..."
 docker exec "$DB_CT" sh -c 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fp --no-owner --no-acl' \
   | nice -n 15 docker exec -i "$TDB" psql -q -U teste -d teste -v ON_ERROR_STOP=0 > "$WORK/restore.log" 2>&1 || true
 echo "   erros na restauração: $(grep -c ERROR "$WORK/restore.log" || true)"
+grep -q "terminating connection" "$WORK/restore.log" && { echo "ERRO: a cópia foi interrompida; teste inválido."; exit 1; }
+CONTA="select (select count(*) from information_schema.tables where table_schema='public')||' '||(select count(*) from users)"
+P_CNT=$(docker exec "$DB_CT" sh -c "psql -U \"\$POSTGRES_USER\" -d \"\$POSTGRES_DB\" -Atc \"$CONTA\"")
+C_CNT=$(docker exec "$TDB" psql -U teste -d teste -Atc "$CONTA" 2>/dev/null || echo "0 0")
+echo "   tabelas/usuários: produção $P_CNT · cópia $C_CNT"
+read -r PT PU <<<"$P_CNT"; read -r CT CU <<<"$C_CNT"
+if [ "${CT:-0}" -lt "${PT:-1}" ] || [ "${CU:-0}" -lt "${PU:-1}" ] || [ "${CU:-0}" -eq 0 ]; then
+  echo "ERRO: a cópia do banco está incompleta; teste inválido. A produção não foi alterada."; exit 1
+fi
 { grep ERROR "$WORK/restore.log" | grep -v 'already exists' | head -5 | sed 's/^/   /'; } || true
 TURL=postgresql+psycopg://teste:teste@$TDB:5432/teste
 CHK=(docker run --rm --network "$NET" -e DATABASE_URL="$TURL" -e PYTHONPATH=/app
