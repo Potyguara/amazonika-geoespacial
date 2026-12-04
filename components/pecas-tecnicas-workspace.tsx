@@ -441,8 +441,8 @@ type Props = {
 const premiumSteps = [
   { title: "Importação GNSS", detail: "Pontos e precisões TOPCON", stage: 0, target: "geo96-import" },
   { title: "Vértices do divisor", detail: "Seleção e ordenamento", stage: 0, target: "geo96-vertices" },
+  { title: "Conversão altimétrica", detail: "Fator IBGE dos marcos e pontos medidos", stage: 0, target: "geo96-altimetry" },
   { title: "Construção de vértices", detail: "PA1/PA2, PB1 ou PS4 (se precisar)", stage: 0, target: "geo96-ps4" },
-  { title: "Conversão altimétrica", detail: "Fator IBGE de todos os vértices", stage: 0, target: "geo96-altimetry" },
   { title: "Áreas e vértices", detail: "Parcela M–V consolidada", stage: 1, target: "" },
   { title: "Identificação jurídica", detail: "Titular, matrícula e situação", stage: 4, target: "geo97-legal" },
   { title: "Sobreposições SIGEF", detail: "SIGEF Mensais e Brasil", stage: 0, target: "geo97-overlaps" },
@@ -454,8 +454,10 @@ const premiumSteps = [
 
 // Índices das etapas (Áreas e vértices e Identificação vêm antes das Sobreposições:
 // a ODS simulada precisa de método, tipo de limite, confrontantes e titular preenchidos).
-// step_order 3: Construção (2) antes da Conversão altimétrica (3): os V construídos também precisam do fator do IBGE.
-const STEP_BUILD = 2, STEP_ALT = 3, STEP_AREAS = 4, STEP_LEGAL = 5, STEP_OVERLAPS = 6;
+// step_order 4 (Plinio, 04/12/2026): Conversão altimétrica (2) antes da Construção (3), porque PA1/PA2
+// precisam das altitudes dos marcos. Os V construídos depois também precisam do fator do IBGE:
+// as etapas seguintes ficam bloqueadas até eles terem altitude (volta-se à Conversão para incluí-los).
+const STEP_ALT = 2, STEP_BUILD = 3, STEP_AREAS = 4, STEP_LEGAL = 5, STEP_OVERLAPS = 6;
 
 const IBGE_HGEOHNOR_URL = "https://www.ibge.gov.br/geociencias/informacoes-sobre-posicionamento-geodesico/servicos-para-posicionamento-geodesico/31283-hgeohnor2020-modeloconversaoaltitudesgeometricasgnss-datumverticalsgb.html";
 
@@ -2033,10 +2035,10 @@ export function PecasTecnicasWorkspace({
     setSigefRegistration(d.registration);
     setAreaNature(d.area_nature??"");setSncr(d.sncr??"");
     // step_order 2: Áreas (4) e Identificação (5) antes das Sobreposições (6). Rascunhos antigos: 4→6, 5→4, 6→5.
-    // step_order 3: Construção (2) e Altimetria (3) trocaram de lugar.
+    // step_order 3: Construção (2) e Altimetria (3) trocaram de lugar; step_order 4 voltou Altimetria para 2.
     const v2 = d.premium_step == null ? null
       : (d.step_order ?? 1) >= 2 ? d.premium_step : ({4: STEP_OVERLAPS, 5: STEP_AREAS, 6: STEP_LEGAL} as Record<number, number>)[d.premium_step] ?? d.premium_step;
-    const savedStep = v2 == null ? null : (d.step_order ?? 1) >= 3 ? v2 : v2 === 2 ? STEP_ALT : v2 === 3 ? STEP_BUILD : v2;
+    const savedStep = v2 == null ? null : (d.step_order ?? 1) !== 3 ? v2 : v2 === 2 ? STEP_BUILD : v2 === 3 ? STEP_ALT : v2;
     const restoredStep = savedStep ?? (d.stage>0?[0,STEP_AREAS,7,8,9][d.stage]:(d.pb1_closure?.confirmed||d.ps4_closure?.confirmed)?STEP_BUILD:0);
     setReplacedParcelsText(d.replaced_parcels ?? ""); setReplacedJustification(d.replaced_justification ?? "");
     setReplacedKind(d.replaced_kind === "CANCELAMENTO" ? "CANCELAMENTO" : "SUBSTITUICAO");
@@ -2089,7 +2091,7 @@ export function PecasTecnicasWorkspace({
     vertical_calculated: verticalCalculated,
     municipalities: sigefMunicipalities, situation: sigefSituation,
     cns: sigefCns, registration: sigefRegistration,
-    area_nature:areaNature, sncr, stage, premium_step:premiumStep, step_order:3,
+    area_nature:areaNature, sncr, stage, premium_step:premiumStep, step_order:4,
     replaced_parcels: replacedParcelsText, replaced_justification: replacedJustification, replaced_kind: replacedKind, replaced_kinds: replacedKinds,
     ...(Object.keys(overlapPlans).length ? { overlap_plans: overlapPlans } : {}),
     ...(overlapReview ? { overlap_review: overlapReview as unknown as NonNullable<TopconDraft["overlap_review"]> } : {}),
@@ -2233,7 +2235,7 @@ export function PecasTecnicasWorkspace({
           confrontant_cns:p.confrontant_cns??"",confrontant_registration:p.confrontant_registration??""};
       });
       setTopconBoundary(merged);onAdoptTopconParcels(groupTopconParcels(merged,data.title));
-      await onSavePiece(editableMemorial.trim(),{...draftForSave(),boundary:merged,stage:1,premium_step:STEP_AREAS,step_order:3});
+      await onSavePiece(editableMemorial.trim(),{...draftForSave(),boundary:merged,stage:1,premium_step:STEP_AREAS,step_order:4});
       setPa2Mode(false);setStage(1);setPremiumStep(STEP_AREAS);
       setSavedPieceNotice("Vértices PS1 calculados e incorporados. Confira a parcela.");
     }catch(e){setPs1Notice(e instanceof Error?e.message:"Falha na conclusão PS1.");}
@@ -3395,7 +3397,7 @@ export function PecasTecnicasWorkspace({
           const northern=vertices.reduce((best,v,i)=>Number(v.latitude)>Number(vertices[best].latitude)||(Number(v.latitude)===Number(vertices[best].latitude)&&Number(v.longitude)<Number(vertices[best].longitude))?i:best,0);
           return [...vertices.slice(northern),...vertices.slice(0,northern)];
         })()}]);
-      await onSavePiece("",{...draftForSave(),pb1_closure:{start:pb1Start,confirmed:true,signature:pb1Signature},stage:0,premium_step:STEP_BUILD,step_order:3});
+      await onSavePiece("",{...draftForSave(),pb1_closure:{start:pb1Start,confirmed:true,signature:pb1Signature},stage:0,premium_step:STEP_BUILD,step_order:4});
       if(finish){setPb1ConfirmedSignature(pb1Signature);setPb1ClosureConfirmed(true);}
       onDataChange("plantHeading","PLANTA PRELIMINAR PB1 — NÃO CERTIFICADA");
       onDataChange("memorialHeading","MEMORIAL PRELIMINAR PB1 — NÃO CERTIFICADO");
@@ -3712,6 +3714,7 @@ export function PecasTecnicasWorkspace({
   const altitudeNeeded = () => topconBoundary.filter((point) => topconPreview?.points.some((o) => o.name === point.name)
     || (Boolean(point.derived_calculation) && !["PS4", "PB1", "PS1"].includes(point.sigef_method)
         && Number.isFinite(point.ellipsoidal_height_m as number)));
+  const altitudeAllDone = () => altitudeNeeded().every((p) => verticalCalculated?.some((r) => r.name === p.name));
   function geometryCurrent(): boolean {
     if (!selectedIds.length) return false;
     if (pb1Ready || ps4Ready) return true;
@@ -3727,7 +3730,7 @@ export function PecasTecnicasWorkspace({
       case 1: return topconBoundary.length >= 3;
       case STEP_BUILD: return constructionSkipped || pb1Ready || ps4Ready
         || (topconBoundary.some((p) => Boolean(p.derived_calculation)) && paChains.every((c) => !c.error));
-      case STEP_ALT: { const need = altitudeNeeded();
+      case STEP_ALT: { const need = altitudeNeeded().filter((p) => !p.derived_calculation);
         return need.length > 0 && Boolean(verticalCalculated) && need.every((p) => verticalCalculated!.some((r) => r.name === p.name)); }
       case STEP_AREAS: return geometryCurrent();
       case STEP_OVERLAPS: return Boolean(overlapReview && overlapReviewCurrent() && !overlapReview.blocks_final_ods);
@@ -3742,6 +3745,8 @@ export function PecasTecnicasWorkspace({
         ? "há paralela a recalcular (marco remedido ou dado alterado)."
         : "calcule e insira os vértices construídos, ou indique que o perímetro não precisa deles.";
       case STEP_ALT: { const miss = altitudeNeeded().filter((p) => !verticalCalculated?.some((r) => r.name === p.name));
+        if (miss.length && miss.every((p) => p.derived_calculation))
+          return `os vértices construídos (${miss.slice(0, 4).map((p) => p.sigef_vertex_code || p.name).join(", ")}${miss.length > 4 ? "…" : ""}) precisam do fator do IBGE: volte à Conversão altimétrica, exporte, rode no IBGE, importe e calcule.`;
         return miss.length ? `faltam as altitudes de ${miss.length} vértice(s) (${miss.slice(0, 4).map((p) => p.sigef_vertex_code || p.name).join(", ")}${miss.length > 4 ? "…" : ""}): exporte, rode no IBGE, importe e calcule.`
           : "calcule as altitudes normais."; }
       case STEP_AREAS: return "a parcela é de antes da última alteração: confira áreas e vértices.";
@@ -3753,9 +3758,11 @@ export function PecasTecnicasWorkspace({
   }
   /** Primeira etapa anterior a `index` que impede a entrada; null se pode entrar. */
   function stepBlocker(index: number): number | null {
-    const required = [0, 1, STEP_BUILD, STEP_ALT].filter((k) => k < index);
+    const required = [0, 1, STEP_ALT, STEP_BUILD].filter((k) => k < index);
     if (index === 9) required.push(STEP_OVERLAPS);
     for (const k of required) if (!stepDone(k)) return k;
+    // Vértices construídos também precisam da altitude do IBGE antes de Áreas em diante.
+    if (index > STEP_BUILD && !altitudeAllDone()) return STEP_ALT;
     return null;
   }
   const verifiedProgress = [
