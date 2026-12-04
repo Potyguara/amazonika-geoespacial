@@ -406,6 +406,7 @@ type Props = {
     number: string; name: string; vertices: TopconBoundaryPoint[];
   }>) => void;
   onResetTopconWork?: () => void;
+  onRemovePolygon?: (id: string) => void;
   memorialText: string;
   memorialLoading: boolean;
   externalError?: string | null;
@@ -1155,7 +1156,7 @@ export function OverlapSketch({ item, parcels, odsVertices = [], simulationBody,
 
 export function PecasTecnicasWorkspace({
   open, onClose, data, onDataChange, onLegalMetadataChange, polygons, importedMetadata, selectedIds, rasterKey, onSelect,
-  onRenamePolygon, onRenameVertex, onConfrontant, onAdoptTopconParcels, onResetTopconWork, memorialText,
+  onRenamePolygon, onRenameVertex, onConfrontant, onAdoptTopconParcels, onResetTopconWork, onRemovePolygon, memorialText,
   memorialLoading, externalError, onGenerateMemorial, onBuildPdf, onDownloadDocx,
   onExportPolygon, onDownloadSigef, sigefAvailable,
   rtProfile, rtLoading, rtError, onRtChange, onRtReload,
@@ -5011,6 +5012,9 @@ export function PecasTecnicasWorkspace({
                   <input aria-label="Denominação da área" value={polygon.name}
                     onChange={(e) => onRenamePolygon(polygon.id, e.target.value)} />
                   <span>{polygon.areaHa.toLocaleString("pt-BR", { maximumFractionDigits: 4 })} ha · {polygon.perimeterM.toLocaleString("pt-BR", { maximumFractionDigits: 2 })} m</span>
+                  {!selectedIds.includes(polygon.id) && onRemovePolygon && <button type="button" className="pecas-secondary"
+                    title="Tira esta área do mapa e da peça (a parcela marcada não muda)"
+                    onClick={() => onRemovePolygon(polygon.id)}>Remover</button>}
                 </div>
                 {selectedIds.includes(polygon.id) && polygon.id.startsWith("TOPCON-PARCEL-") && topconBoundary.length >= 3 && (
                   <div style={{display:"grid",gap:8}}>

@@ -1055,11 +1055,11 @@ export function GeoMap({ onGeometryChange, layers, incraUf, resetNonce = 0, hide
     }
     // Evita acumular a antiga parcela TOPCON sobre o traçado M–V revisado.
     // Apenas geometrias de trabalho TOPCON são substituídas, nunca camadas SIGEF oficiais.
-    const incomingNumbers = new Set(parcels.map(p => p.number));
+    // A sequência atual gera TODAS as parcelas da peça: qualquer parcela TOPCON antiga
+    // (outro número, relatório anterior, id legado) sai, para não aparecerem duas áreas.
     for (const existing of polygonFeatures()) {
       const id = String(existing.get("workPolygonId") ?? "");
-      const match = /^TOPCON-(?:\d+|PARCEL)-(.+)$/.exec(id);
-      if (match && incomingNumbers.has(match[1])) sourceRef.current.removeFeature(existing);
+      if (/^TOPCON-/.test(id)) sourceRef.current.removeFeature(existing);
     }
     sourceRef.current.addFeatures(candidates);
     setMemorialText("");
@@ -3998,6 +3998,10 @@ export function GeoMap({ onGeometryChange, layers, incraUf, resetNonce = 0, hide
         onRenamePolygon={setPolygonName}
         onAdoptTopconParcels={adoptTopconParcels}
         onResetTopconWork={resetTopconWork}
+        onRemovePolygon={(id) => {
+          removePolygon(id); syncPolygonRegistry();
+          setSelectedPolygonIds((old) => old.filter((item) => item !== id));
+        }}
         onRenameVertex={renameVertex}
         onConfrontant={(id, index, value) => updateParcelVertexData(id, index, "confrontants", value)}
         memorialText={memorialText}
