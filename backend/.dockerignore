@@ -1,0 +1,8 @@
+# A imagem de produção leva só o código da API: sem testes nem dados locais.
+tests
+test_*.py
+storage
+__pycache__
+*.pyc
+.env
+.env.*
