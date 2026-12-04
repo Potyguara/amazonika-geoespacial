@@ -560,7 +560,7 @@ function OverlapCorrectionPanel({ item, vertices, onResult, simulationBody, manu
   onResult: (r: OverlapCorrection | null) => void;
   simulationBody?: () => Record<string, unknown>;
   manual?: Record<string, [number, number]>;
-  onManualMode?: (on: boolean) => void;
+  onManualMode?: (on: boolean) => boolean | void;
   onManualReset?: () => void;
 }) {
   const [simBusy, setSimBusy] = useState(false);
@@ -574,7 +574,7 @@ function OverlapCorrectionPanel({ item, vertices, onResult, simulationBody, manu
   const isManual = option === "MANUAL";
   const adopt = option === "CERTIFICADOS" || option === "NAO_CERTIFICADOS";
   const manualKey = JSON.stringify(manual);
-  // Ajuste no desenho: reavalia no servidor a cada vértice solto (área sobreposta, deslocamento, azimute).
+  // Ajuste no desenho: o servidor só avalia o que o usuário confirmou (todos ou vértice a vértice).
   useEffect(() => {
     if (!isManual) return;
     if (!Object.keys(manual).length) { setResult(null); onResult(null); return; }
@@ -646,8 +646,9 @@ function OverlapCorrectionPanel({ item, vertices, onResult, simulationBody, manu
     <small>O sistema afasta os vértices desta parcela que entram na outra área e mostra as coordenadas finais, para relocar os marcos em campo. A peça não é alterada.</small>
     <div style={{ display: "flex", flexWrap: "wrap", gap: 12, alignItems: "end" }}>
       <label style={{ display: "grid", gap: 4 }}>Como corrigir
-        <select value={option} onChange={e => { const v = e.target.value as typeof option; setOption(v); setResult(null); onResult(null);
-          onManualMode?.(v === "MANUAL"); }}>
+        <select value={option} onChange={e => { const v = e.target.value as typeof option;
+          if (onManualMode?.(v === "MANUAL") === false) return;
+          setOption(v); setResult(null); onResult(null); }}>
           <option value="CERTIFICADOS" disabled={!item.other_certified}>Usar vértices certificados{item.other_certified ? "" : " (a outra parcela não é certificada)"}</option>
           <option value="NAO_CERTIFICADOS" disabled={Boolean(item.other_certified)}>Usar vértices não certificados{item.other_certified ? " (a outra parcela é certificada)" : ""}</option>
           <option value="PROPRIOS">Utilizar vértices próprios</option>
@@ -662,7 +663,7 @@ function OverlapCorrectionPanel({ item, vertices, onResult, simulationBody, manu
       {isManual && busy && <small>Calculando…</small>}
     </div>
     <small>{isManual
-      ? "Arraste no desenho acima os vértices M e P (os V construídos ficam travados: mude os pontos de apoio). A cada vértice solto, o servidor recalcula a área sobreposta, o deslocamento e o azimute. As coordenadas são proposta: a peça não muda e a ODS final continua bloqueada até você medir os marcos no local e importar o relatório."
+      ? "Arraste no desenho acima os vértices M e P (os V construídos ficam travados: mude os pontos de apoio). Enquanto você arrasta, a conta é só uma prévia local; nada é enviado. Use “Aplicar este vértice” ou, no fim, “Confirmar ajuste”: aí o servidor confere a área sobreposta, o deslocamento e o azimute. As coordenadas são proposta: a peça não muda e a ODS final continua bloqueada até você medir os marcos no local e importar o relatório."
       : option === "PROPRIOS"
       ? "Vértices próprios: os seus marcos saem da outra área (até a divisa dela, mais o afastamento de segurança). Se a divisa vizinha entrar entre dois marcos, o lado inteiro recua paralelo até não sobrar sobreposição. Nenhum vértice da vizinha é adotado."
       : item.other_certified
@@ -795,7 +796,12 @@ export function OverlapSketch({ item, parcels, odsVertices = [], simulationBody,
   }, []);
   const [correction, setCorrection] = useState<OverlapCorrection | null>(null);
   const [manualMode, setManualMode] = useState(false);
-  const [manual, setManual] = useState<Record<string, [number, number]>>({});
+  const [manual, setManualRaw] = useState<Record<string, [number, number]>>({});
+  // Enviado ao servidor só quando o usuário confirma (todos, ou vértice a vértice).
+  const [confirmed, setConfirmed] = useState<Record<string, [number, number]>>({});
+  const history = useRef<Array<Record<string, [number, number]>>>([]);
+  const setManual = (f: (old: Record<string, [number, number]>) => Record<string, [number, number]>) =>
+    setManualRaw(old => { const next = f(old); if (next !== old) history.current = [...history.current.slice(-99), old]; return next; });
   // Arrasto: vértice (posição nova) ou lado (recuo paralelo, pontas deslizando nos lados vizinhos).
   const [drag, setDrag] = useState<{ kind: "v"; code: string; lon: number; lat: number; snap?: string }
     | { kind: "s"; i: number; start: [number, number]; cur: [number, number] } | null>(null);
@@ -1041,7 +1047,36 @@ export function OverlapSketch({ item, parcels, odsVertices = [], simulationBody,
         : movedIdx.length ? "Sem sobreposição" + (nearest !== null ? ` · folga ${nearest.toLocaleString("pt-BR", { maximumFractionDigits: 2 })} m da divisa` : "")
         : "Arraste os vértices ou os lados azuis que entram na outra área."}
       {drag?.kind === "v" && drag.snap && <span style={{ fontWeight: 400 }}> · snap: {drag.snap}</span>}
-      <span style={{ fontWeight: 400 }}> · prévia; o servidor confirma ao soltar.</span></div>}
+      <span style={{ fontWeight: 400 }}> · prévia local; nada é enviado até você confirmar.</span></div>}
+    {manualMode && (() => {
+      const codes = Object.keys(manual);
+      const same = (a?: [number, number], b?: [number, number]) => !!a && !!b && a[0] === b[0] && a[1] === b[1];
+      const pending = codes.filter(c => !same(manual[c], confirmed[c])).length + Object.keys(confirmed).filter(c => !manual[c]).length;
+      return <div className="pecas-card" style={{ display: "grid", gap: 6, fontSize: 13 }}>
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
+          <strong>Vértices mexidos ({codes.length})</strong>
+          <button type="button" className="pecas-secondary" style={{ padding: "2px 8px" }} disabled={!history.current.length}
+            onClick={() => { const prev = history.current.pop(); if (prev) setManualRaw(prev); }}>Desfazer</button>
+          <button type="button" className="pecas-primary" style={{ padding: "2px 10px" }} disabled={!pending}
+            onClick={() => setConfirmed({ ...manual })}>Confirmar ajuste{pending ? ` (${pending} pendente${pending > 1 ? "s" : ""})` : ""}</button>
+        </div>
+        {!codes.length ? <small>Nenhum vértice mexido ainda.</small> : <div className="pecas-table-wrap"><table className="pecas-table">
+          <thead><tr><th>Vértice</th><th>Deslocamento</th><th>Latitude</th><th>Longitude</th><th>Situação</th><th></th></tr></thead>
+          <tbody>{codes.map(c => { const t = target.find(x => codeOf(x) === c); if (!t) return null;
+            const o: [number, number] = [Number(t.longitude), Number(t.latitude)], p = manual[c];
+            const ok = same(p, confirmed[c]);
+            return <tr key={c}><td>{c}</td><td>{metersBetween(o, p).toLocaleString("pt-BR", { maximumFractionDigits: 3 })} m</td>
+              <td>{p[1].toFixed(9)}</td><td>{p[0].toFixed(9)}</td>
+              <td style={{ color: ok ? "#0f5a36" : "#8a5a00" }}>{ok ? "aplicado" : "não aplicado"}</td>
+              <td style={{ whiteSpace: "nowrap" }}>
+                <button type="button" className="pecas-secondary" style={{ padding: "1px 6px" }} disabled={ok}
+                  onClick={() => setConfirmed(old => ({ ...old, [c]: p }))}>Aplicar este vértice</button>{" "}
+                <button type="button" className="pecas-secondary" style={{ padding: "1px 6px" }}
+                  onClick={() => { setManual(old => { const n = { ...old }; delete n[c]; return n; });
+                    setConfirmed(old => { const n = { ...old }; delete n[c]; return n; }); }}>Voltar ao original</button>
+              </td></tr>; })}</tbody></table></div>}
+      </div>;
+    })()}
     {manualMode && <div className="pecas-card" style={{ display: "grid", gap: 6, fontSize: 13 }}>
       {!sel ? <span>Clique num vértice ou lado azul para selecionar. Depois use as setas do teclado: 1 cm por toque, Shift = 10 cm, Alt = 1 mm.</span> : <>
         <strong>Selecionado: {sel.kind === "v" ? sel.code : `lado ${codeOf(target[sel.i])} → ${codeOf(target[(sel.i + 1) % target.length])}`}
@@ -1091,7 +1126,11 @@ export function OverlapSketch({ item, parcels, odsVertices = [], simulationBody,
           <td style={{ whiteSpace: "normal", minWidth: 220 }}>{how}</td></tr>;
       })}</tbody></table></div>}
     {item.other_geometry && target.length >= 3 && <OverlapCorrectionPanel item={item} vertices={target} onResult={setCorrection} simulationBody={simulationBody}
-      manual={manual} onManualMode={on => { setManualMode(on); if (on) setWhole(false); }} onManualReset={() => setManual({})} />}
+      manual={confirmed} onManualMode={on => {
+        const pending = JSON.stringify(manual) !== JSON.stringify(confirmed);
+        if (!on && pending && !window.confirm("Há vértices mexidos que não foram confirmados. Sair do ajuste no desenho mesmo assim?")) return false;
+        setManualMode(on); if (on) setWhole(false); return true; }}
+      onManualReset={() => { setManual(() => ({})); setConfirmed({}); }} />}
   </div>;
 }
 
