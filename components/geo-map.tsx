@@ -770,6 +770,19 @@ export function GeoMap({ onGeometryChange, layers, incraUf, resetNonce = 0, hide
 
   const polygonFeatures = (): Feature[] =>
     sourceRef.current.getFeatures().filter((feature) => feature.getGeometry() instanceof Polygon) as Feature[];
+  // Área de importação TOPCON antiga: versões anteriores salvavam a parcela como polígono comum
+  // (POL-n), com nomes de vértice no padrão SIGEF (ex.: EQGV-M-0299). Desenho à mão tem nomes POL-n-V01.
+  const SIGEF_CODE = /^[A-Z0-9]{3,6}-[MPVOX]-\d{1,6}$/i;
+  const codePrefix = (code: string) => String(code).trim().split("-")[0].toUpperCase();
+  // prefixes: códigos de credenciado do levantamento atual; sem eles, qualquer código SIGEF serve.
+  const isOldImportedArea = (feature: Feature, prefixes?: Set<string>): boolean => {
+    const id = String(feature.get("workPolygonId") ?? "");
+    if (/^TOPCON-/.test(id)) return true;
+    const names = ((feature.get("vertexNames") as string[] | undefined) ?? []).map(String);
+    const coded = names.filter((n) => SIGEF_CODE.test(n.trim()));
+    if (names.length < 3 || coded.length / names.length < 0.6) return false;
+    return !prefixes || !prefixes.size || coded.some((n) => prefixes.has(codePrefix(n)));
+  };
 
   const metricsRevision = useRef(0);
   const syncPolygonRegistry = () => {
@@ -1057,9 +1070,9 @@ export function GeoMap({ onGeometryChange, layers, incraUf, resetNonce = 0, hide
     // Apenas geometrias de trabalho TOPCON são substituídas, nunca camadas SIGEF oficiais.
     // A sequência atual gera TODAS as parcelas da peça: qualquer parcela TOPCON antiga
     // (outro número, relatório anterior, id legado) sai, para não aparecerem duas áreas.
+    const prefixes = new Set(parcels.flatMap((p) => p.vertices.map((v) => codePrefix(v.sigef_vertex_code || ""))).filter(Boolean));
     for (const existing of polygonFeatures()) {
-      const id = String(existing.get("workPolygonId") ?? "");
-      if (/^TOPCON-/.test(id)) sourceRef.current.removeFeature(existing);
+      if (isOldImportedArea(existing, prefixes)) sourceRef.current.removeFeature(existing);
     }
     sourceRef.current.addFeatures(candidates);
     setMemorialText("");
@@ -1084,16 +1097,19 @@ export function GeoMap({ onGeometryChange, layers, incraUf, resetNonce = 0, hide
   // Somente geometrias de trabalho TOPCON são removidas; camadas oficiais não.
   const resetTopconWork = () => {
     let removed = false;
+    const gone: string[] = [];
     for (const existing of polygonFeatures()) {
-      const id = String(existing.get("workPolygonId") ?? "");
-      if (/^TOPCON-/.test(id)) { sourceRef.current.removeFeature(existing); removed = true; }
+      if (isOldImportedArea(existing)) {
+        gone.push(String(existing.get("workPolygonId") ?? ""));
+        sourceRef.current.removeFeature(existing); removed = true;
+      }
     }
     if (!removed) return;
     setMemorialText("");
     setEditedMemorial(null);
     setLastGeneratedPdfId(null);
     syncPolygonRegistry();
-    setSelectedPolygonIds((old) => old.filter((id) => !/^TOPCON-/.test(id)));
+    setSelectedPolygonIds((old) => old.filter((id) => !/^TOPCON-/.test(id) && !gone.includes(id)));
     setSituationSnapshot(null);
     refreshVertexLabels();
     emitGeometry();
@@ -3475,6 +3491,15 @@ export function GeoMap({ onGeometryChange, layers, incraUf, resetNonce = 0, hide
           return Number(id.match(/^POL-(\d+)$/)?.[1] ?? 0);
         }),
       );
+      // Peça com relatório TOPCON: sobras de importações antigas (não marcadas) saem ao abrir.
+      const keep = new Set(Array.isArray(snapshot.selected_ids) ? snapshot.selected_ids.map(String) : []);
+      if (Array.isArray(snapshot.topcon?.boundary) && snapshot.topcon.boundary.length >= 3) {
+        const prefixes = new Set(snapshot.topcon.boundary.map((p) => codePrefix(p.sigef_vertex_code || "")).filter(Boolean));
+        for (const feature of features as Feature[]) {
+          const id = String(feature.get("workPolygonId") ?? "");
+          if (!keep.has(id) && !/^TOPCON-/.test(id) && isOldImportedArea(feature, prefixes)) sourceRef.current.removeFeature(feature);
+        }
+      }
       setSelectedPolygonIds(Array.isArray(snapshot.selected_ids) ? snapshot.selected_ids : []);
       setImportedMetadata((snapshot.imported_sigef_metadata ?? null) as Record<string, string> | null);
       setLegalMetadata((snapshot.legal_metadata??{}) as Record<string,string>);
