@@ -67,11 +67,6 @@ def _az(de: float, dn: float) -> str:
     return f"{d % 360:03d}°{m:02d}'{s:02d}\""
 
 
-def _pre(text: str) -> str:
-    """Escapa e preserva espaços repetidos (alinhamento das linhas de fórmula)."""
-    return re.sub(r" {2,}", lambda m: "&nbsp;" * len(m.group()), escape(text))
-
-
 def _when(value) -> str:
     try:
         dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
