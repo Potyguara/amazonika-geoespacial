@@ -327,13 +327,26 @@ def _sketch(chain: dict) -> Drawing | None:
     for (x, y), b in zip(vs, detail["base"]):
         px, py = pts[b[0]]
         d.add(Line(tx(px), ty(py), tx(x), ty(y), strokeColor=ms.GRID, strokeWidth=0.5, strokeDashArray=[1, 1.5]))
-    for (x, y), name in zip(pts, names):
+    # Rótulos em lados opostos: P para fora da paralela, V para dentro (direção P→V em tela).
+    dirs = {}
+    for (x, y), b in zip(vs, detail["base"]):
+        px, py = pts[b[0]]
+        ux, uy = tx(x) - tx(px), ty(y) - ty(py)
+        L = math.hypot(ux, uy) or 1.0
+        dirs[b[0]] = (ux / L, uy / L)
+
+    def label(cx, cy, u, text, fnt, color, off):
+        lx, ly = cx + u[0] * off, cy + u[1] * off - 2.2
+        anchor = "start" if u[0] > 0.25 else "end" if u[0] < -0.25 else "middle"
+        d.add(String(lx, ly, text, fontName=fnt, fontSize=6.2, fillColor=color, textAnchor=anchor))
+
+    for i, ((x, y), name) in enumerate(zip(pts, names)):
         d.add(Circle(tx(x), ty(y), 2.2, fillColor=colors.white, strokeColor=ms.GREY, strokeWidth=0.8))
-        d.add(String(tx(x) + 3, ty(y) - 8, name, fontName=font, fontSize=6.5, fillColor=ms.GREY))
+        u = dirs.get(i, (0.0, -1.0))
+        label(tx(x), ty(y), (-u[0], -u[1]), name, font, ms.GREY, 6)
     for (x, y), b in zip(vs, detail["base"]):
         d.add(Rect(tx(x) - 2, ty(y) - 2, 4, 4, fillColor=ms.NAVY, strokeColor=ms.NAVY))
-        d.add(String(tx(x) + 3, ty(y) + 3, stored.get(names[b[0]], "V"), fontName=bold, fontSize=6.5,
-                     fillColor=ms.INK))
+        label(tx(x), ty(y), dirs[b[0]], stored.get(names[b[0]], "V"), bold, ms.INK, 6)
     nx, ny = w - 9 * mm, h - 16 * mm
     d.add(Line(nx, ny, nx, ny + 9 * mm, strokeColor=ms.INK, strokeWidth=0.8))
     d.add(String(nx - 2.5, ny + 10 * mm, "N", fontName=bold, fontSize=7.5, fillColor=ms.INK))
