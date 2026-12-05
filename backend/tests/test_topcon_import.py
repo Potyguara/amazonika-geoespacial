@@ -123,6 +123,10 @@ Control Tie Analysis: success
         self.assertEqual(b1["point_role"], "CONTROL")
         self.assertAlmostEqual(m578["easting_m"], 513957.616)
         self.assertIsNone(m578["sigma_hz_m"])
+        # RMS do vetor só vira sugestão para o RT confirmar, nunca σ automático.
+        self.assertEqual(m578["sigma_vector_estimate"]["sigma_lat_m"], 0.002)
+        self.assertEqual(m578["sigma_vector_estimate"]["sigma_h_m"], 0.005)
+        self.assertIsNone(b1["sigma_vector_estimate"])
         self.assertIsNone(m578["ellipsoidal_height_m"])
         self.assertAlmostEqual(m578["ellipsoidal_height_reported_m"], -17.695)
         self.assertTrue(any("WGS84" in w for w in result["checks"]["warnings"]))

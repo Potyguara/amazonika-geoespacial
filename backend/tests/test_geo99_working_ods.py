@@ -37,10 +37,10 @@ class Geo99WorkingOdsTest(unittest.TestCase):
                 line=rows[offset-1]
                 cells=[x for x in line if x.tag in (TABLE+"table-cell",TABLE+"covered-table-cell")]
                 self.assertEqual(len(cells)>=12,True)
-                self.assertEqual(cells[2].findtext(TEXT+"p"),"")
-                self.assertEqual(cells[4].findtext(TEXT+"p"),"")
-                self.assertEqual(cells[6].findtext(TEXT+"p"),"")
-            self.assertEqual(cells[5].findtext(TEXT+"p"),"")
+                self.assertEqual(cells[2].findtext(TEXT+"p") or "","")  # vazia de verdade, sem texto tipado
+                self.assertEqual(cells[4].findtext(TEXT+"p") or "","")
+                self.assertEqual(cells[6].findtext(TEXT+"p") or "","")
+            self.assertEqual(cells[5].findtext(TEXT+"p") or "","")
 
 if __name__=="__main__":
     unittest.main()

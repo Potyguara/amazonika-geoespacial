@@ -11,3 +11,7 @@ work
 .env.*
 __pycache__
 *.pyc
+# Testes e ferramentas de teste não vão para a imagem da web.
+tests
+.harness
+backend/tests

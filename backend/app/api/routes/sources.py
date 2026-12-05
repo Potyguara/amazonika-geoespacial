@@ -1072,6 +1072,10 @@ CUSTOM_CATEGORIES={
     "UC_MUNICIPAL":"Unidade de conservação municipal",
     "AMBIENTAL_ESTADUAL":"Outra base ambiental estadual",
     "FUNDIARIO_ESTADUAL":"Outra base fundiária estadual",
+    "GLEBA_ESTADUAL":"Glebas públicas estaduais",
+    "GLEBA_FEDERAL":"Glebas públicas federais",
+    "SIGEF_PARCELAS":"Parcelas SIGEF certificadas",
+    "SIGEF_VERTICES":"Vértices SIGEF certificados (código e coordenada)",
     "OUTRO":"Outro vetor territorial",
 }
 
@@ -1146,6 +1150,7 @@ def create_custom_vector(
     institution:str|None=Form(None),reference_date:date|None=Form(None),
     source_url:str|None=Form(None),notes:str|None=Form(None),
     layer_name:str|None=Form(None),file:UploadFile=File(...),db:Session=Depends(get_db),
+    assume_crs:str|None=Form(None),encoding:str|None=Form(None),
 ):
     clean_name=name.strip()
     clean_category=category.strip().upper()
@@ -1180,7 +1185,8 @@ def create_custom_vector(
     with destination.open("wb") as target:
         while chunk:=file.file.read(1024*1024): target.write(chunk)
     try:
-        version=import_vector_file(db,source,destination,reference_date,layer_name,Path(file.filename).name)
+        version=import_vector_file(db,source,destination,reference_date,layer_name,Path(file.filename).name,
+                                   assume_crs=assume_crs,encoding=encoding)
         return {"source":SourceRead.model_validate(source),"version":VersionRead.model_validate(version)}
     except Exception as exc:
         db.rollback()
@@ -1649,6 +1655,12 @@ async def start_large_upload(source_id:UUID,request:Request,db:Session=Depends(g
     if suffix not in {".gpkg",".kml",".geojson",".json",".zip"}:
         raise HTTPException(400,"Formato vetorial não aceito.")
 
+    from app.services.importer import _check_import_options
+    try:
+        _check_import_options(payload.get("assume_crs"),payload.get("encoding"))
+    except ValueError as exc:
+        raise HTTPException(422,str(exc)) from exc
+
     upload_id=uuid4().hex
     folder=_large_upload_root()/upload_id
     folder.mkdir(parents=True,exist_ok=False)
@@ -1662,6 +1674,8 @@ async def start_large_upload(source_id:UUID,request:Request,db:Session=Depends(g
         "received_bytes":0,
         "reference_date":payload.get("reference_date"),
         "layer_name":payload.get("layer_name") or None,
+        "assume_crs":payload.get("assume_crs") or None,
+        "encoding":payload.get("encoding") or None,
         "status":"UPLOADING",
     }
     _write_large_upload(upload_id,meta)
@@ -1833,7 +1847,8 @@ def upload_geopackage(source_id:UUID,file:UploadFile=File(...),reference_date:da
     except Exception as exc: raise HTTPException(422,f"Falha ao importar a camada: {exc}") from exc
 
 @router.post("/{source_id}/imports/vector",response_model=VersionRead,status_code=201,dependencies=[Depends(require_permission("sources.import"))])
-def upload_vector(source_id:UUID,file:UploadFile=File(...),reference_date:date|None=Form(None),layer_name:str|None=Form(None),db:Session=Depends(get_db)):
+def upload_vector(source_id:UUID,file:UploadFile=File(...),reference_date:date|None=Form(None),layer_name:str|None=Form(None),db:Session=Depends(get_db),
+                  assume_crs:str|None=Form(None),encoding:str|None=Form(None)):
     source=db.get(Source,source_id)
     if not source: raise HTTPException(404,"Fonte não encontrada.")
     if not file.filename: raise HTTPException(400,"Selecione um arquivo vetorial.")
@@ -1844,7 +1859,8 @@ def upload_vector(source_id:UUID,file:UploadFile=File(...),reference_date:date|N
     destination=root/f"{uuid4()}_{Path(file.filename).name}"
     with destination.open("wb") as target:
         while chunk:=file.file.read(1024*1024): target.write(chunk)
-    try: return import_vector_file(db,source,destination,reference_date,layer_name,Path(file.filename).name)
+    try: return import_vector_file(db,source,destination,reference_date,layer_name,Path(file.filename).name,
+                                   assume_crs=assume_crs,encoding=encoding)
     except Exception as exc: raise HTTPException(422,f"Falha ao importar o arquivo vetorial: {exc}") from exc
 
 @router.post("/{source_id}/sync",response_model=VersionRead,status_code=201,dependencies=[Depends(require_permission("sources.manage"))])

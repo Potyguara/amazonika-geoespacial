@@ -6713,3 +6713,206 @@ input {
 .pecas-workspace .geo115-order-layout .pecas-table td{white-space:nowrap;}
 .pecas-workspace .geo115-boundary-map{min-width:0;}
 @media(max-width:1150px){.pecas-workspace .geo115-order-layout{grid-template-columns:minmax(0,1fr);}}
+
+/* ===== Retorno visual global (app-feedback.tsx) ===== */
+button { transition: scale .12s ease, box-shadow .15s ease, filter .15s ease, background-color .15s ease, opacity .15s ease; }
+button:not(:disabled):hover { filter: brightness(1.04); }
+button:not(:disabled):active, button.app-press { scale: .97; }
+button:focus-visible { outline: 3px solid #2f9e7a; outline-offset: 2px; }
+button:disabled { cursor: not-allowed; }
+button[data-busy="true"] { position: relative; cursor: progress; pointer-events: none; opacity: .85; padding-right: max(2.1em, 28px) !important; }
+button[data-busy="true"]::after {
+  content: ""; position: absolute; right: .7em; top: 50%; width: 12px; height: 12px; margin-top: -6px;
+  border-radius: 50%; border: 2px solid currentColor; border-right-color: transparent;
+  animation: app-spin .7s linear infinite;
+}
+@keyframes app-spin { to { transform: rotate(360deg); } }
+
+.app-activity-bar { position: fixed; top: 0; left: 0; right: 0; height: 3px; z-index: 300000; overflow: hidden; background: #d7ebe3; }
+.app-activity-bar::before { content: ""; position: absolute; inset: 0 auto 0 -40%; width: 40%; background: #0b7a55; animation: app-slide 1.1s ease-in-out infinite; }
+@keyframes app-slide { to { left: 100%; } }
+
+.app-modal-backdrop { position: fixed; inset: 0; z-index: 250000; display: grid; place-items: center; padding: 16px; background: rgba(12, 38, 31, .42); backdrop-filter: blur(2px); animation: app-fade .15s ease; }
+.app-modal { width: min(460px, 100%); max-height: calc(100vh - 32px); overflow: auto; padding: 24px; border-radius: 16px; background: #fff; color: #173e33; border: 1px solid #b4cec3; box-shadow: 0 24px 70px rgba(16, 47, 41, .35); display: grid; gap: 12px; animation: app-pop .18s ease; }
+.app-modal h2 { margin: 0; font-size: 19px; }
+.app-modal p { margin: 0; line-height: 1.45; }
+.app-modal label { display: grid; gap: 4px; font-size: 13px; font-weight: 600; }
+.app-modal input { padding: 10px 12px; border: 1px solid #b4cec3; border-radius: 8px; font-size: 14px; }
+.app-modal-eyebrow { font-size: 12px; font-weight: 800; letter-spacing: .06em; text-transform: uppercase; color: #0b7a55; }
+.app-modal-error { color: #a32020; background: #fdeeee; border: 1px solid #f1c2c2; padding: 8px 10px; border-radius: 8px; font-size: 13px; }
+.app-modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
+.app-modal-primary { padding: 10px 18px; border: 1px solid #08623f; border-radius: 8px; background: #08623f; color: #fff; font-weight: 700; cursor: pointer; }
+.app-modal-secondary { padding: 10px 18px; border: 1px solid #b4cec3; border-radius: 8px; background: #fff; color: #173e33; font-weight: 700; cursor: pointer; }
+.app-notice-error { border-color: #e3a5a5; }
+.app-notice-error .app-modal-eyebrow { color: #a32020; }
+.app-notice-success .app-modal-eyebrow { color: #08623f; }
+.app-transfer { display: grid; gap: 6px; }
+.app-transfer-head { display: flex; justify-content: space-between; gap: 12px; font-size: 14px; }
+.app-transfer-head span { font-variant-numeric: tabular-nums; font-weight: 800; color: #08623f; }
+.app-transfer small { color: #4c6b61; font-variant-numeric: tabular-nums; }
+.app-progress { position: relative; height: 10px; border-radius: 999px; background: #e3efe9; overflow: hidden; }
+.app-progress > div { height: 100%; background: linear-gradient(90deg, #0b7a55, #2fb486); border-radius: inherit; transition: width .2s ease; }
+.app-progress-indeterminate > div { position: absolute; width: 35%; animation: app-slide2 1.2s ease-in-out infinite; }
+@keyframes app-slide2 { from { left: -35%; } to { left: 100%; } }
+@keyframes app-fade { from { opacity: 0; } }
+@keyframes app-pop { from { opacity: 0; transform: translateY(8px) scale(.98); } }
+.app-spinner { display: inline-block; width: 16px; height: 16px; border-radius: 50%; border: 2px solid #0b7a55; border-right-color: transparent; animation: app-spin .7s linear infinite; vertical-align: -3px; margin-right: 8px; }
+
+/* Áreas e vértices: tabela de vértices em largura total; situação abaixo. */
+.pecas-workspace .geo96-content > .pecas-main .pecas-data-layout.pecas-layout-wide,
+.pecas-data-layout.pecas-layout-wide { grid-template-columns: minmax(0, 1fr); }
+
+/* ===== Peças técnicas: instruções, links e envio de arquivos bem visíveis ===== */
+.pecas-workspace a:not(.geo-link-button) { color: #0b5cad; text-decoration: underline; text-underline-offset: 3px; font-weight: 600; }
+.pecas-workspace a:not(.geo-link-button):hover { color: #083f78; }
+.pecas-workspace a[target="_blank"]:not(.geo-link-button)::after { content: " ↗"; text-decoration: none; }
+.geo-link-button { display: inline-flex; align-items: center; gap: 6px; padding: 9px 16px; border-radius: 9px;
+  border: 2px solid #0b5cad; color: #0b5cad !important; background: #eef5fd; font-weight: 700; text-decoration: none; }
+.geo-link-button:hover { background: #0b5cad; color: #fff !important; }
+.geo-steps { display: grid; gap: 12px; margin: 10px 0 16px; }
+.geo-step-card { display: grid; grid-template-columns: 40px minmax(0, 1fr); gap: 12px; align-items: start;
+  padding: 14px 16px; border: 2px solid #cfe0d7; border-left: 6px solid #1d6b4f; border-radius: 12px; background: #fbfdfc; }
+.geo-step-card p { margin: 4px 0 10px; color: #3b4a43; }
+.geo-step-num { width: 34px; height: 34px; border-radius: 50%; background: #1d6b4f; color: #fff; font-weight: 800;
+  display: inline-flex; align-items: center; justify-content: center; font-size: 17px; }
+.geo-dropzone { display: grid; gap: 8px; padding: 18px; border: 2px dashed #1d6b4f; border-radius: 12px;
+  background: #f1f8f4; cursor: pointer; text-align: center; color: #1d4f3c; font-weight: 600; }
+.geo-dropzone:hover { background: #e3f2ea; border-color: #0f4a35; }
+.pecas-workspace input[type="file"] { font-size: 14px; }
+.pecas-workspace input[type="file"]::file-selector-button { margin-right: 12px; padding: 9px 16px; border-radius: 9px;
+  border: 0; background: #1d6b4f; color: #fff; font-weight: 700; cursor: pointer; }
+.pecas-workspace input[type="file"]::file-selector-button:hover { background: #0f4a35; }
+/* Todo campo de envio de arquivo vira uma área tracejada visível. */
+.pecas-workspace label:has(> input[type="file"]):not(.geo-dropzone) { padding: 12px 14px; border: 2px dashed #1d6b4f;
+  border-radius: 12px; background: #f1f8f4; }
+.pecas-workspace label:has(> input[type="file"]):not(.geo-dropzone) > span { font-weight: 700; color: #173e33; }
+/* Ajuda de σ e campos do painel de construção sem cortar rótulos. */
+.geo-help-box { display: grid; gap: 8px; padding: 12px 14px; border: 2px solid #0b5cad; border-left-width: 6px;
+  border-radius: 10px; background: #f3f8fe; color: #1f3347; }
+.pecas-workspace fieldset.pecas-card .pecas-field > span { white-space: normal; overflow: visible; text-overflow: clip; }
+.pecas-workspace fieldset.pecas-card .pecas-field select,
+.pecas-workspace fieldset.pecas-card .pecas-field input { width: 100%; max-width: 100%; min-width: 0; }
+/* Etapas dependentes: desatualizada (âmbar) e bloqueada (apagada). */
+.pecas-workspace .geo96-sidebar-nav button.stale .geo96-step-index {background:#f2b544;color:#3d2a00;border-color:#f2b544;font-weight:800;}
+.pecas-workspace .geo96-sidebar-nav button.stale small {color:#ffd98a;}
+.pecas-workspace .geo96-sidebar-nav button.locked {opacity:.55;}
+.pecas-workspace .geo96-sidebar-nav button.locked .geo96-step-index {font-size:11px;}
+/* Parcelas selecionadas (qualquer base) para download em SHP/KML */
+.feature-info-actions {
+  flex: 0 0 auto;
+  padding: 10px 15px 12px;
+  border-top: 1px solid #dce7df;
+}
+.feature-info-actions button {
+  display: flex; align-items: center; justify-content: center; gap: 6px;
+  width: 100%; padding: 9px 10px;
+  border: 1px solid #f0b37a; border-radius: 8px;
+  background: #fff4e8; color: #8a4300;
+  font-size: 12px; font-weight: 800; cursor: pointer;
+}
+.feature-info-actions button:hover { background: #ffe8d0; }
+.download-parcels-panel {
+  position: absolute;
+  z-index: 31;
+  left: 14px;
+  bottom: 78px;
+  width: min(330px, calc(100% - 28px));
+  max-height: min(55vh, calc(100% - 180px));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px 12px;
+  background: #fffffff8;
+  border: 1px solid #f0c9a0;
+  border-radius: 12px;
+  box-shadow: 0 14px 38px #173f3340;
+}
+.download-parcels-panel.collapsed { padding-bottom: 10px; }
+.download-parcels-panel header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.download-parcels-panel header button {
+  border: 0; background: transparent; color: #8a4300; cursor: pointer; padding: 4px;
+  display: flex; align-items: center; gap: 6px; text-align: left;
+}
+.download-parcels-panel header strong { font-size: 12px; color: #5c2d00; }
+.download-parcels-panel > small { color: #667a70; font-size: 10px; line-height: 1.35; }
+.download-parcels-panel ul {
+  list-style: none; margin: 0; padding: 0;
+  overflow-y: auto; min-height: 0; flex: 1 1 auto;
+  display: grid; gap: 6px;
+}
+.download-parcels-panel li {
+  display: flex; align-items: center; gap: 8px;
+  padding: 6px 8px; border: 1px solid #f2dcc5; border-radius: 8px; background: #fffaf5;
+}
+.download-parcels-panel li > input { width: 17px; height: 17px; flex-shrink: 0; }
+.download-parcels-panel li > button:last-child {
+  border: 0; background: #fff0ee; color: #9b3333; border-radius: 6px; padding: 6px; cursor: pointer;
+}
+.download-parcel-name {
+  flex: 1; min-width: 0; border: 0; background: transparent; padding: 0;
+  display: grid; text-align: left; cursor: pointer;
+}
+.download-parcel-name strong, .download-parcel-name span {
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.download-parcel-name strong { font-size: 11px; color: #173f33; }
+.download-parcel-name span { font-size: 10px; color: #7a8a82; }
+.download-parcels-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.download-parcels-actions button {
+  display: flex; justify-content: center; align-items: center; gap: 4px;
+  border: 1px solid #f0b37a; background: #ff8000; color: #fff;
+  padding: 8px 4px; border-radius: 7px; cursor: pointer; font-size: 11px; font-weight: 800;
+}
+.download-parcels-actions button + button { background: #fff; color: #8a4300; }
+.download-parcels-actions button:disabled { opacity: .5; cursor: not-allowed; }
+@media (max-width: 760px) {
+  .download-parcels-panel { left: 10px; right: 10px; width: auto; bottom: 70px; }
+}
+
+/* Medição profissional de distância e área */
+.geo-measure-panel.geo-measure-pro {
+  top: 92px; left: auto; right: 70px;
+  width: min(370px, calc(100% - 90px));
+  max-height: calc(100% - 120px);
+  display: flex; flex-direction: column; flex-wrap: nowrap; align-items: stretch; gap: 8px;
+  padding: 10px 12px 12px; border-color: #f3cf8f; border-radius: 12px; overflow: hidden;
+}
+.geo-measure-pro header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.geo-measure-pro header > div { display: flex; gap: 6px; }
+.geo-measure-pro .measure-panel-toggle {
+  display: flex; align-items: center; gap: 6px; border: 0; background: transparent; padding: 2px; color: #7c3d00;
+}
+.geo-measure-pro .measure-panel-toggle strong { font-size: 13px; color: #5c2d00; }
+.measure-live {
+  display: grid; gap: 3px; padding: 8px 10px; border-radius: 8px;
+  background: #fffbeb; border: 1px solid #fde3a7; color: #5c2d00; font-size: 12px;
+}
+.measure-live small, .measure-note { color: #7a6a55; font-size: 10px; line-height: 1.35; }
+.measure-list { list-style: none; margin: 0; padding: 0; overflow-y: auto; min-height: 0; flex: 1 1 auto; display: grid; gap: 8px; }
+.measure-list li { border: 1px solid #f2dcc5; border-radius: 9px; background: #fffdf9; padding: 7px 8px; }
+.measure-list li.is-hidden { opacity: .55; }
+.measure-item-head { display: flex; align-items: center; gap: 7px; }
+.measure-item-head > input { width: 16px; height: 16px; flex-shrink: 0; }
+.geo-measure-pro .measure-item-head > button:not(.measure-name) {
+  border: 1px solid #f0c48a; background: #fff7ed; color: #8a4300; border-radius: 6px; padding: 5px; cursor: pointer;
+}
+.geo-measure-pro .measure-item-head > button.measure-remove { border-color: #f3c4c4; background: #fff0ee; color: #9b3333; }
+.geo-measure-pro .measure-name { flex: 1; min-width: 0; display: grid; text-align: left; border: 0; background: transparent; padding: 0; cursor: pointer; }
+.measure-name strong { font-size: 12px; color: #173f33; }
+.measure-name span { font-size: 10px; color: #6b7c74; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.measure-segments-wrap summary { cursor: pointer; margin-top: 5px; font-size: 10.5px; font-weight: 800; color: #8a4300; }
+.measure-segments { width: 100%; margin-top: 6px; border-collapse: collapse; font-size: 10.5px; font-variant-numeric: tabular-nums; }
+.measure-segments th { text-align: left; color: #8a6a45; font-weight: 800; border-bottom: 1px solid #f2dcc5; padding: 3px 4px; }
+.measure-segments td { padding: 3px 4px; border-bottom: 1px dashed #f5e6d3; color: #2b3a33; }
+.measure-actions { display: grid; grid-template-columns: auto 1fr; gap: 6px; }
+.measure-actions button { display: flex; justify-content: center; align-items: center; gap: 5px; font-weight: 800; font-size: 11px; }
+.geo-measure-pro .measure-actions button.primary { background: #f59e0b; border-color: #d97706; color: #fff; }
+.measure-live-tooltip {
+  pointer-events: none; white-space: nowrap; padding: 6px 9px; border-radius: 8px;
+  background: rgba(23, 63, 51, .94); color: #fff; font: 600 11.5px/1.45 Inter, sans-serif;
+  box-shadow: 0 6px 18px rgba(0,0,0,.25); font-variant-numeric: tabular-nums;
+}
+.measure-live-tooltip strong { color: #fcd34d; font-size: 13px; }
+@media (max-width: 760px) {
+  .geo-measure-panel.geo-measure-pro { left: 10px; right: 10px; width: auto; top: 140px; max-height: 50vh; }
+}
