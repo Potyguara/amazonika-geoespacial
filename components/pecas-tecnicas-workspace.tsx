@@ -3874,18 +3874,20 @@ export function PecasTecnicasWorkspace({
     if (index > STEP_BUILD && !altitudeAllDone()) return STEP_ALT;
     return null;
   }
-  const verifiedProgress = [
+  const progressMilestones = [
     Boolean(topconPreview),
     topconBoundary.length>=3,
     Boolean(verticalCalculated?.length),
-    Boolean(pb1Ready || ps4Ready || constructionSkipped),
+    // Construção concluída por qualquer método (PA1/PA2 inseridos, PB1, PS4 ou dispensada).
+    stepDone(STEP_BUILD),
     Boolean(overlapReview && overlapReviewCurrent() && !overlapReview.blocks_final_ods),
     selectedIds.length>0,
     Boolean(memorialText || editableMemorial),
     Boolean(pdfReady),
     Boolean(sigefParcelReview?.status==="PREVALIDATED"),
-  ].filter(Boolean).length;
-  const progressPercent = Math.round(verifiedProgress / 9 * 100);
+  ];
+  const verifiedProgress = progressMilestones.filter(Boolean).length;
+  const progressPercent = Math.round(verifiedProgress / progressMilestones.length * 100);
 
   // Nenhuma mudança de configuração, etapa ou geometria dispara geração.
   // A referência da revisão é capturada antes da chamada e conferida ao fim.
@@ -4080,7 +4082,7 @@ export function PecasTecnicasWorkspace({
             <div className="geo96-progress-head"><strong>PROGRESSO DO PROJETO</strong>
               <span>{progressPercent}%</span></div>
             <div className="geo96-progress-track"><span style={{width: progressPercent + "%"}} /></div>
-            <p>Passo {premiumStep + 1} de {premiumSteps.length} · {verifiedProgress}/9 marcos de progresso concluídos</p>
+            <p>Passo {premiumStep + 1} de {premiumSteps.length} · {verifiedProgress}/{progressMilestones.length} marcos de progresso concluídos</p>
           </div>
           <nav className="geo96-sidebar-nav" aria-label="Etapas do projeto">
             {premiumSteps.map((item, index) => {
