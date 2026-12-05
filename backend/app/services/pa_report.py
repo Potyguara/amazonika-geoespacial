@@ -4,23 +4,21 @@ Refaz o cálculo de cada cadeia salva na peça com a mesma rotina que gerou os
 vértices (offset_polyline) e mostra de onde sai cada número: pontos de apoio
 GNSS, Sistema Geodésico Local, vetores normais, fórmula do vértice, verificação
 do afastamento, altitude adotada e a propagação dos desvios-padrão.
-Visual no padrão da empresa (app/services/report_style.py).
+Layout do modelo de memória de cálculo aprovado (app/services/memoria_calculo_style.py).
 """
 from __future__ import annotations
 
 import math
 import re
 from datetime import datetime, timedelta, timezone
-from xml.sax.saxutils import escape
 
 from pyproj import Transformer
 from reportlab.graphics.shapes import Circle, Drawing, Line, PolyLine, Rect, String
 from reportlab.lib import colors
-from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.units import mm
-from reportlab.platypus import KeepTogether, Paragraph, Spacer
+from reportlab.platypus import CondPageBreak, KeepTogether, Spacer
 
-from app.services import technical_report_style as ts
+from app.services import memoria_calculo_style as ms
 from app.services.pa_offset_intersection import PRECISION_LIMITS_M, _epsg, offset_polyline
 
 GREY = colors.HexColor("#5b6670")
@@ -200,13 +198,111 @@ def collect_chains(snapshot: dict) -> list[dict]:
 # ---------------------------------------------------------------------------
 
 
-W = ts.CONTENT_W
+W = ms.CONTENT_W
+MONTHS = ["janeiro", "fevereiro", "março", "abril", "maio", "junho", "julho", "agosto", "setembro", "outubro",
+          "novembro", "dezembro"]
 
 
-def _sketch(chain: dict, font: str, bold: str) -> Drawing | None:
+def _ng(x, nd: int = 3) -> str:
+    """Número com milhar separado por espaço (459 007,734)."""
+    txt = _n(x, nd)
+    if txt == "—":
+        return txt
+    sign = "−" if txt.startswith("-") else ""
+    whole, _, frac = txt.lstrip("-").partition(",")
+    groups = []
+    while len(whole) > 3:
+        groups.insert(0, whole[-3:])
+        whole = whole[:-3]
+    groups.insert(0, whole)
+    return sign + " ".join(groups) + ("," + frac if frac else "")
+
+
+def _m(x, nd: int = 3) -> str:
+    """Número com sinal de menos tipográfico (texto e fórmulas)."""
+    return _n(x, nd).replace("-", "−")
+
+
+def _short(name: str) -> str:
+    """EQGV-P-0175 -> P-0175 (nome curto usado nas conferências)."""
+    return re.sub(r"^[A-Z0-9]+-(?=[A-Z]+-)", "", str(name))
+
+
+def _sequence(names: list[str]) -> str:
+    if not names:
+        return "—"
+    first = names[0]
+    m = re.match(r"^(.*?)(\d+)$", first)
+    if m and all(n.startswith(m.group(1)) and n[len(m.group(1)):].isdigit() for n in names):
+        return " – ".join([first] + [n[len(m.group(1)):] for n in names[1:]])
+    return " – ".join(names)
+
+
+def _title_case(name: str) -> str:
+    if name != name.upper():
+        return name
+    small = {"de", "da", "do", "das", "dos", "e"}
+    return " ".join(w.lower() if w.lower() in small and k else w.capitalize() for k, w in enumerate(name.lower().split()))
+
+
+def _parse_dt(value):
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).astimezone(timezone(timedelta(hours=-3)))
+    except (TypeError, ValueError):
+        return None
+
+
+def _date_br(value) -> str:
+    txt = str(value or "").strip()
+    m = re.match(r"^(\d{4})-(\d{2})-(\d{2})", txt)
+    return f"{m.group(3)}/{m.group(2)}/{m.group(1)}" if m else txt
+
+
+def _location(snapshot: dict) -> tuple[str, str]:
+    """('Santana', 'AP') a partir do município escolhido na peça."""
+    legal = snapshot.get("legal_metadata") or {}
+    top = snapshot.get("topcon") or {}
+    raw = str(legal.get("municipality") or "").split(";")[0].strip()
+    if not raw:
+        mun = top.get("municipalities") or []
+        if isinstance(mun, str):
+            raw = mun.split(";")[0].strip()
+        elif mun:
+            first = mun[0]
+            raw = str(first.get("name") if isinstance(first, dict) else first)
+    if not raw:
+        addr = str((snapshot.get("data") or {}).get("address") or "")
+        raw = addr.split(",")[-1].strip()
+    m = re.match(r"^(.*?)\s*[-/–]\s*([A-Z]{2})$", raw)
+    return (m.group(1).strip(), m.group(2)) if m else (raw, "")
+
+
+def _crea(prof: dict) -> str:
+    crea = str(prof.get("crea") or "").strip()
+    if crea and not re.match(r"^(CREA|CAU|CFT)", crea, re.I):
+        crea = "CREA/CAU " + crea
+    return crea
+
+
+def _abbrev_rt(prof: dict) -> str:
+    name = str(prof.get("full_name") or "").split()
+    small = {"de", "da", "do", "das", "dos", "e"}
+    if len(name) > 1:
+        initials = " ".join(w[0].upper() + "." for w in name[:-1] if w.lower() not in small)
+        short = f"{initials} {name[-1].capitalize()}"
+    else:
+        short = " ".join(name)
+    prof_txt = re.sub(r"^(Engenheir[oa])\b", "Eng.", str(prof.get("profession") or "").strip())
+    prof_txt = re.sub(r"^(Técnic[oa])\b", "Téc.", prof_txt)
+    crea = _crea(prof).replace(" nº ", " ").replace(" n° ", " ")
+    return " · ".join(x for x in [short, prof_txt, crea] if x)
+
+
+def _sketch(chain: dict) -> Drawing | None:
     detail = (chain.get("result") or {}).get("_detail")
     if not detail:
         return None
+    font, bold = ms.SERIF, ms.SERIF_B
     pts = [(p[0], p[1]) for p in detail["local"]]
     vs = [(b[1], b[2]) for b in detail["base"]]
     names = chain["chain"]
@@ -215,7 +311,7 @@ def _sketch(chain: dict, font: str, bold: str) -> Drawing | None:
     allp = pts + vs
     minx, maxx = min(x for x, _ in allp), max(x for x, _ in allp)
     miny, maxy = min(y for _, y in allp), max(y for _, y in allp)
-    w, h = W, 85 * mm
+    w, h = W, 80 * mm
     pad = 14 * mm
     span = max(maxx - minx, maxy - miny, 1.0)
     scale = min((w - 2 * pad) / max(maxx - minx, span * 0.05), (h - 2 * pad) / max(maxy - miny, span * 0.05))
@@ -224,40 +320,41 @@ def _sketch(chain: dict, font: str, bold: str) -> Drawing | None:
     tx = lambda x: ox + (x - minx) * scale  # noqa: E731
     ty = lambda y: oy + (y - miny) * scale  # noqa: E731
     d = Drawing(w, h)
-    d.add(Rect(0, 0, w, h, strokeColor=ts.HAIR, fillColor=None, strokeWidth=0.5))
-    d.add(PolyLine([c for x, y in pts for c in (tx(x), ty(y))], strokeColor=GREY, strokeWidth=1))
+    d.add(Rect(0, 0, w, h, strokeColor=ms.GRID, fillColor=None, strokeWidth=0.4))
+    d.add(PolyLine([c for x, y in pts for c in (tx(x), ty(y))], strokeColor=ms.GREY, strokeWidth=1))
     v_line = [c for x, y in vs for c in (tx(x), ty(y))]
     if detail["start_mode"] == "NONE":
         v_line = [tx(pts[0][0]), ty(pts[0][1])] + v_line
     if detail["last_mode"] == "NONE":
         v_line += [tx(pts[-1][0]), ty(pts[-1][1])]
     if len(v_line) >= 4:
-        d.add(PolyLine(v_line, strokeColor=ts.INK, strokeWidth=1.1, strokeDashArray=[4, 2]))
+        d.add(PolyLine(v_line, strokeColor=ms.NAVY, strokeWidth=1.1, strokeDashArray=[4, 2]))
     for (x, y), b in zip(vs, detail["base"]):
         px, py = pts[b[0]]
-        d.add(Line(tx(px), ty(py), tx(x), ty(y), strokeColor=ts.HAIR, strokeWidth=0.5, strokeDashArray=[1, 1.5]))
+        d.add(Line(tx(px), ty(py), tx(x), ty(y), strokeColor=ms.GRID, strokeWidth=0.5, strokeDashArray=[1, 1.5]))
     for (x, y), name in zip(pts, names):
-        d.add(Circle(tx(x), ty(y), 2.2, fillColor=colors.white, strokeColor=GREY, strokeWidth=0.8))
-        d.add(String(tx(x) + 3, ty(y) - 8, name, fontName=font, fontSize=6.2, fillColor=GREY))
+        d.add(Circle(tx(x), ty(y), 2.2, fillColor=colors.white, strokeColor=ms.GREY, strokeWidth=0.8))
+        d.add(String(tx(x) + 3, ty(y) - 8, name, fontName=font, fontSize=6.5, fillColor=ms.GREY))
     for (x, y), b in zip(vs, detail["base"]):
-        d.add(Rect(tx(x) - 2, ty(y) - 2, 4, 4, fillColor=ts.INK, strokeColor=ts.INK))
-        d.add(String(tx(x) + 3, ty(y) + 3, stored.get(names[b[0]], "V"), fontName=bold, fontSize=6.2,
-                     fillColor=ts.INK))
+        d.add(Rect(tx(x) - 2, ty(y) - 2, 4, 4, fillColor=ms.NAVY, strokeColor=ms.NAVY))
+        d.add(String(tx(x) + 3, ty(y) + 3, stored.get(names[b[0]], "V"), fontName=bold, fontSize=6.5,
+                     fillColor=ms.INK))
     nx, ny = w - 9 * mm, h - 16 * mm
-    d.add(Line(nx, ny, nx, ny + 9 * mm, strokeColor=ts.INK, strokeWidth=0.8))
-    d.add(String(nx - 2, ny + 10 * mm, "N", fontName=bold, fontSize=7, fillColor=ts.INK))
-    d.add(String(5, 5, "Pontos P medidos (linha contínua) e paralela calculada com os vértices V (tracejada). Eixos do SGL, sem escala.",
-                 fontName=font, fontSize=6, fillColor=GREY))
+    d.add(Line(nx, ny, nx, ny + 9 * mm, strokeColor=ms.INK, strokeWidth=0.8))
+    d.add(String(nx - 2.5, ny + 10 * mm, "N", fontName=bold, fontSize=7.5, fillColor=ms.INK))
     return d
 
 
-def _professional(prof: dict) -> str:
-    return " · ".join(x for x in [
-        str(prof.get("profession") or ""),
-        ("CREA/CAU " + str(prof["crea"])) if prof.get("crea") else "",
-        ("Credenciamento INCRA " + str(prof["incra_code"])) if prof.get("incra_code") else "",
-        ("ART " + str(prof["art"])) if prof.get("art") else "",
-    ] if x)
+def _ends_text(res: dict) -> str:
+    parts = []
+    if res.get("anchor_start"):
+        parts.append(f"início fixo no marco {res['anchor_start']}")
+    if res.get("anchor_end"):
+        parts.append(f"fim fixo no marco {res['anchor_end']}")
+    if not res.get("anchor_start") or not res.get("anchor_end"):
+        parts.append("livres, com V perpendicular ao segmento extremo" if res.get("end_mode") == "PERPENDICULAR"
+                     else "livres, sem V nas pontas")
+    return "; ".join(parts)
 
 
 def build_pa_report(title: str, piece_id: str, snapshot: dict) -> bytes:
@@ -269,82 +366,51 @@ def build_pa_report(title: str, piece_id: str, snapshot: dict) -> bytes:
     project = preview.get("project") or {}
     methods = sorted({str(c["calc"].get("method") or "PA1") for c in chains})
     method_label = "/".join(methods)
-    property_name = str(data.get("title") or title or "Imóvel")
-    now = datetime.now(timezone(timedelta(hours=-3)))
-    code = f"{method_label}-{now:%Y}-{str(piece_id).replace('-', '')[:8].upper()}"
-    zone_txt = f"UTM {project.get('utm_zone') or '—'}{project.get('hemisphere') or ''}"
+    property_name = str(data.get("title") or snapshot.get("project_name") or title or "Imóvel")
+    owner = str(data.get("owner") or "").strip()
+    city, uf = _location(snapshot)
+    calc_dates = [d for d in (_parse_dt(c["calc"].get("generated_at")) for c in chains) if d]
+    when = max(calc_dates) if calc_dates else datetime.now(timezone(timedelta(hours=-3)))
+    code = f"{method_label}-{when:%Y}-{str(piece_id).replace('-', '')[:8].upper()}"
+    zone = f"{project.get('utm_zone') or '—'}{project.get('hemisphere') or ''}"
     n_v = sum(len(c["result"]["vertices"]) if c.get("result") else len(c["stored"]) for c in chains)
+    place = f"{city}-{uf}" if city and uf else city
+    place_date = ((place + ", ") if place else "") + f"{when.day} de {MONTHS[when.month - 1]} de {when.year}"
 
-    doc = ts.TechnicalReport(
-        doc_type="Memória de cálculo",
-        title=f"Vértices virtuais determinados por paralela ({method_label})",
-        subtitle=property_name,
-        running_title=f"Memória de cálculo {method_label} · {property_name}",
+    doc = ms.MemoriaCalculo(
+        band_title=f"MEMÓRIA DE CÁLCULO — VÉRTICES VIRTUAIS DETERMINADOS POR PARALELA ({method_label})",
+        band_right=f"SIRGAS 2000 · UTM {zone}",
+        header_title=property_name,
+        header_sub=" · ".join(x for x in ["Imóvel rural", f"{city}/{uf}" if city and uf else city,
+                                          f"Proprietário: {owner}" if owner else ""] if x),
         reference=code,
-        issued=now.strftime("%d/%m/%Y"),
-        rt=prof,
-        pdf_title=f"Memória de cálculo {method_label} · {property_name}",
+        place_date=place_date,
+        footer_left=f"Ref. {code} · {_title_case(property_name)}",
+        footer_right=_abbrev_rt(prof),
+        pdf_title=f"Memória de Cálculo {method_label} — {_title_case(property_name)}",
+        author=str(prof.get("full_name") or ""),
     )
-    f = doc.f
-    red_body = ParagraphStyle("red", parent=doc.body_left, textColor=ts.FLAG)
-    vhead = ParagraphStyle("vh", parent=doc.sub, fontSize=8.4, spaceBefore=4)
 
-    # Cálculo primeiro, para os cartões da capa -----------------------------------
+    # Cálculo de cada cadeia --------------------------------------------------------
     summary: list[list[str]] = []
     issues: list[str] = []
     worst = None
-    blocks: list[tuple[dict, list]] = []  # (chain, flowables)
-
+    limits_used: set[tuple[float, str]] = set()
     for chain in chains:
         calc, res = chain["calc"], chain["result"]
-        flow: list = []
+        chain["boxes"] = []
         if chain["error"] or not res:
             issues.append(f"Cadeia {chain['index']}: {chain['error']}")
-            flow.append(Paragraph(escape("Não foi possível refazer o cálculo desta cadeia com os dados atuais da peça: "
-                                         + str(chain["error"])), red_body))
             for p in chain["stored"]:
-                summary.append([_code(p), str(((p.get('derived_calculation') or {}).get('vertex') or {}).get('support_point') or '—'),
-                                _n(_num(p.get("easting_m"))), _n(_num(p.get("northing_m"))),
-                                _n(_num(p.get("ellipsoidal_height_m"))), _n(_num(p.get("sigma_lon_m"))),
+                summary.append([_code(p), _short(str(((p.get('derived_calculation') or {}).get('vertex') or {}).get('support_point') or '—')),
+                                _ng(_num(p.get("easting_m"))), _ng(_num(p.get("northing_m"))),
+                                _m(_num(p.get("ellipsoidal_height_m"))), _n(_num(p.get("sigma_lon_m"))),
                                 _n(_num(p.get("sigma_lat_m"))), _n(_num(p.get("sigma_h_m"))), "—", "não refeito"])
-            blocks.append((chain, flow))
             continue
         det = res["_detail"]
-        refs, local, labels = det["references"], det["local"], det["labels"]
-        side_txt = {"LEFT": "esquerda", "RIGHT": "direita"}.get(res.get("side") or "", "—")
-        mark = res.get("offset_from_mark")
-        src = {"DOC": "documento (σ = 0)", "MEDIDO": "medição em campo"}.get(chain["offset_source"], "não informada")
-        if mark:
-            offset_txt = (f"{_n(mark['offset_m'])} m, distância perpendicular do marco {mark['mark']} ao alinhamento "
-                          f"{mark['line'][0]}–{mark['line'][1]} (σ = {_n(mark.get('offset_sigma_m'))} m)")
-        elif res.get("offsets_m"):
-            offset_txt = "por ponto: " + ", ".join(f"{n} {_n(v)} m" for n, v in zip(chain["chain"], res["offsets_m"]) if v)
-        else:
-            offset_txt = f"{_n(res.get('offset_m'))} m · σ = {_n(res.get('offset_sigma_m'))} m · origem: {src}"
-        ends = []
-        if res.get("anchor_start"):
-            ends.append(f"início fixo no marco {res['anchor_start']}")
-        if res.get("anchor_end"):
-            ends.append(f"fim fixo no marco {res['anchor_end']}")
-        if not res.get("anchor_start") or not res.get("anchor_end"):
-            ends.append("pontas livres com V perpendicular ao segmento extremo"
-                        if res.get("end_mode") == "PERPENDICULAR" else "pontas livres sem V")
-        chain["params"] = [
-            ("Código de posicionamento", str(res.get("method"))),
-            ("Lado da paralela", f"{side_txt} (no sentido {chain['chain'][0]} → {chain['chain'][-1]})"),
-            ("Afastamento d", offset_txt),
-            ("Pontas", "; ".join(ends)),
-            ("Calculado em", _when(calc.get("generated_at"))),
-        ]
-
-        rows = [["Ponto", "Latitude", "Longitude", "h (m)", "σE (m)", "σN (m)", "σh (m)", "Origem do σ"]]
-        for r, inp in zip(refs, chain["inputs"]):
-            rows.append([r["name"], _dms(r["lat"], "N", "S"), _dms(r["lon"], "E", "W"), _n(r["h"]),
-                         _n(r["sigma_e"]), _n(r["sigma_n"]), _n(r["sigma_h"]), str(inp.get("sigma_source") or "relatório GNSS")])
-        chain["support_rows"] = rows
-
+        refs, local = det["references"], det["local"]
         normals = []
-        seg_rows = [["Segmento", "Δe (m)", "Δn (m)", "L (m)", "Azimute (SGL)", "νe", "νn"]]
+        seg_rows = []
         for i in range(len(local) - 1):
             de, dn = local[i + 1][0] - local[i][0], local[i + 1][1] - local[i][1]
             length = math.hypot(de, dn)
@@ -361,78 +427,65 @@ def build_pa_report(title: str, piece_id: str, snapshot: dict) -> bytes:
             _epsg(chain["utm_zone"], chain["hemisphere"])
         except ValueError:
             utm_ok = False
-        jac, sig, values = det["jacobian"], det["sigmas"], det["values"]
+        values = det["values"]
         n_pts = len(local)
         per_point = len(values) - 2 * n_pts == n_pts and n_pts > 1
-        for vi, (vert, base) in enumerate(zip(res["vertices"], det["base"])):
+        for vert, base in zip(res["vertices"], det["base"]):
             k, x, y, turn, factor, ref_idx = base
             P = refs[k]["name"]
             stored = stored_by_support.get(P)
             vcode = _code(stored) if stored else f"V (apoio {P})"
             d_used = values[2 * n_pts + k] if per_point else values[2 * n_pts]
-            block: list = [Paragraph(escape(f"Vértice {vcode} (apoio {P})"), vhead)]
-            lines = [f"P = {P}:  e = {_n(local[k][0], 4)}   n = {_n(local[k][1], 4)}   d = {_n(d_used, 4)} m"]
-            if 0 < k < n_pts - 1:
+            internal = 0 < k < n_pts - 1
+            rows: list[tuple[str, str]] = [("head", f"Cálculo (SGL, d = {_n(d_used, 4)} m)")]
+            e0, n0 = local[k][0], local[k][1]
+            if internal:
                 n1, n2 = normals[k - 1], normals[k]
                 dot = n1[0] * n2[0] + n1[1] * n2[1]
-                lines += [
-                    f"ν₁ ({refs[k - 1]['name']}→{P}) = ({_n(n1[0], 6)}; {_n(n1[1], 6)})",
-                    f"ν₂ ({P}→{refs[k + 1]['name']}) = ({_n(n2[0], 6)}; {_n(n2[1], 6)})",
-                    f"ν₁·ν₂ = {_n(dot, 6)}   δ = {_n(turn, 4)}°   fator 1/cos(δ/2) = {_n(factor, 6)}",
-                    f"e_V = {_n(local[k][0], 4)} + {_n(d_used, 4)} × ({_n(n1[0], 6)} + {_n(n2[0], 6)}) / (1 + {_n(dot, 6)}) = {_n(x, 4)}",
-                    f"n_V = {_n(local[k][1], 4)} + {_n(d_used, 4)} × ({_n(n1[1], 6)} + {_n(n2[1], 6)}) / (1 + {_n(dot, 6)}) = {_n(y, 4)}",
+                pair = lambda a, b: f"{_m(a, 6)}{'−' if b < 0 else '+'}{_n(abs(b), 6)}"  # noqa: E731
+                rows += [
+                    ("mono", f"ν₁·ν₂ = {_m(dot, 6)} · δ = {_n(turn, 4)}° · 1/cos(δ/2) = {_n(factor, 6)}"),
+                    ("mono", f"e_V = {_m(e0, 4)} + {_n(d_used, 4)} × ({pair(n1[0], n2[0])})/(1+{_m(dot, 6)}) = {_m(x, 4)}"),
+                    ("mono", f"n_V = {_m(n0, 4)} + {_n(d_used, 4)} × ({pair(n1[1], n2[1])})/(1+{_m(dot, 6)}) = {_m(y, 4)}"),
                 ]
-                checks = [(f"{refs[k - 1]['name']}–{P}", n1), (f"{P}–{refs[k + 1]['name']}", n2)]
+                checks = [(f"{_short(refs[k - 1]['name'])}–{_short(P)}", n1), (f"{_short(P)}–{_short(refs[k + 1]['name'])}", n2)]
             else:
                 nv = normals[0] if k == 0 else normals[-1]
-                seg = f"{P}–{refs[1]['name']}" if k == 0 else f"{refs[k - 1]['name']}–{P}"
-                lines += [
-                    f"ν ({seg}) = ({_n(nv[0], 6)}; {_n(nv[1], 6)})",
-                    f"e_V = {_n(local[k][0], 4)} + {_n(d_used, 4)} × {_n(nv[0], 6)} = {_n(x, 4)}",
-                    f"n_V = {_n(local[k][1], 4)} + {_n(d_used, 4)} × {_n(nv[1], 6)} = {_n(y, 4)}",
+                seg = (f"{_short(P)}–{_short(refs[1]['name'])}" if k == 0
+                       else f"{_short(refs[k - 1]['name'])}–{_short(P)}")
+                rows += [
+                    ("mono", f"ν = ({_m(nv[0], 6)}; {_m(nv[1], 6)})"),
+                    ("mono", f"e_V = {_m(e0, 4)} + {_n(d_used, 4)} × {_m(nv[0], 6)} = {_m(x, 4)}"),
+                    ("mono", f"n_V = {_m(n0, 4)} + {_n(d_used, 4)} × {_m(nv[1], 6)} = {_m(y, 4)}"),
                 ]
                 checks = [(seg, nv)]
+            rows.append(("head2", "Conferência das distâncias às retas de apoio"))
             for seg, nv in checks:
-                dist = (x - local[k][0]) * nv[0] + (y - local[k][1]) * nv[1]
-                lines.append(f"Conferência: distância de V à reta {seg} = {_n(dist, 4)} m (resíduo {_n(dist - d_used, 4)} m)")
+                dist = (x - e0) * nv[0] + (y - n0) * nv[1]
+                rows.append(("text", f"• dist. à reta {seg} = {_n(dist, 4)} m (resíduo {_m(dist - d_used, 4)})"))
             used = [refs[j] for j in ref_idx]
             hv = vert["height_m"]
-            lines.append("")
-            lines.append(f"h_V = ({' + '.join(_n(r['h']) for r in used)}) / {len(used)} = {_n(hv)} m   "
-                         f"(pontos {', '.join(r['name'] for r in used)})")
-            if vert.get("sigma_h_m") is not None:
-                lines.append(f"σh_V = √({' + '.join(_n(r['sigma_h']) + '²' for r in used)}) / {len(used)} = {_n(vert['sigma_h_m'])} m")
-            lines.append(f"Geodésicas na altitude h_V: φ = {_dms(vert['latitude'], 'N', 'S')}   λ = {_dms(vert['longitude'], 'E', 'W')}")
+            sh = vert.get("sigma_h_m")
+            rows.append(("text", f"h_V = {_m(hv)} m"
+                         + (f" · σh = {_n(sh)} m" if sh is not None else "")
+                         + f" (média de {', '.join(_short(r['name']) for r in used)})"))
+            rows.append(("text", f"φ = {_dms(vert['latitude'], 'N', 'S')} · λ = {_dms(vert['longitude'], 'E', 'W')}"))
+            hn = _num(stored.get("derived_physical_altitude_m")) if stored else None
             if vert.get("easting_m") is not None:
-                lines.append(f"UTM: E = {_n(vert['easting_m'])} m   N = {_n(vert['northing_m'])} m")
-            if stored and _num(stored.get("derived_physical_altitude_m")) is not None:
-                lines.append(f"Altitude física adotada na peça ({stored.get('derived_physical_model') or 'HN'}): "
-                             f"{_n(_num(stored['derived_physical_altitude_m']))} m (etapa de conversão altimétrica)")
-            block += [doc.formula_flowable(lines), Spacer(1, 5)]
-
+                rows.append(("text", f"E = {_ng(vert['easting_m'])} m · N = {_ng(vert['northing_m'])} m"
+                             + (f" · HN = {_m(hn)} m" if hn is not None else "")))
             limit, limit_txt = _limit_for(stored.get("boundary_type") if stored else None)
+            limits_used.add((limit, limit_txt))
             se, sn, sp = vert.get("sigma_e_m"), vert.get("sigma_n_m"), vert.get("sigma_horizontal_m")
-            if jac is not None:
-                rows = [["Variável x_j", "σ_j (m)", "∂e_V/∂x_j", "∂n_V/∂x_j", "(∂e·σ)² (m²)", "(∂n·σ)² (m²)"]]
-                for j, s in enumerate(sig):
-                    je, jn = jac[vi][j]
-                    if not s or (abs(je) < 1e-6 and abs(jn) < 1e-6):
-                        continue
-                    rows.append([labels[j], _n(s), _n(je, 6), _n(jn, 6), _n((je * s) ** 2, 6), _n((jn * s) ** 2, 6)])
-                rows.append(["Soma", "", "", "", _n(se ** 2, 6), _n(sn ** 2, 6)])
-                block += [doc.table_flowable(rows, [36 * mm, 22 * mm, 28 * mm, 28 * mm, 33 * mm, 33 * mm],
-                                             highlight=[len(rows) - 1]), Spacer(1, 5)]
-                ok = sp <= limit
+            if det.get("jacobian") is not None and sp is not None:
                 worst = sp if worst is None else max(worst, sp)
-                block.append(Paragraph(escape(
-                    f"σE = {_n(se)} m; σN = {_n(sn)} m; σP = √(σE² + σN²) = {_n(sp)} m, "
-                    + (f"inferior ao limite de {_n(limit, 2)} m ({limit_txt})." if ok else
-                       f"superior ao limite de {_n(limit, 2)} m ({limit_txt}).")), doc.body_left if ok else red_body))
+                ok = sp <= limit
+                rows.append(("raw", f"<b>Precisão:</b> σE = {_n(se)} · σN = {_n(sn)} · σP = {_n(sp)} m "
+                             + (f"&lt; {_n(limit, 2)} m ✓" if ok else f"&gt; {_n(limit, 2)} m ✗")))
                 if not ok:
                     issues.append(f"{vcode}: σP {_n(sp)} m acima do limite de {_n(limit, 2)} m.")
             else:
-                block.append(Paragraph("Precisão não propagada: falta o desvio-padrão de algum ponto P ou do afastamento.",
-                                       red_body))
+                rows.append(("flag", "Precisão não propagada: falta o desvio-padrão de algum ponto P ou do afastamento."))
                 issues.append(f"{vcode}: sem σ propagado.")
             status = "conferido"
             if stored:
@@ -443,123 +496,163 @@ def build_pa_report(title: str, piece_id: str, snapshot: dict) -> bytes:
                         diffs.append(f"posição difere {_n(dh, 4)} m")
                 h_store = _num(stored.get("ellipsoidal_height_m"))
                 if h_store is not None and abs(h_store - hv) > MATCH_TOLERANCE_M:
-                    diffs.append(f"h na peça {_n(h_store)} m (editado depois do cálculo)")
+                    diffs.append(f"h na peça {_m(h_store)} m (editado depois do cálculo)")
                 if diffs:
                     status = "difere da peça"
                     issues.append(f"{vcode}: valores da peça diferem do recálculo ({'; '.join(diffs)}).")
-                    block.append(Paragraph(escape("Atenção: " + "; ".join(diffs) + ". O recálculo usa os pontos P atuais da peça."),
-                                           red_body))
-            block.append(Spacer(1, 10))
-            flow.append(KeepTogether(block))
-            summary.append([vcode, P, _n(vert.get("easting_m")), _n(vert.get("northing_m")), _n(hv),
-                            _n(se), _n(sn), _n(vert.get("sigma_h_m")), _n(sp), status])
-        blocks.append((chain, flow))
+                    rows.append(("flag", "Atenção: " + "; ".join(diffs) + ". O recálculo usa os pontos P atuais da peça."))
+            kind = "ponto interno" if internal else "ponta livre"
+            chain["boxes"].append(doc.vertex_box(f"{vcode} — apoio {P} ({kind})", rows))
+            summary.append([vcode, _short(P), _ng(vert.get("easting_m")), _ng(vert.get("northing_m")), _m(hv),
+                            _n(se), _n(sn), _n(sh), _n(sp), status])
 
-    # Identificação ---------------------------------------------------------------------
-    doc.section("Identificação", min_space=20 * mm)
-    municipalities = ", ".join(str(m.get("name") if isinstance(m, dict) else m) for m in (top.get("municipalities") or []))
-    doc.kv([
-        ("Imóvel", property_name),
-        ("Proprietário", str(data.get("owner") or "—")),
-        ("Localização", str(data.get("address") or municipalities or "—")),
-        ("Responsável técnico", ts.rt_line(prof) or "—"),
-        ("Levantamento GNSS", " · ".join(x for x in [str(preview.get("filename") or ""),
-                                                     f"data {snapshot['survey_date']}" if snapshot.get("survey_date") else ""] if x) or "—"),
-        ("Sistema de referência", f"SIRGAS 2000, {zone_txt}; altitudes elipsoidais (h)"),
-        ("Vértices calculados", f"{n_v} vértice(s) V em {len(chains)} cadeia(s); maior σP = "
-                                + (f"{_n(worst)} m" if worst is not None else "não calculado")),
-    ])
-    if issues:
-        doc.note("Pendências", " ".join(issues), flag=True)
-    else:
-        doc.para("Os vértices foram recalculados a partir dos pontos P atualmente gravados na peça. Os resultados "
-                 "coincidem, até 1 mm, com as coordenadas e altitudes exportadas para a planilha SIGEF.")
+    # 1 Identificação ---------------------------------------------------------------
+    doc.section("Identificação", min_space=60)
+    rt = [" — ".join(x for x in [str(prof.get("full_name") or ""), str(prof.get("profession") or "")] if x),
+          " · ".join(x for x in [_crea(prof), f"Credenciado INCRA {prof['incra_code']}" if prof.get("incra_code") else ""] if x),
+          f"ART {prof['art']}" if prof.get("art") else ""]
+    survey = _date_br(snapshot.get("survey_date"))
+    gnss_src = str(project.get("name") or preview.get("filename") or "relatório GNSS")
+    doc.kv4([
+        ("Imóvel", ms.escape(_title_case(property_name)), "Localização", ms.escape(f"{city} – {uf}" if city and uf else (city or "—"))),
+        ("Proprietário", ms.escape(owner or "—"), "Ref. do cálculo", code),
+        ("Responsável técnico", "<br/>".join(ms.escape(x) for x in rt if x) or "—", "Data do cálculo", f"{when:%d/%m/%Y}"),
+        ("Levantamento GNSS", ms.escape(gnss_src + " — processamento GNSS") + (f",<br/>{survey}" if survey else ""),
+         "Sistema de referência", f"SIRGAS 2000 · UTM fuso {zone}<br/>altitudes elipsoidais (h)"),
+        ("Objeto", f"{n_v} vértices virtuais (V) em {len(chains)} cadeia{'s' if len(chains) != 1 else ''}<br/>"
+                   + (f"maior σP = {_n(worst)} m" if worst is not None else "σP não calculado"),
+         "Situação", "Recalculado e conferido — coincide, até 1 mm, com as coordenadas exportadas à planilha SIGEF"
+         if not issues else "Há pendências: ver nota abaixo do quadro"),
+    ], [85.1, 161.5, 85.1, 161.6])
+    for text in issues:
+        doc.flag(text)
 
-    # Método ----------------------------------------------------------------------------
+    # 2 Método --------------------------------------------------------------------
     doc.section("Método de cálculo")
     doc.para("Os vértices virtuais (V) não foram ocupados em campo. Cada um foi determinado por geometria analítica a "
-             "partir de pontos P medidos por GNSS ao longo do limite, deslocando a cadeia P de um afastamento conhecido "
-             "(paralela, MTGIR 2ª ed., 3.3.1). A sequência de cálculo é:")
+             "partir dos pontos P medidos por GNSS ao longo do limite, deslocando a cadeia P de um afastamento conhecido "
+             "(paralela — MTGIR 2ª ed., item 3.3.1). A sequência de cálculo é:")
     for line in [
-        "a) Coordenadas geodésicas (φ, λ, h) dos pontos P, extraídas do relatório GNSS processado.",
-        "b) Conversão para geocêntricas (X, Y, Z) e destas para o Sistema Geodésico Local (e, n, u), com origem na média "
-        "geocêntrica dos pontos da cadeia (MTGIR 3.8 b, 3.8.1 e 3.8.2). O cálculo plano é feito em (e, n), sem as "
-        "deformações da projeção UTM.",
-        "c) Para cada segmento P→P calcula-se o vetor normal unitário ν, que aponta para o lado da paralela.",
-        "d) Nos pontos internos, V fica à distância d dos dois segmentos que chegam ao ponto (interseção das duas "
-        "paralelas, fórmula da esquadria). Nas pontas livres, V é deslocado perpendicularmente ao segmento extremo; "
-        "uma ponta em marco M fica fixa e liga-se à paralela por segmento reto.",
-        "e) O V volta do SGL para geodésicas pela mesma origem, na altitude adotada, e daí para UTM.",
-        "f) Altitude elipsoidal do V = média das altitudes dos pontos que o definem (MTGIR 3.3 e 3.3.2).",
-        "g) Precisões propagadas em primeira ordem a partir dos desvios-padrão dos pontos P e do afastamento, observações "
-        "supostas não correlacionadas (NTGIR 3ª ed., 2.8); σP = √(σE² + σN²) (NTGIR 4.3).",
+        "a) extração das coordenadas geodésicas (φ, λ, h) dos pontos P do relatório GNSS processado;",
+        "b) conversão para geocêntricas (X, Y, Z) e destas para o Sistema Geodésico Local (e, n, u), com origem na "
+        "média geocêntrica da cadeia (MTGIR 3.8 b, 3.8.1 e 3.8.2) — o cálculo plano é feito em (e, n), sem as "
+        "deformações da projeção UTM;",
+        "c) para cada segmento P→P, cálculo do vetor normal unitário ν, orientado para o lado da paralela;",
+        "d) nos pontos internos, V resulta da interseção das duas paralelas (esquadria); nas pontas livres, V é "
+        "deslocado perpendicularmente ao segmento extremo; a ponta em marco M permanece fixa e liga-se à paralela "
+        "por segmento reto;",
+        "e) retorno do SGL às geodésicas pela mesma origem, na altitude adotada, e conversão para UTM;",
+        "f) altitude elipsoidal do V = média das altitudes dos pontos que o definem (MTGIR 3.3 e 3.3.2);",
+        "g) precisões propagadas em 1ª ordem a partir dos desvios-padrão dos pontos P e do afastamento, observações "
+        "supostas não correlacionadas (NTGIR 3ª ed., 2.8), com σP = √(σE² + σN²) (NTGIR 4.3).",
     ]:
-        doc.para(line, style=doc.body_left)
-    doc.formula(
-        "ν = s · (−Δn, Δe) / L      s = +1 paralela à esquerda, −1 à direita (sentido da cadeia)",
-        "V = P + d · (ν₁ + ν₂) / (1 + ν₁·ν₂)     (ponto interno)",
-        "V = P + d · ν                           (ponta livre)",
-        "δ = arccos(ν₁·ν₂)    |V − P| = d / cos(δ/2)",
-        "h_V = (Σ h_i) / m      σh_V = √(Σ σh_i²) / m",
-        "σE² = Σ (∂e_V/∂x_j · σ_j)²    σN² = Σ (∂n_V/∂x_j · σ_j)²    σP = √(σE² + σN²)",
-    )
-    doc.small_text("As derivadas parciais ∂e_V/∂x_j e ∂n_V/∂x_j são obtidas numericamente (diferenças centrais, passo de "
-                   "0,1 mm) sobre a mesma rotina que calculou o vértice; x_j são as coordenadas e e n de cada ponto P e o "
-                   "afastamento d.")
+        doc.item(line)
+    doc.gap(4)
+    doc.story.append(KeepTogether([doc.panel("Fórmulas empregadas", [
+        ("mono", ["ν = s·(−Δn, Δe)/L   (s = +1 à esquerda, −1 à direita, no sentido da cadeia)",
+                  "V = P + d·(ν₁ + ν₂)/(1 + ν₁·ν₂) — ponto interno   ·   V = P + d·ν — ponta livre",
+                  "δ = arccos(ν₁·ν₂)   ·   |V − P| = d/cos(δ/2)   ·   h_V = (Σ hᵢ)/m   ·   σh_V = √(Σ σhᵢ²)/m",
+                  "σE² = Σ (∂e_V/∂xⱼ·σⱼ)²   ·   σN² = Σ (∂n_V/∂xⱼ·σⱼ)²   ·   σP = √(σE² + σN²)"]),
+        ("note", ["As derivadas parciais são obtidas numericamente (diferenças centrais, passo de 0,1 mm) sobre a mesma "
+                  "rotina que calculou o vértice; xⱼ são as coordenadas e e n de cada ponto P e o afastamento d."]),
+    ], flowable=True), Spacer(1, 6)]))
 
-    # Cadeias ---------------------------------------------------------------------------
-    for chain, flow in blocks:
+    # 3 Cadeias -------------------------------------------------------------------
+    for chain in chains:
         res = chain.get("result")
-        doc.section(f"Cadeia {chain['index']}: {' – '.join(chain['chain'])}", min_space=70 * mm)
-        if res and chain.get("params"):
-            det = res["_detail"]
-            doc.kv(chain["params"])
-            doc.subsection("Pontos de apoio (GNSS)")
-            doc.table(chain["support_rows"], [18 * mm, 31 * mm, 31 * mm, 17 * mm, 15 * mm, 15 * mm, 15 * mm, 38 * mm])
-            doc.subsection("Sistema Geodésico Local")
-            o = res["calculation_frame"]
-            X0, Y0, Z0 = det["origin_xyz"]
-            R = det["rotation"]
-            doc.formula(
-                f"Origem (média geocêntrica de {len(det['references'])} pontos):",
-                f"X0 = {_n(X0)}   Y0 = {_n(Y0)}   Z0 = {_n(Z0)} m",
-                f"φ0 = {_dms(o['origin_latitude'], 'N', 'S')}   λ0 = {_dms(o['origin_longitude'], 'E', 'W')}   h0 = {_n(o['origin_height_m'])} m",
-                "[e n u]ᵀ = R · [X−X0  Y−Y0  Z−Z0]ᵀ",
-                *(f"{lab} | {_n(row[0], 9):>13} {_n(row[1], 9):>13} {_n(row[2], 9):>13} |"
-                  for lab, row in zip(("R =", "   ", "   "), R)),
-            )
-            rows = [["Ponto", "e (m)", "n (m)", "u (m)"]]
-            for r, l in zip(det["references"], det["local"]):
-                rows.append([r["name"], _n(l[0], 4), _n(l[1], 4), _n(l[2], 4)])
-            doc.table(rows, [45 * mm, 45 * mm, 45 * mm, 45 * mm])
-            doc.subsection(f"Segmentos e vetores normais (s = {'+1' if det['sign'] > 0 else '−1'})")
-            doc.table(chain["seg_rows"], [40 * mm, 23 * mm, 23 * mm, 21 * mm, 27 * mm, 23 * mm, 23 * mm])
-            sk = _sketch(chain, f["AmazonikaSans"], f["AmazonikaSansBold"])
-            if sk is not None:
-                doc.story += [KeepTogether([Paragraph(escape(doc.next_sub("Croqui")), doc.sub), sk]), Spacer(1, 10)]
-        if res and chain.get("params"):
-            doc.subsection("Cálculo dos vértices")
-        doc.story += flow
+        doc.section(f"Cadeia {chain['index']} — {chain['chain'][0]} → {chain['chain'][-1]}", min_space=150)
+        if not res:
+            doc.flag("Não foi possível refazer o cálculo desta cadeia com os dados atuais da peça: " + str(chain["error"]))
+            continue
+        det = res["_detail"]
+        side_txt = {"LEFT": "esquerda", "RIGHT": "direita"}.get(res.get("side") or "", "—")
+        mark = res.get("offset_from_mark")
+        src = {"DOC": "documento, σ = 0", "MEDIDO": "medição em campo"}.get(chain["offset_source"], "origem não informada")
+        if mark:
+            offset_txt = (f"{_n(mark['offset_m'])} m · σ = {_n(mark.get('offset_sigma_m'))} m<br/>(marco {mark['mark']} "
+                          f"ao alinhamento {mark['line'][0]}–{mark['line'][1]})")
+        elif res.get("offsets_m"):
+            offset_txt = "por ponto: " + ", ".join(f"{_short(n)} {_n(v)} m" for n, v in zip(chain["chain"], res["offsets_m"]) if v)
+        else:
+            offset_txt = f"{_n(res.get('offset_m'))} m · σ = {_n(res.get('offset_sigma_m'))} m<br/>({src})"
+        dt = _parse_dt(chain["calc"].get("generated_at"))
+        doc.kv4([
+            ("Código de posicionamento", str(res.get("method")), "Afastamento d", offset_txt),
+            ("Lado da paralela", ms.escape(f"{side_txt}, no sentido {chain['chain'][0]} → {chain['chain'][-1]}"),
+             "Pontas", ms.escape(_ends_text(res))),
+            ("Sequência", ms.escape(_sequence(chain["chain"])), "Cálculo", dt.strftime("%d/%m/%Y, %Hh%M") if dt else "—"),
+        ], [119.1, 175.7, 85.1, 113.4], center_values=True)
 
-    # Resumo e fundamentação ---------------------------------------------------------------
-    doc.section("Quadro-resumo dos vértices V")
-    doc.table([["Vértice", "Apoio", "E (m)", "N (m)", "h (m)", "σE", "σN", "σh", "σP", "Situação"]] + summary,
-              [28 * mm, 16 * mm, 22 * mm, 24 * mm, 16 * mm, 13 * mm, 13 * mm, 13 * mm, 13 * mm, 22 * mm])
-    doc.small_text("Coordenadas UTM e altitudes em metros, SIRGAS 2000. Valores do recálculo; a coluna Situação indica se "
-                   "coincidem (até 1 mm) com os gravados na peça e levados à ODS.")
-    doc.section("Referências normativas", min_space=90 * mm)
-    for ref in [
-        "INCRA. Manual Técnico para Georreferenciamento de Imóveis Rurais, 2ª ed.: 3.3, 3.3.1 e 3.3.2 (vértices por "
-        "geometria analítica, paralela e altitude); 3.8 b, 3.8.1 e 3.8.2 (cálculo no Sistema Geodésico Local).",
-        "INCRA. Norma Técnica para Georreferenciamento de Imóveis Rurais, 3ª ed.: 2.8 (precisão posicional por "
-        "propagação de covariâncias), 4.3 (σP = √(σφ² + σλ²)) e 4.4 (limites de 0,50, 3,00 e 7,50 m).",
-    ]:
-        doc.para(ref, style=doc.body_left)
+        doc.subsection("Pontos de apoio (GNSS)")
+        srcs = sorted({str(inp.get("sigma_source") or "") for inp in chain["inputs"]} - {""})
+        rows = []
+        for r, inp in zip(det["references"], chain["inputs"]):
+            rows.append([r["name"], _dms(r["lat"], "N", "S"), _dms(r["lon"], "E", "W"), _n(r["h"]),
+                         _n(r["sigma_e"]), _n(r["sigma_n"]), _n(r["sigma_h"]), str(inp.get("sigma_source") or "—")])
+        doc.data_table(["Ponto", "Latitude", "Longitude", "h (m)", "σE (m)", "σN (m)", "σh (m)", "Origem do σ"], rows,
+                       [79.4, 86, 94, 42, 36.5, 36.5, 36.5, 82.4])
+        doc.note("Desvios-padrão conforme relatório de processamento GNSS"
+                 + (f" ({', '.join(srcs)})." if srcs else "."))
+
+        doc.subsection("Sistema Geodésico Local (SGL)", min_space=120)
+        o = res["calculation_frame"]
+        X0, Y0, Z0 = det["origin_xyz"]
+        sgl_rows = [[r["name"], _n(l[0], 4), _n(l[1], 4), _n(l[2], 4)] for r, l in zip(det["references"], det["local"])]
+        doc.story += [doc.panel(f"Origem — média geocêntrica dos {len(det['references'])} pontos", [
+            ("text", [f"X0 = {_ng(X0)} m  ·  Y0 = {_ng(Y0)} m  ·  Z0 = {_ng(Z0)} m",
+                      f"φ0 = {_dms(o['origin_latitude'], 'N', 'S')}  ·  λ0 = {_dms(o['origin_longitude'], 'E', 'W')}  ·  "
+                      f"h0 = {_m(o['origin_height_m'])} m"]),
+            ("mono", ["[e n u]ᵀ = R · [X−X0  Y−Y0  Z−Z0]ᵀ   ·   matriz R conforme MTGIR 3.8.2, construída com φ0 e λ0"]),
+        ], flowable=True), doc.data_table(["Ponto", "e (m)", "n (m)", "u (m)"], sgl_rows, [1, 1, 1, 1], flowable=True),
+            Spacer(1, 6)]
+
+        doc.subsection(f"Segmentos e vetores normais (s = {'+1' if det['sign'] > 0 else '−1'})")
+        doc.data_table(["Segmento", "Δe (m)", "Δn (m)", "L (m)", "Azimute (SGL)", "νe", "νn"], chain["seg_rows"],
+                       [124.7, 51.1, 56.7, 56.7, 65.2, 69.5, 69.4])
+        doc.gap(4)
+
+        sk = _sketch(chain)
+        if sk is not None:
+            doc.story += [CondPageBreak(80 * mm + 60), doc.sub_heading("Croqui esquemático")]
+            doc.para("Disposição em cadeia única, com os pontos P (linha contínua) e a paralela calculada com os vértices V "
+                     "(linha tracejada), no plano do SGL (eixo n para o Norte), sem escala. "
+                     + ("Pontas livres com V perpendicular ao segmento extremo." if res.get("end_mode") == "PERPENDICULAR"
+                        and not (res.get("anchor_start") and res.get("anchor_end")) else ""))
+            doc.story += [Spacer(1, 4), sk, Spacer(1, 6)]
+
+        boxes = chain["boxes"]
+        if boxes:
+            doc.story.append(KeepTogether([CondPageBreak(60), doc.sub_heading("Cálculo dos vértices"), boxes[0]]))
+            for b in boxes[1:]:
+                doc.story += [Spacer(1, 4.5), KeepTogether([b])]
+            doc.gap(3)
+        if limits_used:
+            txt = "; ".join(f"{_n(lim, 2)} m ({t.replace('(NTGIR 4.4 b)', '— NTGIR 4.4, letra b').replace('(NTGIR 4.4 a)', '— NTGIR 4.4, letra a')})"
+                            for lim, t in sorted(limits_used))
+            ok_all = not any("acima do limite" in i for i in issues)
+            doc.note(f"Limite de precisão: {txt}. "
+                     + ("Todas as precisões propagadas estão abaixo do limite. " if ok_all else "")
+                     + "σh em metros.")
+
+    # 4 Quadro-resumo ---------------------------------------------------------------
+    doc.section("Quadro-resumo dos vértices", min_space=60 + 14 * (len(summary) + 1))
+    doc.data_table(["Vértice", "Apoio", "E (m)", "N (m)", "h (m)", "σE", "σN", "σh", "σP", "Situação"], summary,
+                   [79.4, 45.3, 70.9, 70.9, 45.3, 34.1, 34, 34, 34, 45.4])
+    doc.note("Coordenadas UTM e altitudes em metros, SIRGAS 2000. Valores do recálculo; a coluna Situação indica se "
+             "coincidem (até 1 mm) com os gravados na peça e levados à ODS do SIGEF.")
+
+    # 5 Referências e assinatura ---------------------------------------------------------
+    doc.section("Referências normativas", min_space=200)
+    doc.para("<b>INCRA.</b> Manual Técnico para Georreferenciamento de Imóveis Rurais, 2ª ed.: itens 3.3, 3.3.1 e "
+             "3.3.2 (vértices por geometria analítica, paralela e altitude); 3.8 b, 3.8.1 e 3.8.2 (cálculo no Sistema "
+             "Geodésico Local).", raw=True)
+    doc.para("<b>INCRA.</b> Norma Técnica para Georreferenciamento de Imóveis Rurais, 3ª ed.: 2.8 (precisão posicional "
+             "por propagação de covariâncias), 4.3 (σP = √(σφ² + σλ²)) e 4.4 (limites de 0,50, 3,00 e 7,50 m).", raw=True)
     doc.para(f"O enquadramento dos vértices no código de posicionamento {method_label} é de responsabilidade do "
-             "profissional que subscreve esta memória. A certificação do imóvel compete ao INCRA, por meio do SIGEF.",
-             style=doc.body_left)
-    place = str(data.get("address") or municipalities or "").split(",")[-1].strip()
-    months = ["janeiro", "fevereiro", "março", "abril", "maio", "junho", "julho", "agosto", "setembro", "outubro",
-              "novembro", "dezembro"]
-    doc.signature(((place + ", ") if place else "") + f"{now.day} de {months[now.month - 1]} de {now.year}.")
+             "profissional que subscreve esta memória. A certificação do imóvel compete ao INCRA, por meio do SIGEF.")
+    doc.signature(str(prof.get("full_name") or "Responsável técnico"), [
+        " — ".join(x for x in [str(prof.get("profession") or ""), _crea(prof)] if x),
+        " · ".join(x for x in [f"Credenciado INCRA {prof['incra_code']}" if prof.get("incra_code") else "",
+                               f"ART {prof['art']}" if prof.get("art") else ""] if x),
+    ])
     return doc.build()
