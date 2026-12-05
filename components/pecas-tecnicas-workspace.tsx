@@ -255,6 +255,10 @@ export type TopconDraft = {
   // Última análise de sobreposição (vale enquanto a assinatura da geometria e as parcelas substituídas forem as mesmas).
   overlap_review?: Record<string, unknown> & { signature: string; analyzed_at?: string };
   overlap_plans?: Record<string, Record<string, [number, number]>>;
+  // Pré-validação SIGEF e planta/memorial: valem enquanto a assinatura dos dados for a mesma.
+  sigef_prevalidation?: { signature: string; review: { status: string; errors: string[]; warnings: string[];
+    parcels: Array<{ number: string; area_ha: number }> } };
+  plant_pdf?: { key: string };
   ps4_closure?: { start: string; confirmed: boolean; signature?: string };
   ps4_selected_scene?: string;
   construction_skipped?: boolean;
@@ -437,7 +441,29 @@ type Props = {
   onSaveMemorial: (text: string | null) => void;
   loadedMemorialDraft?: string | null;
   loadedPieceId?: string | null;
+  /** Planta + memorial já emitidos para esta peça (documento salvo no servidor). */
+  savedPdfDocumentId?: string | null;
 };
+
+/** JSON estável: chaves ordenadas, nulos/indefinidos fora e números arredondados (1e-9).
+ * Assim a mesma peça, salva e reaberta, gera a mesma assinatura. */
+export function stableKey(value: unknown): string {
+  const norm = (v: unknown): unknown => {
+    if (v === null || v === undefined) return undefined;
+    if (typeof v === "number") return Number.isFinite(v) ? Math.round(v * 1e9) / 1e9 : String(v);
+    if (Array.isArray(v)) return v.map((x) => { const n = norm(x); return n === undefined ? null : n; });
+    if (typeof v === "object") {
+      const out: Record<string, unknown> = {};
+      for (const k of Object.keys(v as Record<string, unknown>).sort()) {
+        const n = norm((v as Record<string, unknown>)[k]);
+        if (n !== undefined) out[k] = n;
+      }
+      return out;
+    }
+    return v;
+  };
+  return JSON.stringify(norm(value)) ?? "";
+}
 
 // CPF 000.000.000-00 e CNPJ 00.000.000/0000-00: é o formato que a macro da planilha SIGEF confere.
 export function maskCpfCnpj(value: string): string {
@@ -1187,7 +1213,7 @@ export function PecasTecnicasWorkspace({
   elements, onToggleElement, declination, onDeclinationChange,
   surveyDate, onSurveyDateChange,
   onSavePiece: onSavePieceRaw, onSaveMemorial, loadedMemorialDraft, loadedPieceId,
-  loadedTopconDraft, loadedTopconRevision,
+  loadedTopconDraft, loadedTopconRevision, savedPdfDocumentId,
 }: Props) {
   const [stage, setStage] = useState(0);
   const [premiumStep, setPremiumStep] = useState(0);
@@ -2072,9 +2098,10 @@ export function PecasTecnicasWorkspace({
     setStage(premiumSteps[restoredStep]?.stage ?? (d.stage >= 0 && d.stage <= 4 ? d.stage : 0));
     setPremiumStep(restoredStep);
     setTopconReview(null);
-    setSigefParcelReview(null);
+    // A pré-validação salva volta; o botão da ODS final só libera se a assinatura atual for a mesma.
+    setSigefParcelReview(d.sigef_prevalidation?.review ?? null);
     setPb1OdsAudit(null);
-    setSigefValidatedSignature("");
+    setSigefValidatedSignature(d.sigef_prevalidation?.signature ?? "");
     setPa2Mode(false);
     setConstructionMethod(d.construction?.method === "PT8" ? "PT8" :
       d.construction?.method === "PA1" ? "PA1" : d.construction?.method === "PA2" ? "PA2" :
@@ -2119,6 +2146,9 @@ export function PecasTecnicasWorkspace({
     replaced_parcels: replacedParcelsText, replaced_justification: replacedJustification, replaced_kind: replacedKind, replaced_kinds: replacedKinds,
     ...(Object.keys(overlapPlans).length ? { overlap_plans: overlapPlans } : {}),
     ...(overlapReview ? { overlap_review: overlapReview as unknown as NonNullable<TopconDraft["overlap_review"]> } : {}),
+    ...(sigefParcelReview?.status === "PREVALIDATED" && sigefValidatedSignature
+      ? { sigef_prevalidation: { signature: sigefValidatedSignature, review: sigefParcelReview } } : {}),
+    ...(pdfReady ? { plant_pdf: { key: pdfKeyStored } } : {}),
     construction: {
       method: constructionMethod, pa2_variant: pa2Variant, pa_lines: paLines, pa_chains: paChains,
       witnesses: pa2Witnesses, distance: constructionDistance,
@@ -2344,7 +2374,7 @@ export function PecasTecnicasWorkspace({
   };
   const sigefSignature = () => {
     try {
-      return JSON.stringify({ identification: makeSigefIdentity(), parcels: parcelsForOds() });
+      return stableKey({ identification: makeSigefIdentity(), parcels: parcelsForOds() });
     } catch {
       return "";
     }
@@ -3443,7 +3473,7 @@ export function PecasTecnicasWorkspace({
       onDataChange("plantHeading","PLANTA PRELIMINAR PB1 — NÃO CERTIFICADA");
       onDataChange("memorialHeading","MEMORIAL PRELIMINAR PB1 — NÃO CERTIFICADO");
       setEditableMemorial("");setMemorialSaved(false);setMemorialDirty(false);
-      setPdfBlob(null);setPdfUrl(null);lastPdfKey.current="";
+      setPdfBlob(null);setPdfUrl(null);lastPdfKey.current="";restoredPdfKey.current="";
       setPb1AppliedSignature(pb1Signature);
       setPb1Notice("Parcela salva com "+newVertices.length+" vértices V. Confira abaixo os resultados e as pendências antes de avançar.");
     }catch(error){
@@ -3568,7 +3598,7 @@ export function PecasTecnicasWorkspace({
       setEditableMemorial("");
       setMemorialSaved(false);
       setMemorialDirty(false);
-      setPdfBlob(null);setPdfUrl(null);lastPdfKey.current="";
+      setPdfBlob(null);setPdfUrl(null);lastPdfKey.current="";restoredPdfKey.current="";
       setStage(1);setPremiumStep(STEP_AREAS);
       setSavedPieceNotice("Parcela preliminar M–V transferida: "+vertices.length+
         " vértices. Regere memorial e planta; SIGEF permanece pendente.");
@@ -3661,13 +3691,36 @@ export function PecasTecnicasWorkspace({
     setPdfBlob(null);
     setPdfUrl(null);
     lastPdfKey.current = "";
+    restoredPdfKey.current = "";
     if (urlRef.current) {
       URL.revokeObjectURL(urlRef.current);
       urlRef.current = null;
     }
   }, [loadedPieceId, loadedMemorialDraft]);
   const lastPdfKey = useRef("");
+  const restoredPdfKey = useRef("");
   const urlRef = useRef<string | null>(null);
+  // Ao reabrir a peça, recarrega a planta + memorial já emitida. Ela só vale se os dados
+  // atuais gerarem a mesma chave salva; se algo mudou, a etapa pede nova geração.
+  useEffect(() => {
+    const key = loadedTopconDraft?.plant_pdf?.key;
+    if (!loadedPieceId || !savedPdfDocumentId || !key) return;
+    let active = true;
+    fetch(`${getApiUrl()}/tools/documents/${savedPdfDocumentId}`, { credentials: "include", cache: "no-store" })
+      .then((r) => (r.ok ? r.blob() : null))
+      .then((blob) => {
+        if (!active || !blob || blob.size === 0) return;
+        const url = URL.createObjectURL(blob);
+        if (urlRef.current) URL.revokeObjectURL(urlRef.current);
+        urlRef.current = url;
+        lastPdfKey.current = "";
+        restoredPdfKey.current = key;
+        setPdfBlob(blob);
+        setPdfUrl(url);
+      })
+      .catch(() => {});
+    return () => { active = false; };
+  }, [loadedPieceId, loadedTopconRevision, savedPdfDocumentId]);
   const memorialCallbackRef = useRef(onGenerateMemorial);
   const pdfCallbackRef = useRef(onBuildPdf);
   memorialCallbackRef.current = onGenerateMemorial;
@@ -3739,18 +3792,33 @@ export function PecasTecnicasWorkspace({
         .map(number => topconBoundary.filter(point => point.parcel_number === number)
           .map(point => point.sigef_vertex_code || point.name))
       : [];
-  const commonKey = JSON.stringify({
+  const commonKey = stableKey({
     selected: selectedIds,
     polygons: chosen,
     title: data.title, plantHeading: data.plantHeading,
     memorialHeading: data.memorialHeading, owner: data.owner,
     rg: data.rg, cpf: data.cpf, address: data.address, croqui: data.croqui, rtProfile,
   });
-  const pdfKey = JSON.stringify({
+  const pdfKey = stableKey({
     commonKey, format: data.format, orientation: data.orientation,
     scale: data.scale, customScale: data.customScale, layoutTemplate: data.layoutTemplate, rasterKey, elements, declination, surveyDate, situationKey, situationToken: situationSaved?.token, memorialRevision: memorialSaved ? editableMemorial : null,
   });
-  const pdfReady = Boolean(pdfBlob && lastPdfKey.current === pdfKey);
+  // Mesma chave sem a vista do mapa: é a que vale para a planta salva ao reabrir a peça
+  // (reabrir reposiciona o mapa, mas a planta emitida continua a mesma).
+  const pdfKeyStored = stableKey({ ...JSON.parse(pdfKey), rasterKey: undefined });
+  const pdfReady = Boolean(pdfBlob && (lastPdfKey.current === pdfKey
+    || (restoredPdfKey.current !== "" && restoredPdfKey.current === pdfKeyStored)));
+  const finalOdsReady = !reviewedOdsBusy && sigefParcelReview?.status === "PREVALIDATED"
+    && sigefValidatedSignature === sigefSignature() && Boolean(overlapReview) && overlapReviewCurrent()
+    && !overlapReview?.blocks_final_ods && !sigefUnverifiedMissing;
+  function finalOdsBlocker(): string {
+    if (sigefParcelReview?.status !== "PREVALIDATED") return "falta a pré-validação de identificação e geometria.";
+    if (sigefValidatedSignature !== sigefSignature()) return "os dados mudaram depois da pré-validação; pré-valide de novo.";
+    if (!overlapReview || !overlapReviewCurrent()) return "rode a análise de sobreposições com os dados atuais.";
+    if (overlapReview.blocks_final_ods) return "há sobreposição que impede a ODS.";
+    if (sigefUnverifiedMissing) return "há base de verificação SIGEF pendente.";
+    return "";
+  }
   // ---- Dependência entre etapas (cada uma vale só com os dados atuais) ----
   const altitudeNeeded = () => topconBoundary.filter((point) => topconPreview?.points.some((o) => o.name === point.name)
     || (Boolean(point.derived_calculation) && !["PS4", "PB1", "PS1"].includes(point.sigef_method)
@@ -3834,6 +3902,7 @@ export function PecasTecnicasWorkspace({
       setPdfBlob(blob);
       setPdfUrl(url);
       lastPdfKey.current = requestedKey;
+      restoredPdfKey.current = "";
     } catch (error) {
       setPdfError(error instanceof Error
         ? error.message : "Falha ao gerar planta e memorial.");
@@ -5384,12 +5453,11 @@ export function PecasTecnicasWorkspace({
                   <small>{pb1OdsAudit.notice}</small>
                 </div>}
               {overlapSection}
-              <button type="button" className="pecas-primary" disabled={reviewedOdsBusy||sigefParcelReview?.status!=="PREVALIDATED"||sigefValidatedSignature!==sigefSignature()||!overlapReview||!overlapReviewCurrent()||overlapReview.blocks_final_ods||sigefUnverifiedMissing} onClick={()=>void downloadReviewedOds()}>{reviewedOdsBusy?"Gerando…":"Gerar ODS final"}</button>
+              <button type="button" className="pecas-primary" disabled={!finalOdsReady} onClick={()=>void downloadReviewedOds()}>{reviewedOdsBusy?"Gerando…":"Gerar ODS final"}</button>
+              {!finalOdsReady&&!reviewedOdsBusy&&<p className="pecas-note">ODS final: {finalOdsBlocker()}</p>}
               {reviewedOdsError&&<p role="alert" className="pecas-warning">{reviewedOdsError}</p>}
               {reviewedOdsNotice&&<p role="status">{reviewedOdsNotice}</p>}
             </section>
-            {pb1Draft.length>0&&<button type="button" className="pecas-secondary" disabled={actionBusy} onClick={()=>void downloadPb1Report()}>Baixar relatório técnico PB1 (PDF)</button>}
-            {hasPaChainVertices&&<button type="button" className="pecas-secondary" disabled={actionBusy} onClick={()=>void downloadPaReport()}>Baixar relatório de cálculo PA1 (PDF)</button>}
             <p>Documentos gerados pelos serviços existentes. As exportações vetoriais são feitas individualmente por polígono.</p>
             <div className="pecas-export-grid">
               <button disabled={!pdfReady || actionBusy} onClick={() => { if (pdfReady && pdfBlob) downloadBlob(pdfBlob, `${fileSlug(data.title)}-planta-memorial.pdf`); }}>
@@ -5408,16 +5476,21 @@ export function PecasTecnicasWorkspace({
                 <Download size={17} />
                 {blankOdsBusy?"Baixando modelo...":"Baixar modelo SIGEF (ODS em branco)"}
               </button>
-              <button disabled={!sigefAvailable || actionBusy || hasProvisionalPs4Parcel || ps4SigefIncomplete}
-                onClick={() => void runAction(onDownloadSigef)}>
-                <Download size={17} /> ODS preenchida · somente dados validados
+              <button type="button" disabled={!finalOdsReady} title={finalOdsReady ? undefined : finalOdsBlocker()}
+                onClick={() => void downloadReviewedOds()}>
+                <Download size={17} /> {reviewedOdsBusy ? "Gerando ODS final..." : "ODS final SIGEF (pré-validada)"}
               </button>
+              {hasPaChainVertices && <button type="button" disabled={actionBusy} onClick={() => void downloadPaReport()}>
+                <FileText size={17} /> Relatório de cálculo PA1 (PDF)
+              </button>}
+              {pb1Draft.length > 0 && <button type="button" disabled={actionBusy} onClick={() => void downloadPb1Report()}>
+                <FileText size={17} /> Relatório técnico PB1 (PDF)
+              </button>}
             </div>
             {workingOdsError && <p role="alert" className="pecas-warning">{workingOdsError}</p>}
             {blankOdsError && <p role="alert" className="pecas-warning">{blankOdsError}</p>}
             <p className="pecas-note">O modelo em branco pode ser baixado a qualquer momento.
               A planilha preenchida depende de dados reais, incluindo h, coordenadas e precisão; HN estimada não substitui h SIGEF.</p>
-            {!sigefAvailable && <p className="pecas-note">A exportação ODS SIGEF exige uma análise espacial registrada e a permissão correspondente. Conclua a análise no módulo existente para habilitá-la.</p>}
             {ps4SigefIncomplete && <p className="pecas-warning" role="status">
               Os vértices PS4 ainda não têm todos os atributos exigidos para a ODS preenchida:
               acurácia horizontal revisada, altura elipsoidal h e sigmas individuais.
@@ -5477,7 +5550,14 @@ export function PecasTecnicasWorkspace({
             }}>
             Avançar <ArrowRight size={16} />
           </button>}
-          {premiumStep === 9 && <button className="pecas-primary" type="button" onClick={onClose}>
+          {premiumStep === 9 && <button className="pecas-primary" type="button" disabled={actionBusy}
+            onClick={() => void runAction(async () => {
+              // Salva tudo (sobreposição, pré-validação, planta e memorial) antes de fechar.
+              onSaveMemorial(editableMemorial.trim() ? editableMemorial : null);
+              await onSavePiece(editableMemorial.trim() ? editableMemorial : "", draftForSave());
+              setSavedPieceNotice("Peça salva no servidor");
+              onClose();
+            })}>
             <Map size={16} /> Concluir e voltar ao mapa
           </button>}
         </div>

@@ -4042,6 +4042,7 @@ export function GeoMap({ onGeometryChange, layers, incraUf, resetNonce = 0, hide
         loadedPieceId={currentPieceId}
         loadedMemorialDraft={loadedMemorialDraft}
         loadedTopconDraft={loadedTopconDraft}
+        savedPdfDocumentId={lastGeneratedPdfId}
         loadedTopconRevision={loadedTopconRevision}
         sigefAvailable={Boolean(analysisId)}
       />
