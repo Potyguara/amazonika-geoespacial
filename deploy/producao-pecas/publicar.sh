@@ -194,7 +194,7 @@ df -h /var/lib/docker | tail -1 | sed 's/^/   /'
 docker exec "$DB_CT" sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "select pg_size_pretty(pg_database_size(current_database()))"' | sed 's/^/   banco: /'
 echo ">> Banco: cópia da produção num container temporário"
 NET=geo-teste-$SHORT; TDB=geo-teste-db-$SHORT; TAPI=geo-teste-api-$SHORT
-limpar() { docker rm -f "$TAPI" "$TDB" >/dev/null 2>&1 || true; docker network rm "$NET" >/dev/null 2>&1 || true; }
+limpar() { docker rm -fv "$TAPI" "$TDB" >/dev/null 2>&1 || true; docker network rm "$NET" >/dev/null 2>&1 || true; }
 trap limpar EXIT
 limpar
 docker network create --internal "$NET" >/dev/null
