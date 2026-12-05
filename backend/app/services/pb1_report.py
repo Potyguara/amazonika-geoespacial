@@ -25,19 +25,21 @@ def build_pb1_report(title, piece_id, snapshot, paths):
     calculated = {p["vertex_id"]:p for p in preview.get("points",[]) if p.get("vertex_id")}
     if preview.get("color_sha256") != (assets.get("pb1_color") or {}).get("sha256") or preview.get("dtm_sha256") != (assets.get("pb1_dtm") or {}).get("sha256"):
         calculated = {}
-    from app.services import report_style as rs
+    from app.services import technical_report_style as ts
     import re
     emitted = datetime.now(timezone.utc).astimezone(timezone(timedelta(hours=-3)))
-    doc = rs.HouseReport(
-        kicker="Relatório técnico · Vértices PB1",
-        title="Cálculo de vértices PB1",
-        subtitle=str(title or "Imóvel"),
-        header_title="Relatório técnico PB1",
-        code=f"PB1-{emitted:%Y}-{str(piece_id).replace('-', '')[:8].upper()}",
-        highlight_label="Vértices calculados",
-        highlight_value=f"{len(vertices)} V",
-        highlight_meta=("PRELIMINAR", "SIRGAS 2000"),
-        pdf_title=f"Relatório técnico PB1 · {title}",
+    data = snapshot.get("data") or {}
+    rt = snapshot.get("professional") or {}
+    name_ = str(data.get("title") or title or "Imóvel")
+    doc = ts.TechnicalReport(
+        doc_type="Relatório técnico preliminar",
+        title="Determinação de vértices PB1",
+        subtitle=name_,
+        running_title=f"Relatório técnico PB1 · {name_}",
+        reference=f"PB1-{emitted:%Y}-{str(piece_id).replace('-', '')[:8].upper()}",
+        issued=emitted.strftime("%d/%m/%Y"),
+        rt=rt,
+        pdf_title=f"Relatório técnico PB1 · {name_}",
     )
     story = doc.story
     def p(value, style="Normal"):
@@ -52,15 +54,13 @@ def build_pb1_report(title, piece_id, snapshot, paths):
     def num(x):
         return "—" if x is None else f"{float(x):.3f}".replace(".", ",")
     def table(rows,widths):
-        k = rs.CONTENT_W / sum(widths)
+        k = ts.CONTENT_W / sum(widths)
         doc.table([[str(v) for v in row] for row in rows], [w * k for w in widths])
-    doc.cards([("Vértices PB1", str(len(vertices)), "green"),
-               ("Conversões calculadas", str(len(calculated)), "green" if calculated else "red"),
-               ("Situação", "Preliminar", "red")])
-    doc.section("Identificação", min_space=20 * rs.mm)
-    doc.kv([("Imóvel", str(title or "—")), ("Peça", str(piece_id)),
-            ("Emissão", emitted.strftime("%d/%m/%Y %H:%M") + " (Brasília)")])
-    doc.notice("Preliminar", "Sujeito à revisão do responsável técnico. Não equivale a aprovação RT nem a certificação SIGEF.", "amber")
+    doc.section("Identificação", min_space=20 * ts.mm)
+    doc.kv([("Imóvel", name_), ("Proprietário", str(data.get("owner") or "—")),
+            ("Responsável técnico", ts.rt_line(rt) or "—"),
+            ("Vértices PB1", f"{len(vertices)} vértice(s); {len(calculated)} conversão(ões) altimétrica(s) calculada(s)")])
+    doc.para("Documento preliminar, sujeito à revisão do responsável técnico. Não equivale à certificação do SIGEF.")
     p("1. Origem e parâmetros declarados","Heading2")
     for k,label in [("product","Produto"),("sheet","Folhas INOM/MI"),("scale","Escala"),("pec","PEC"),("accuracy_reference","Documento de exatidão"),("vertical_kind","Tipo de altitude"),("vertical_datum","Datum vertical"),("source_model","Modelo original"),("vertical_reference","Documento vertical")]:
         p(label+": "+val(source.get(k)))
@@ -173,7 +173,5 @@ def build_pb1_report(title, piece_id, snapshot, paths):
         p("7. Revisão e responsabilidade técnica","Heading2")
         p("Resultados disponíveis: "+str(len(calculated))+" conversões na prévia vinculada aos rasters. A exatidão deve ser fundamentada por documentação ou avaliação técnica adequada. Ajustes empíricos sem validação externa permanecem preliminares. Não equivale a aprovação RT ou certificação SIGEF.")
         p("Referência do cálculo: "+val(preview.get("calculated_at")))
-        p("Responsável técnico: __________________________________")
-        p("Registro profissional / ART: ____________________________")
-        p("Assinatura e data: _____________________________________")
+        doc.signature()
         return doc.build()

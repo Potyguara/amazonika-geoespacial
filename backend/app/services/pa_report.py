@@ -20,7 +20,7 @@ from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.units import mm
 from reportlab.platypus import KeepTogether, Paragraph, Spacer
 
-from app.services import report_style as rs
+from app.services import technical_report_style as ts
 from app.services.pa_offset_intersection import PRECISION_LIMITS_M, _epsg, offset_polyline
 
 GREY = colors.HexColor("#5b6670")
@@ -72,6 +72,14 @@ def _az(de: float, dn: float) -> str:
 def _pre(text: str) -> str:
     """Escapa e preserva espaços repetidos (alinhamento das linhas de fórmula)."""
     return re.sub(r" {2,}", lambda m: "&nbsp;" * len(m.group()), escape(text))
+
+
+def _when(value) -> str:
+    try:
+        dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        return dt.astimezone(timezone(timedelta(hours=-3))).strftime("%d/%m/%Y %H:%M")
+    except (TypeError, ValueError):
+        return "—"
 
 
 def _num(value):
@@ -192,7 +200,7 @@ def collect_chains(snapshot: dict) -> list[dict]:
 # ---------------------------------------------------------------------------
 
 
-W = rs.CONTENT_W
+W = ts.CONTENT_W
 
 
 def _sketch(chain: dict, font: str, bold: str) -> Drawing | None:
@@ -216,7 +224,7 @@ def _sketch(chain: dict, font: str, bold: str) -> Drawing | None:
     tx = lambda x: ox + (x - minx) * scale  # noqa: E731
     ty = lambda y: oy + (y - miny) * scale  # noqa: E731
     d = Drawing(w, h)
-    d.add(Rect(0, 0, w, h, strokeColor=rs.LINE, fillColor=rs.CARD_BG, strokeWidth=0.5))
+    d.add(Rect(0, 0, w, h, strokeColor=ts.HAIR, fillColor=None, strokeWidth=0.5))
     d.add(PolyLine([c for x, y in pts for c in (tx(x), ty(y))], strokeColor=GREY, strokeWidth=1))
     v_line = [c for x, y in vs for c in (tx(x), ty(y))]
     if detail["start_mode"] == "NONE":
@@ -224,21 +232,21 @@ def _sketch(chain: dict, font: str, bold: str) -> Drawing | None:
     if detail["last_mode"] == "NONE":
         v_line += [tx(pts[-1][0]), ty(pts[-1][1])]
     if len(v_line) >= 4:
-        d.add(PolyLine(v_line, strokeColor=rs.GREEN, strokeWidth=1.3, strokeDashArray=[4, 2]))
+        d.add(PolyLine(v_line, strokeColor=ts.INK, strokeWidth=1.1, strokeDashArray=[4, 2]))
     for (x, y), b in zip(vs, detail["base"]):
         px, py = pts[b[0]]
-        d.add(Line(tx(px), ty(py), tx(x), ty(y), strokeColor=rs.GOLD, strokeWidth=0.5, strokeDashArray=[1, 1.5]))
+        d.add(Line(tx(px), ty(py), tx(x), ty(y), strokeColor=ts.HAIR, strokeWidth=0.5, strokeDashArray=[1, 1.5]))
     for (x, y), name in zip(pts, names):
         d.add(Circle(tx(x), ty(y), 2.2, fillColor=colors.white, strokeColor=GREY, strokeWidth=0.8))
         d.add(String(tx(x) + 3, ty(y) - 8, name, fontName=font, fontSize=6.2, fillColor=GREY))
     for (x, y), b in zip(vs, detail["base"]):
-        d.add(Rect(tx(x) - 2, ty(y) - 2, 4, 4, fillColor=rs.GREEN, strokeColor=rs.GREEN))
+        d.add(Rect(tx(x) - 2, ty(y) - 2, 4, 4, fillColor=ts.INK, strokeColor=ts.INK))
         d.add(String(tx(x) + 3, ty(y) + 3, stored.get(names[b[0]], "V"), fontName=bold, fontSize=6.2,
-                     fillColor=rs.GREEN))
+                     fillColor=ts.INK))
     nx, ny = w - 9 * mm, h - 16 * mm
-    d.add(Line(nx, ny, nx, ny + 9 * mm, strokeColor=rs.GREEN_DARK, strokeWidth=0.8))
-    d.add(String(nx - 2, ny + 10 * mm, "N", fontName=bold, fontSize=7, fillColor=rs.GREEN_DARK))
-    d.add(String(5, 5, "P medidos (cinza) · paralela calculada com os V (verde tracejado) · eixos do SGL · sem escala",
+    d.add(Line(nx, ny, nx, ny + 9 * mm, strokeColor=ts.INK, strokeWidth=0.8))
+    d.add(String(nx - 2, ny + 10 * mm, "N", fontName=bold, fontSize=7, fillColor=ts.INK))
+    d.add(String(5, 5, "Pontos P medidos (linha contínua) e paralela calculada com os vértices V (tracejada). Eixos do SGL, sem escala.",
                  fontName=font, fontSize=6, fillColor=GREY))
     return d
 
@@ -267,19 +275,19 @@ def build_pa_report(title: str, piece_id: str, snapshot: dict) -> bytes:
     zone_txt = f"UTM {project.get('utm_zone') or '—'}{project.get('hemisphere') or ''}"
     n_v = sum(len(c["result"]["vertices"]) if c.get("result") else len(c["stored"]) for c in chains)
 
-    doc = rs.HouseReport(
-        kicker="Relatório técnico · Memória de cálculo",
-        title=f"Vértices virtuais {method_label}",
+    doc = ts.TechnicalReport(
+        doc_type="Memória de cálculo",
+        title=f"Vértices virtuais determinados por paralela ({method_label})",
         subtitle=property_name,
-        header_title=f"Memória de cálculo {method_label}",
-        code=code,
-        highlight_label="Vértices calculados",
-        highlight_value=f"{n_v} V",
-        highlight_meta=(method_label, f"SIRGAS 2000 · {zone_txt}"),
+        running_title=f"Memória de cálculo {method_label} · {property_name}",
+        reference=code,
+        issued=now.strftime("%d/%m/%Y"),
+        rt=prof,
         pdf_title=f"Memória de cálculo {method_label} · {property_name}",
     )
     f = doc.f
-    red_body = ParagraphStyle("red", parent=doc.body_left, textColor=rs.RED)
+    red_body = ParagraphStyle("red", parent=doc.body_left, textColor=ts.FLAG)
+    vhead = ParagraphStyle("vh", parent=doc.sub, fontSize=8.4, spaceBefore=4)
 
     # Cálculo primeiro, para os cartões da capa -----------------------------------
     summary: list[list[str]] = []
@@ -326,7 +334,7 @@ def build_pa_report(title: str, piece_id: str, snapshot: dict) -> bytes:
             ("Lado da paralela", f"{side_txt} (no sentido {chain['chain'][0]} → {chain['chain'][-1]})"),
             ("Afastamento d", offset_txt),
             ("Pontas", "; ".join(ends)),
-            ("Calculado em", str(calc.get("generated_at") or "—")[:19].replace("T", " ") + " UTC"),
+            ("Calculado em", _when(calc.get("generated_at"))),
         ]
 
         rows = [["Ponto", "Latitude", "Longitude", "h (m)", "σE (m)", "σN (m)", "σh (m)", "Origem do σ"]]
@@ -362,7 +370,7 @@ def build_pa_report(title: str, piece_id: str, snapshot: dict) -> bytes:
             stored = stored_by_support.get(P)
             vcode = _code(stored) if stored else f"V (apoio {P})"
             d_used = values[2 * n_pts + k] if per_point else values[2 * n_pts]
-            block: list = [Paragraph(escape(f"Vértice {vcode} · apoio {P}"), doc.sub)]
+            block: list = [Paragraph(escape(f"Vértice {vcode} (apoio {P})"), vhead)]
             lines = [f"P = {P}:  e = {_n(local[k][0], 4)}   n = {_n(local[k][1], 4)}   d = {_n(d_used, 4)} m"]
             if 0 < k < n_pts - 1:
                 n1, n2 = normals[k - 1], normals[k]
@@ -416,12 +424,10 @@ def build_pa_report(title: str, piece_id: str, snapshot: dict) -> bytes:
                                              highlight=[len(rows) - 1]), Spacer(1, 5)]
                 ok = sp <= limit
                 worst = sp if worst is None else max(worst, sp)
-                block.append(doc.card_flowables([
-                    ("σE", f"{_n(se)} m", "green"), ("σN", f"{_n(sn)} m", "green"),
-                    ("σP", f"{_n(sp)} m", "green" if ok else "red"),
-                    ("Limite", "atende" if ok else "não atende", "green" if ok else "red"),
-                ]))
-                block.append(Paragraph(escape(f"σP = √(σE² + σN²). Limite de {_n(limit, 2)} m: {limit_txt}."), doc.small))
+                block.append(Paragraph(escape(
+                    f"σE = {_n(se)} m; σN = {_n(sn)} m; σP = √(σE² + σN²) = {_n(sp)} m, "
+                    + (f"inferior ao limite de {_n(limit, 2)} m ({limit_txt})." if ok else
+                       f"superior ao limite de {_n(limit, 2)} m ({limit_txt}).")), doc.body_left if ok else red_body))
                 if not ok:
                     issues.append(f"{vcode}: σP {_n(sp)} m acima do limite de {_n(limit, 2)} m.")
             else:
@@ -449,35 +455,28 @@ def build_pa_report(title: str, piece_id: str, snapshot: dict) -> bytes:
                             _n(se), _n(sn), _n(vert.get("sigma_h_m")), _n(sp), status])
         blocks.append((chain, flow))
 
-    # Página 1 --------------------------------------------------------------------------
-    doc.cards([
-        ("Vértices V", str(n_v), "green"),
-        ("Cadeias", str(len(chains)), "green"),
-        ("Maior σP", f"{_n(worst)} m" if worst is not None else "—",
-         "red" if worst is not None and worst > PRECISION_LIMITS_M["ARTIFICIAL"] else "green"),
-        ("Pendências", str(len(issues)), "red" if issues else "green"),
-    ])
+    # Identificação ---------------------------------------------------------------------
     doc.section("Identificação", min_space=20 * mm)
     municipalities = ", ".join(str(m.get("name") if isinstance(m, dict) else m) for m in (top.get("municipalities") or []))
     doc.kv([
         ("Imóvel", property_name),
         ("Proprietário", str(data.get("owner") or "—")),
         ("Localização", str(data.get("address") or municipalities or "—")),
-        ("Responsável técnico", " · ".join(x for x in [str(prof.get("full_name") or ""), _professional(prof)] if x) or "—"),
+        ("Responsável técnico", ts.rt_line(prof) or "—"),
         ("Levantamento GNSS", " · ".join(x for x in [str(preview.get("filename") or ""),
                                                      f"data {snapshot['survey_date']}" if snapshot.get("survey_date") else ""] if x) or "—"),
-        ("Referencial", f"SIRGAS 2000 · {zone_txt} · altitudes elipsoidais (h)"),
-        ("Emissão", now.strftime("%d/%m/%Y %H:%M") + " (Brasília) · código " + code),
+        ("Sistema de referência", f"SIRGAS 2000, {zone_txt}; altitudes elipsoidais (h)"),
+        ("Vértices calculados", f"{n_v} vértice(s) V em {len(chains)} cadeia(s); maior σP = "
+                                + (f"{_n(worst)} m" if worst is not None else "não calculado")),
     ])
     if issues:
-        doc.notice("Pendências encontradas", " ".join(issues))
+        doc.note("Pendências", " ".join(issues), flag=True)
     else:
-        doc.notice("Recálculo conferido",
-                   "Todos os vértices V foram recalculados com os pontos P atuais da peça e coincidem (até 1 mm) "
-                   "com os valores gravados e levados à ODS. As precisões atendem ao limite aplicável.", "green")
+        doc.para("Os vértices foram recalculados a partir dos pontos P atualmente gravados na peça. Os resultados "
+                 "coincidem, até 1 mm, com as coordenadas e altitudes exportadas para a planilha SIGEF.")
 
     # Método ----------------------------------------------------------------------------
-    doc.section("Método e fórmulas")
+    doc.section("Método de cálculo")
     doc.para("Os vértices virtuais (V) não foram ocupados em campo. Cada um foi determinado por geometria analítica a "
              "partir de pontos P medidos por GNSS ao longo do limite, deslocando a cadeia P de um afastamento conhecido "
              "(paralela, MTGIR 2ª ed., 3.3.1). A sequência de cálculo é:")
@@ -511,7 +510,7 @@ def build_pa_report(title: str, piece_id: str, snapshot: dict) -> bytes:
     # Cadeias ---------------------------------------------------------------------------
     for chain, flow in blocks:
         res = chain.get("result")
-        doc.section(f"Cadeia {chain['index']} · {' → '.join(chain['chain'])}", min_space=70 * mm)
+        doc.section(f"Cadeia {chain['index']}: {' – '.join(chain['chain'])}", min_space=70 * mm)
         if res and chain.get("params"):
             det = res["_detail"]
             doc.kv(chain["params"])
@@ -537,27 +536,30 @@ def build_pa_report(title: str, piece_id: str, snapshot: dict) -> bytes:
             doc.table(chain["seg_rows"], [40 * mm, 23 * mm, 23 * mm, 21 * mm, 27 * mm, 23 * mm, 23 * mm])
             sk = _sketch(chain, f["AmazonikaSans"], f["AmazonikaSansBold"])
             if sk is not None:
-                doc.story += [KeepTogether([Paragraph("Croqui da cadeia", doc.sub), sk]), Spacer(1, 10)]
-            doc.subsection("Cálculo de cada vértice")
+                doc.story += [KeepTogether([Paragraph(escape(doc.next_sub("Croqui")), doc.sub), sk]), Spacer(1, 10)]
+        if res and chain.get("params"):
+            doc.subsection("Cálculo dos vértices")
         doc.story += flow
 
     # Resumo e fundamentação ---------------------------------------------------------------
-    doc.section("Resumo dos vértices V")
+    doc.section("Quadro-resumo dos vértices V")
     doc.table([["Vértice", "Apoio", "E (m)", "N (m)", "h (m)", "σE", "σN", "σh", "σP", "Situação"]] + summary,
               [28 * mm, 16 * mm, 22 * mm, 24 * mm, 16 * mm, 13 * mm, 13 * mm, 13 * mm, 13 * mm, 22 * mm])
     doc.small_text("Coordenadas UTM e altitudes em metros, SIRGAS 2000. Valores do recálculo; a coluna Situação indica se "
                    "coincidem (até 1 mm) com os gravados na peça e levados à ODS.")
-    doc.section("Fundamentação", min_space=90 * mm)
+    doc.section("Referências normativas", min_space=90 * mm)
     for ref in [
         "INCRA. Manual Técnico para Georreferenciamento de Imóveis Rurais, 2ª ed.: 3.3, 3.3.1 e 3.3.2 (vértices por "
         "geometria analítica, paralela e altitude); 3.8 b, 3.8.1 e 3.8.2 (cálculo no Sistema Geodésico Local).",
         "INCRA. Norma Técnica para Georreferenciamento de Imóveis Rurais, 3ª ed.: 2.8 (precisão posicional por "
         "propagação de covariâncias), 4.3 (σP = √(σφ² + σλ²)) e 4.4 (limites de 0,50, 3,00 e 7,50 m).",
     ]:
-        doc.para("• " + ref, style=doc.body_left)
-    doc.notice("Limitações e responsabilidade técnica",
-               "Pré-cálculo para revisão e assinatura do responsável técnico. O enquadramento do código de posicionamento "
-               f"({method_label}) é declaração do RT. Este relatório não substitui a validação nem a certificação do SIGEF.",
-               "amber")
-    doc.signature(str(prof.get("full_name") or "Responsável técnico"), _professional(prof))
+        doc.para(ref, style=doc.body_left)
+    doc.para(f"O enquadramento dos vértices no código de posicionamento {method_label} é de responsabilidade do "
+             "profissional que subscreve esta memória. A certificação do imóvel compete ao INCRA, por meio do SIGEF.",
+             style=doc.body_left)
+    place = str(data.get("address") or municipalities or "").split(",")[-1].strip()
+    months = ["janeiro", "fevereiro", "março", "abril", "maio", "junho", "julho", "agosto", "setembro", "outubro",
+              "novembro", "dezembro"]
+    doc.signature(((place + ", ") if place else "") + f"{now.day} de {months[now.month - 1]} de {now.year}.")
     return doc.build()
