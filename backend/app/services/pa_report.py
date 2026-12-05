@@ -355,14 +355,20 @@ def _ends_text(res: dict) -> str:
 def build_pa_report(title: str, piece_id: str, snapshot: dict) -> bytes:
     chains = collect_chains(snapshot)
     data = snapshot.get("data") or {}
-    prof = snapshot.get("professional") or {}
+    prof = dict(snapshot.get("professional") or {})
+    # Cadastros em caixa-alta saem como no modelo: "Diego Pessoa Santos — Engenheiro Florestal", "CREA-AP nº ...".
+    for key in ("full_name", "profession"):
+        if prof.get(key):
+            prof[key] = _title_case(str(prof[key]).strip())
+    if prof.get("crea"):
+        prof["crea"] = re.sub(r"\bN[º°O]\.?\s*(?=\d)", "nº ", str(prof["crea"]).strip())
     top = snapshot.get("topcon") or {}
     preview = top.get("preview") or {}
     project = preview.get("project") or {}
     methods = sorted({str(c["calc"].get("method") or "PA1") for c in chains})
     method_label = "/".join(methods)
     property_name = str(data.get("title") or snapshot.get("project_name") or title or "Imóvel")
-    owner = str(data.get("owner") or "").strip()
+    owner = _title_case(str(data.get("owner") or "").strip())
     city, uf = _location(snapshot)
     calc_dates = [d for d in (_parse_dt(c["calc"].get("generated_at")) for c in chains) if d]
     when = max(calc_dates) if calc_dates else datetime.now(timezone(timedelta(hours=-3)))
@@ -507,12 +513,11 @@ def build_pa_report(title: str, piece_id: str, snapshot: dict) -> bytes:
           " · ".join(x for x in [_crea(prof), f"Credenciado INCRA {prof['incra_code']}" if prof.get("incra_code") else ""] if x),
           f"ART {prof['art']}" if prof.get("art") else ""]
     survey = _date_br(snapshot.get("survey_date"))
-    gnss_src = str(project.get("name") or preview.get("filename") or "relatório GNSS")
     doc.kv4([
         ("Imóvel", ms.escape(_title_case(property_name)), "Localização", ms.escape(f"{city} – {uf}" if city and uf else (city or "—"))),
         ("Proprietário", ms.escape(owner or "—"), "Ref. do cálculo", code),
         ("Responsável técnico", "<br/>".join(ms.escape(x) for x in rt if x) or "—", "Data do cálculo", f"{when:%d/%m/%Y}"),
-        ("Levantamento GNSS", ms.escape(gnss_src + " — processamento GNSS") + (f",<br/>{survey}" if survey else ""),
+        ("Levantamento GNSS", "Relatório de processamento GNSS" + (f",<br/>levantamento de {survey}" if survey else ""),
          "Sistema de referência", f"SIRGAS 2000 · UTM fuso {zone}<br/>altitudes elipsoidais (h)"),
         ("Objeto", f"{n_v} vértices virtuais (V) em {len(chains)} cadeia{'s' if len(chains) != 1 else ''}<br/>"
                    + (f"maior σP = {_n(worst)} m" if worst is not None else "σP não calculado"),
