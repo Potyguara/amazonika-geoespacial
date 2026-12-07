@@ -16,8 +16,8 @@ from urllib.request import Request, urlopen
 from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel
 from app.core.config import get_settings
-from app.services.tile_budget import reserve, snapshot
-from app.services.auth import get_current_user
+from app.services.tile_budget import UPSTREAM_SLOTS, reserve, snapshot
+from app.services.auth import get_current_user, require_tile_user
 from app.models.auth import User
 
 router = APIRouter(prefix="/google-tiles", tags=["Bases cartográficas Google"])
@@ -93,11 +93,16 @@ def google_tiles_session(user: User = Depends(get_current_user)):
 
 @router.get("/tiles/{zoom}/{x}/{y}")
 def google_tiles_tile(zoom: int, x: int, y: int,
-                      user: User = Depends(get_current_user)):
+                      user: None = Depends(require_tile_user)):
     if not 0 <= zoom <= 22 or x < 0 or y < 0 or x >= (1 << zoom) or y >= (1 << zoom):
         raise HTTPException(422, "Coordenadas de bloco inválidas.")
-    state = _current_session()
-    data, mime = _fetch_google(f"2dtiles/{zoom}/{x}/{y}", {"session": state["token"]})
+    if not UPSTREAM_SLOTS.acquire(timeout=20):
+        raise HTTPException(503, "Muitas imagens carregando ao mesmo tempo; tente de novo.")
+    try:
+        state = _current_session()
+        data, mime = _fetch_google(f"2dtiles/{zoom}/{x}/{y}", {"session": state["token"]})
+    finally:
+        UPSTREAM_SLOTS.release()
     if not mime.startswith("image/"):
         raise HTTPException(502, "Resposta inválida do serviço de imagens.")
     return Response(content=data, media_type=mime, headers={

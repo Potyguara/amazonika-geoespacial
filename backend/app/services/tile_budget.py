@@ -3,6 +3,7 @@
 Counts reservations (not invoices). A provider call reserves before execution,
 so failures may over-count: intentional fail-closed protection. Period is UTC.
 """
+import threading
 from datetime import datetime, timezone
 from fastapi import HTTPException
 from sqlalchemy import text
@@ -16,7 +17,24 @@ def _period():
     return datetime.now(timezone.utc).strftime("%Y-%m")
 
 
+_ready = False
+_ready_lock = threading.Lock()
+# Proxies de tile: poucos fetches externos simultâneos por processo.
+UPSTREAM_SLOTS = threading.BoundedSemaphore(6)
+
+
 def ensure_tables():
+    global _ready
+    if _ready:
+        return
+    with _ready_lock:
+        if _ready:
+            return
+        _create_tables()
+        _ready = True
+
+
+def _create_tables():
     with engine.begin() as db:
         db.execute(text("""
           CREATE TABLE IF NOT EXISTS tile_provider_budget (

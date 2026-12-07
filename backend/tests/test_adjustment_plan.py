@@ -89,3 +89,17 @@ class AdjustmentPlanTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PlanOpensNewOverlapTests(unittest.TestCase):
+    def test_adjustment_that_enters_another_parcel_is_reported(self):
+        east = Feature("S3", "Vizinha Leste", box(X + 1.02 * D, Y, X + 2 * D, Y + D), {"parcel_code": "c"})
+        bases = [layer("SIGEF_CERTIFIED", east), layer("GLEBA", Feature("G", "G", box(-51.01, -0.01, -50.99, 0.01))),
+                 layer("SPU"), layer("SIGEF_VERTEX")]
+        before = review_overlaps(parcels_with_geometry(piece()), bases)
+        self.assertFalse(any(needs_adjustment(i) for i in before["items"]))
+        # Ajuste de outra sobreposição empurra o vértice 569 para dentro da vizinha leste.
+        moved, _ = apply_plan(piece(), {"moves": {"CPBR-M-569": [X + 1.1 * D, Y + D]}})
+        after = review_overlaps(parcels_with_geometry(moved), bases)
+        fresh = [i for i in after["items"] if needs_adjustment(i)]
+        self.assertEqual([i["feature"]["id"] for i in fresh], ["S3"])

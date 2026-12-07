@@ -4008,14 +4008,26 @@ export function PecasTecnicasWorkspace({
     if (planIsEmpty(adjPlan) || !overlapReview) { setPlanCheck(null); return; }
     const key = planKeyNow();
     setPlanBusy(true); setPlanError("");
-    try {
-      const res = await fetch(`${getApiUrl()}/technical-pieces/sigef/adjustment-plan/check`, {
-        method: "POST", credentials: "include", headers: { "Content-Type": "application/json" }, body: JSON.stringify(planBody()) });
-      const body = await res.json().catch(() => null);
-      if (!res.ok) throw new Error(typeof body?.detail === "string" ? body.detail : "Não foi possível conferir o plano de ajustes.");
-      setPlanCheck({ key, ready: body.ready, items: body.items, pending: body.pending, summary: body.summary });
-    } catch (e) { setPlanCheck(null); setPlanError(e instanceof Error ? e.message : "Falha ao conferir o plano."); }
-    finally { setPlanBusy(false); }
+    // Falha do servidor (ex.: sobrecarga) tenta mais uma vez antes de avisar; 422 é do plano e não repete.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const res = await fetch(`${getApiUrl()}/technical-pieces/sigef/adjustment-plan/check`, {
+          method: "POST", credentials: "include", headers: { "Content-Type": "application/json" }, body: JSON.stringify(planBody()) });
+        const body = await res.json().catch(() => null);
+        if (!res.ok) {
+          const msg = typeof body?.detail === "string" ? body.detail : `o servidor respondeu HTTP ${res.status}`;
+          if (res.status >= 500 && attempt === 0) { await new Promise(r => window.setTimeout(r, 3000)); continue; }
+          throw new Error(msg);
+        }
+        setPlanCheck({ key, ready: body.ready, items: body.items, pending: body.pending, summary: body.summary });
+        break;
+      } catch (e) {
+        if (attempt === 0 && !(e instanceof Error && /HTTP 4|Vértice|Parcela|plano/.test(e.message))) {
+          await new Promise(r => window.setTimeout(r, 3000)); continue; }
+        setPlanCheck(null); setPlanError(e instanceof Error ? e.message : "Falha ao conferir o plano."); break;
+      }
+    }
+    setPlanBusy(false);
   };
   const planAutoKey = overlapReview ? planKeyNow() : "";
   useEffect(() => {
@@ -4088,7 +4100,8 @@ export function PecasTecnicasWorkspace({
     const nMoves = Object.keys(adjPlan.moves).length, nNew = Object.values(adjPlan.inserts).reduce((a, v) => a + v.length, 0);
     const ready = !!current && current.ready && !planIsEmpty(adjPlan);
     return <div className="pecas-card" style={{ display: "grid", gap: 6, border: "1px solid #0b5cad55" }}>
-      <strong>Plano de ajustes ({solved} de {original.length} resolvida{original.length === 1 ? "" : "s"})</strong>
+      <strong>Plano de ajustes ({planIsEmpty(adjPlan) || current ? `${solved} de ${original.length} resolvida${original.length === 1 ? "" : "s"}`
+        : planBusy ? "conferindo…" : "não conferido"})</strong>
       <small>Ajuste uma sobreposição de cada vez em “Ver no desenho” (inclusive a parte fora da gleba). Todos os ajustes ficam juntos neste plano,
         e a análise é refeita com eles aplicados, porque mexer num vértice pode resolver uma sobreposição e abrir outra.
         A ODS simulada só é liberada quando não sobrar nenhum bloqueio nem parte fora da gleba. As coordenadas medidas da peça não mudam.</small>
@@ -4097,7 +4110,8 @@ export function PecasTecnicasWorkspace({
           {" "}<button type="button" className="pecas-secondary" style={{ padding: "1px 8px" }}
             onClick={() => { if (window.confirm("Apagar todo o plano de ajustes? A peça não muda.")) { setAdjPlan(EMPTY_PLAN); setSketchItem(-1); } }}>Apagar plano</button></small>}
       {planBusy && <small>Conferindo o plano…</small>}
-      {planError && <small role="alert" style={{ color: "#8d4437" }}>{planError}</small>}
+      {planError && !planBusy && <small role="alert" style={{ color: "#8d4437" }}>Não foi possível conferir o plano ({planError}).{" "}
+        <button type="button" className="pecas-secondary" style={{ padding: "1px 8px" }} onClick={() => void runPlanCheck()}>Tentar de novo</button></small>}
       {(left.length > 0 || fresh.length > 0) && <ul style={{ margin: 0, paddingLeft: 18 }}>
         {left.map((i, k) => <li key={"l" + k}><small>Falta: {i.message}</small></li>)}
         {fresh.map((i, k) => <li key={"f" + k}><small style={{ color: "#8d4437" }}>Nova, causada pelo plano: {i.message}</small></li>)}
