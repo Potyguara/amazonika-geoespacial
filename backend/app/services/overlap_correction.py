@@ -7,6 +7,10 @@ Não altera a peça. Para cada vértice desta parcela que está dentro da outra 
   responsabilidade solidária; na apenas georreferenciada, se concordar em campo);
 - PROPRIO: o ponto mais próximo da divisa da outra parcela, afastado `margin_m`
   para fora dela (vértice próprio, a ser materializado e medido em campo).
+- RECORTAR: a parcela é recortada pela divisa da outra área (com o afastamento):
+  entram vértices novos onde a divisa cruza os lados e nos cantos dela, e saem os
+  que ficam do lado de dentro. Serve quando a sobreposição é uma faixa entre os
+  vértices (ex.: parte fora da gleba), que mover vértice não resolve.
 O cálculo é feito em UTM (SIRGAS 2000, GRS80) e devolve deslocamento, azimute,
 área antes/depois e a sobreposição que ainda restar.
 """
@@ -96,11 +100,99 @@ def _retreat_sides(coords, other, margin_m, rules, max_iter=12):
     return coords
 
 
+def _drop_collinear(ring, fixed, tol=0.05):
+    """Tira vértices novos quase alinhados com os vizinhos (divisa digitalizada com muitos pontos)."""
+    ring = list(ring)
+    changed = True
+    while changed and len(ring) > 3:
+        changed = False
+        for k in range(len(ring)):
+            if fixed[k]:
+                continue
+            a, p, b = ring[k - 1], ring[k], ring[(k + 1) % len(ring)]
+            L = math.dist(a, b)
+            dev = abs((b[0] - a[0]) * (a[1] - p[1]) - (a[0] - p[0]) * (b[1] - a[1])) / L if L > 1e-9 else 0.0
+            if dev < tol:
+                del ring[k], fixed[k]
+                changed = True
+                break
+    return ring, fixed
+
+
+def _clip_proposal(pts, xy, other, before, overlap_before, margin_m, zone, hemi, inv):
+    from shapely.geometry.polygon import orient
+    cut = other.buffer(margin_m, join_style=2) if margin_m > 0 else other
+    after = before.difference(cut)
+    lost_parts = 0.0
+    if after.geom_type == "MultiPolygon":
+        parts = sorted(after.geoms, key=lambda g: -g.area)
+        lost_parts = sum(g.area for g in parts[1:])
+        after = parts[0]
+    if after.is_empty or after.geom_type != "Polygon":
+        raise ValueError("O recorte eliminaria a parcela inteira: confira a área vizinha.")
+    after = orient(after, sign=-1.0)  # horário, como a ODS
+    coords = list(after.exterior.coords)[:-1]
+    original = {(round(x, 3), round(y, 3)): i for i, (x, y) in enumerate(xy)}
+    fixed = [(round(x, 3), round(y, 3)) in original for x, y in coords]
+    slim, _ = _drop_collinear(coords, list(fixed))
+    if Polygon(slim).is_valid and Polygon(slim).intersection(cut).area <= max(after.intersection(cut).area, 0.01):
+        coords = slim  # sem pontos quase alinhados da divisa, se continuar fora da outra área
+    keyed = [original.get((round(x, 3), round(y, 3))) for x, y in coords]
+    poly = Polygon(coords)
+    ring, inserted = [], []
+    for (x, y), k in zip(coords, keyed):
+        lon, lat = inv.transform(x, y)
+        row = {"vertex": pts[k][0] if k is not None else None, "new": k is None,
+               "longitude": round(lon, 9), "latitude": round(lat, 9),
+               "easting_m": round(x, 3), "northing_m": round(y, 3)}
+        ring.append(row)
+    # Mantém a ordem da peça: o anel começa no primeiro vértice original que ficou.
+    first = min((n for n, r in enumerate(ring) if not r["new"]),
+                key=lambda n: [p[0] for p in pts].index(ring[n]["vertex"]), default=0)
+    ring = ring[first:] + ring[:first]
+    # Vértice novo entra depois do último vértice original que o precede no anel.
+    last = None
+    start = next((n for n, r in enumerate(ring) if not r["new"]), None)
+    if start is None:
+        raise ValueError("O recorte não manteve nenhum vértice original: confira a área vizinha.")
+    for n in range(len(ring)):
+        r = ring[(start + n) % len(ring)]
+        if r["new"]:
+            inserted.append({"after": last, "longitude": r["longitude"], "latitude": r["latitude"],
+                             "easting_m": r["easting_m"], "northing_m": r["northing_m"]})
+        else:
+            last = r["vertex"]
+    kept = {r["vertex"] for r in ring if not r["new"]}
+    removed = [p[0] for p in pts if p[0] not in kept]
+    valid = poly.is_valid
+    overlap_after = poly.intersection(other).area if valid else None
+    notes = [
+        "Proposta para campo: a peça não foi alterada. Os vértices novos ficam sobre a divisa da outra área "
+        "(mais o afastamento); materialize e meça antes de usá-los.",
+    ]
+    if inserted:
+        notes.append(f"{len(inserted)} vértice(s) novo(s) entram onde a divisa cruza os lados da parcela.")
+    if removed:
+        notes.append("Saem da parcela, porque ficam do lado de dentro da outra área: " + ", ".join(removed) + ".")
+    if lost_parts > 0.01:
+        notes.append(f"O recorte separa {lost_parts:.2f} m² da parcela, que ficam de fora da proposta.")
+    if overlap_after and overlap_after > 0.01:
+        notes.append(f"Ainda restam {overlap_after:.2f} m² sobrepostos: aumente o afastamento.")
+    return {
+        "utm_zone": zone, "hemisphere": hemi, "strategy": "RECORTAR", "margin_m": margin_m,
+        "vertices": [], "ring": ring, "inserted": inserted, "removed": removed,
+        "area_before_m2": round(before.area, 2), "area_after_m2": round(poly.area, 2) if valid else None,
+        "overlap_before_m2": round(overlap_before, 3),
+        "overlap_after_m2": None if overlap_after is None else round(overlap_after, 3),
+        "valid": valid, "notes": notes, "applied_to_piece": False,
+    }
+
+
 def propose_correction(vertices: list[dict], other_geometry: dict, *, strategy: str = "PROPRIO",
                        margin_m: float = 0.0, near_m: float = 0.5, other_certified: bool = False,
                        manual: dict | None = None) -> dict:
     """MANUAL: o RT arrastou vértices no desenho; `manual` = {código: [lon, lat]} (só avalia, não decide)."""
-    if strategy not in ("ADOTAR_VIZINHO", "PROPRIO", "MANUAL"):
+    if strategy not in ("ADOTAR_VIZINHO", "PROPRIO", "MANUAL", "RECORTAR"):
         raise ValueError("Estratégia inválida.")
     if not (0 <= float(margin_m) <= 5):
         raise ValueError("Afastamento de segurança deve ficar entre 0 e 5 m.")
@@ -127,6 +219,8 @@ def propose_correction(vertices: list[dict], other_geometry: dict, *, strategy: 
     before = Polygon(xy)
     overlap_before = before.intersection(other).area
 
+    if strategy == "RECORTAR":
+        return _clip_proposal(pts, xy, other, before, overlap_before, float(margin_m), zone, hemi, inv)
     new_xy = list(xy)
     rules: dict[int, str] = {}
     meta: dict[int, dict] = {}

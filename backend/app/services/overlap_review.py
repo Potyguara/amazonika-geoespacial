@@ -155,6 +155,7 @@ INACCESSIBLE_HINTS = ("INACESS",)
 
 MIN_OVERLAP_M2 = 0.01          # abaixo disso é ruído numérico (toque)
 MIN_OUTSIDE_GLEBA_M2 = 1.0     # área fora de gleba considerada relevante
+GLEBA_SURROUNDING_DEG = 0.003  # entorno (~330 m) usado como "área fora da gleba" no desenho e na correção
 # SPU: diferença na divisa até este limite não faz a parcela virar "parcial".
 SPU_EDGE_MIN_M2 = 1.0
 SPU_EDGE_FRACTION = 0.001      # 0,1% da área da parcela
@@ -353,8 +354,15 @@ def review_overlaps(parcels: list[dict], layers: Iterable[Layer], *,
                     near_m: float = 3.0,
                     uncertified_severity: str = BLOCKS,
                     replaced_parcel_ids: Iterable[str] = (),
-                    replacement_note: dict | None = None) -> dict:
-    """Classifica as relações de cada parcela com as bases fornecidas."""
+                    replacement_note: dict | None = None,
+                    gleba_rule: str = "UNIAO") -> dict:
+    """Classifica as relações de cada parcela com as bases fornecidas.
+
+    gleba_rule: UNIAO = basta a parcela ficar dentro do conjunto das glebas que ela toca;
+    UNICA = precisa caber inteira na gleba onde está a maior parte dela.
+    """
+    if gleba_rule not in ("UNIAO", "UNICA"):
+        raise ValueError("Regra de gleba inválida.")
     if not parcels:
         raise ValueError("Informe ao menos uma parcela.")
     if uncertified_severity not in (BLOCKS, SEVERE, INFO):
@@ -545,7 +553,10 @@ def review_overlaps(parcels: list[dict], layers: Iterable[Layer], *,
                     key = (feature.name or feature.id).strip().upper()
                     if key not in unique or overlap > unique[key][2]:
                         unique[key] = (layer, feature, overlap)
-                inside = area_m2(geometry.intersection(unary_union([f.geometry for _, f, _ in unique.values()])))
+                pool = list(unique.values())
+                if gleba_rule == "UNICA":
+                    pool = [max(pool, key=lambda t: t[2])]
+                inside = area_m2(geometry.intersection(unary_union([f.geometry for _, f, _ in pool])))
                 outside = max(parcel_area - inside, 0.0)
                 names = [{"id": f.id, "name": f.name, "source": l.source_name,
                           "overlap_m2": round(o, 2),
@@ -553,7 +564,7 @@ def review_overlaps(parcels: list[dict], layers: Iterable[Layer], *,
                          for l, f, o in unique.values()]
                 listing = "; ".join(f"{g['name'] or g['id']} ({_fmt_area(g['overlap_m2'])}, {_br(g['overlap_percent'], 2)}%)"
                                     for g in names)
-                gleba_union = unary_union([f.geometry for _, f, _ in unique.values()])
+                gleba_union = unary_union([f.geometry for _, f, _ in pool])
                 # A parte em SPU já tem o próprio aviso; só conta como fora de gleba o que sobra.
                 outside_free = (area_m2(geometry.difference(unary_union([gleba_union, spu_union])))
                                 if spu_union is not None and outside > MIN_OUTSIDE_GLEBA_M2 else outside)
@@ -565,10 +576,23 @@ def review_overlaps(parcels: list[dict], layers: Iterable[Layer], *,
                 elif outside > MIN_OUTSIDE_GLEBA_M2:
                     outside = outside_free
                     pct = 100 * outside / parcel_area if parcel_area else 0.0
+                    # A gleba funciona como a "parcela vizinha": a área a evitar é o entorno fora dela
+                    # (e fora da SPU), para o desenho e a correção levarem os vértices para dentro.
+                    allowed = gleba_union if spu_union is None else unary_union([gleba_union, spu_union])
+                    surroundings = geometry.envelope.buffer(GLEBA_SURROUNDING_DEG, join_style=2).difference(allowed)
+                    outside_part = geometry.difference(allowed)
                     items.append(_item(SEVERE, "GLEBA",
                                        f"Parcela {number} está parcialmente fora de gleba: {_fmt_area(outside)} "
-                                       f"({_br(pct, 2)}%) fora. Glebas: {listing}.",
-                                       outside_m2=round(outside, 2), inside_m2=round(inside, 2), glebas=names, **common))
+                                       f"({_br(pct, 2)}%) fora"
+                                       + (f" da gleba {pool[0][1].name or pool[0][1].id}" if gleba_rule == "UNICA" else "")
+                                       + f". Glebas: {listing}. Ajuste os vértices para a parcela ficar inteira dentro "
+                                       + ("dela." if gleba_rule == "UNICA" else "da gleba."),
+                                       outside_m2=round(outside, 2), inside_m2=round(inside, 2), glebas=names,
+                                       gleba_outside=True, overlap_m2=round(outside, 2), overlap_percent=round(pct, 4),
+                                       extent=overlap_extent(pct), overlap_geometry=_overlap_geojson(outside_part),
+                                       other_geometry=_overlap_geojson(surroundings), other_certified=False,
+                                       vertex_hints=vertex_hints(parcel, surroundings, near_m=max(near_m, 3.0)),
+                                       **common))
                 if len(unique) > 1:
                     items.append(_item(SEVERE, "GLEBA", f"Parcela {number} se estende por {len(unique)} glebas: {listing}.",
                                        glebas=names, **common))
@@ -829,7 +853,7 @@ def parcels_with_geometry(parcels: list[dict]) -> list[dict]:
 
 
 def final_ods_check(db, parcels: list[dict], *, uf: str | None,
-                    replaced_parcel_ids: Iterable[str] = ()) -> dict:
+                    replaced_parcel_ids: Iterable[str] = (), gleba_rule: str = "UNIAO") -> dict:
     """Bloqueios da ODS final e se o SIGEF Brasil (referência oficial) foi consultado.
 
     Base indisponível não bloqueia sozinha; quando é o SIGEF Brasil que não
@@ -837,13 +861,13 @@ def final_ods_check(db, parcels: list[dict], *, uf: str | None,
     """
     prepared = parcels_with_geometry(parcels)
     if not prepared:
-        return {"blockers": [], "sigef_unverified": None}
+        return {"blockers": [], "pending": [], "sigef_unverified": None}
     try:
         layers = load_layers(db, prepared, uf=uf)
-        result = review_overlaps(prepared, layers, replaced_parcel_ids=replaced_parcel_ids)
+        result = review_overlaps(prepared, layers, replaced_parcel_ids=replaced_parcel_ids, gleba_rule=gleba_rule)
     except ValueError:
         # geometria inválida é reprovada pela própria validação da ODS
-        return {"blockers": [], "sigef_unverified": None}
+        return {"blockers": [], "pending": [], "sigef_unverified": None}
     sigef = [layer for layer in layers if layer.slug == SIGEF_BRASIL_SLUG]
     if not sigef:
         unverified = "SIGEF Brasil não está cadastrado como fonte"
@@ -852,7 +876,13 @@ def final_ods_check(db, parcels: list[dict], *, uf: str | None,
     else:
         unverified = None
     return {"blockers": [item["message"] for item in result["items"] if item["severity"] == BLOCKS],
+            "pending": [item["message"] for item in result["items"] if needs_adjustment(item)],
             "sigef_unverified": unverified}
+
+
+def needs_adjustment(item: dict) -> bool:
+    """Itens que o plano de ajustes precisa resolver antes da ODS simulada: bloqueios e parte fora da gleba."""
+    return item.get("severity") == BLOCKS or bool(item.get("gleba_outside"))
 
 
 def final_ods_blockers(db, parcels: list[dict], *, uf: str | None,

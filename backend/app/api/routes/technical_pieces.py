@@ -317,6 +317,8 @@ class OverlapReviewInput(BaseModel):
     replaced_kind: Literal["SUBSTITUICAO", "CANCELAMENTO"] = "SUBSTITUICAO"
     # Tipo por código quando há várias parcelas (uma cancelada, outra substituída).
     replaced_kinds: dict[str, Literal["SUBSTITUICAO", "CANCELAMENTO"]] = Field(default_factory=dict, max_length=20)
+    # UNIAO: basta ficar dentro do conjunto das glebas; UNICA: inteira numa gleba só.
+    gleba_rule: Literal["UNIAO", "UNICA"] = "UNIAO"
 
 
 def _replacement_note(ids: list[str], justification: str, user, kind: str = "SUBSTITUICAO",
@@ -353,7 +355,8 @@ def overlap_review_route(
         layers = load_layers(db, payload.parcels, uf=payload.uf, near_m=payload.near_m)
         # Severidades são regra do sistema (decisão do RT em 01/12/2026), não parâmetro da requisição.
         return review_overlaps(payload.parcels, layers, near_m=payload.near_m,
-                               replaced_parcel_ids=payload.replaced_parcel_ids, replacement_note=note)
+                               replaced_parcel_ids=payload.replaced_parcel_ids, replacement_note=note,
+                               gleba_rule=payload.gleba_rule)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
 
@@ -361,7 +364,7 @@ def overlap_review_route(
 class OverlapCorrectionInput(BaseModel):
     vertices: list[dict] = Field(min_length=3, max_length=2000)
     other_geometry: dict
-    strategy: Literal["ADOTAR_VIZINHO", "PROPRIO", "MANUAL"] = "PROPRIO"
+    strategy: Literal["ADOTAR_VIZINHO", "PROPRIO", "MANUAL", "RECORTAR"] = "PROPRIO"
     margin_m: float = Field(default=0.0, ge=0, le=5)
     other_certified: bool = False
     manual: dict[str, list[float]] = Field(default_factory=dict, max_length=200)
@@ -592,8 +595,52 @@ class SimulatedCorrectionInput(BaseModel):
     adopted_codes: dict[str, str] = Field(default_factory=dict, max_length=200)
 
 
+class AdjustmentPlanInput(BaseModel):
+    # Plano de ajustes da peça inteira (todas as sobreposições e a parte fora da gleba).
+    moves: dict[str, list[float]] = Field(default_factory=dict, max_length=1000)
+    inserts: dict[str, list[list[float]]] = Field(default_factory=dict, max_length=500)
+    removed: list[str] = Field(default_factory=list, max_length=500)
+    adopted_codes: dict[str, str] = Field(default_factory=dict, max_length=500)
+
+
 class SimulatedSigefOdsInput(ReviewedSigefOdsInput):
-    correction: SimulatedCorrectionInput
+    correction: SimulatedCorrectionInput | None = None
+    plan: AdjustmentPlanInput | None = None
+    gleba_rule: Literal["UNIAO", "UNICA"] = "UNIAO"
+
+
+class AdjustmentPlanCheckInput(BaseModel):
+    parcels: list[dict] = Field(default_factory=list, min_length=1, max_length=50)
+    uf: str | None = Field(default=None, min_length=2, max_length=2)
+    replaced_parcel_ids: list[str] = Field(default_factory=list, max_length=20)
+    gleba_rule: Literal["UNIAO", "UNICA"] = "UNIAO"
+    plan: AdjustmentPlanInput
+
+
+@router.post("/sigef/adjustment-plan/check")
+def check_adjustment_plan(
+    payload: AdjustmentPlanCheckInput,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Refaz a análise de sobreposição com TODOS os ajustes do plano aplicados (não altera a peça)."""
+    from app.services.adjustment_plan import apply_plan
+    from app.services.overlap_review import load_layers, needs_adjustment, parcels_with_geometry, review_overlaps
+    try:
+        corrected, summary = apply_plan(payload.parcels, payload.plan.model_dump())
+        prepared = parcels_with_geometry(corrected)
+        layers = load_layers(db, prepared, uf=payload.uf)
+        result = review_overlaps(prepared, layers, replaced_parcel_ids=payload.replaced_parcel_ids,
+                                 gleba_rule=payload.gleba_rule)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    pending = [item for item in result["items"] if needs_adjustment(item)]
+    return {"status": result["status"], "items": result["items"], "pending": pending,
+            "ready": not pending, "summary": summary,
+            "parcels": [{"number": p.get("number"),
+                         "vertices": [{"code": v.get("sigef_vertex_code"), "longitude": v["longitude"],
+                                       "latitude": v["latitude"], "new": bool(v.get("adjustment_new"))}
+                                      for v in p.get("vertices") or []]} for p in corrected]}
 
 
 def apply_overlap_correction(parcels: list[dict], correction: dict) -> tuple[list[dict], dict]:
@@ -636,7 +683,8 @@ def apply_overlap_correction(parcels: list[dict], correction: dict) -> tuple[lis
                     v["sigef_vertex_code"] = codes[own]
                     m["adopted_code"] = codes[own]
             vertices.append(v)
-        out.append({**parcel, "vertices": vertices})
+        # Sem a geometria antiga: a análise refaz o polígono a partir dos vértices corrigidos.
+        out.append({**{k: x for k, x in parcel.items() if k != "geometry"}, "vertices": vertices})
     return out, result
 
 
@@ -654,6 +702,10 @@ def export_simulated_sigef_ods(
     from urllib.parse import quote
     from app.services.overlap_review import final_ods_check
     body = payload.model_dump()
+    if payload.plan:
+        return _simulated_ods_from_plan(payload, body, db, user)
+    if payload.correction is None:
+        raise HTTPException(422, "Informe o plano de ajustes.")
     try:
         corrected, result = apply_overlap_correction(body["parcels"], body["correction"])
     except ValueError as exc:
@@ -688,6 +740,45 @@ def export_simulated_sigef_ods(
             "X-Local-Blockers-Detail": quote(" ".join(blockers[:3])[:600]),
             "X-Sigef-Unverified": quote(check["sigef_unverified"] or ""),
             "Access-Control-Expose-Headers": "X-Overlap-After-M2, X-Local-Blockers, X-Local-Blockers-Detail, X-Sigef-Unverified",
+        },
+    )
+
+
+def _simulated_ods_from_plan(payload, body: dict, db: Session, user: User) -> Response:
+    """ODS simulada só depois de todos os ajustes: sem bloqueio e sem parte fora da gleba."""
+    from urllib.parse import quote
+    from app.services.adjustment_plan import apply_plan
+    from app.services.overlap_review import final_ods_check
+    try:
+        corrected, summary = apply_plan(body["parcels"], body["plan"])
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    check = final_ods_check(db, corrected, uf=payload.uf, replaced_parcel_ids=payload.replaced_parcel_ids,
+                            gleba_rule=payload.gleba_rule)
+    if check["pending"]:
+        raise HTTPException(422, "Ainda há ajustes a fazer com as coordenadas do plano: " + " ".join(check["pending"][:4]))
+    body["parcels"] = corrected
+    try:
+        data = build_reviewed_sigef_ods(body)
+    except ValueError as exc:
+        raise HTTPException(422, "Simulação: " + str(exc)) from exc
+    write_audit(db, action="SIGEF_ODS_SIMULADA", user_id=user.id,
+                details={"plan": True, **summary, "gleba_rule": payload.gleba_rule, "local_blockers": 0},
+                entity_type="technical_piece" if payload.piece_id else None,
+                entity_id=str(payload.piece_id) if payload.piece_id else None)
+    db.commit()
+    new_codes = ", ".join(n["vertex"] for n in summary["inserted"])
+    return Response(
+        content=data,
+        media_type="application/vnd.oasis.opendocument.spreadsheet",
+        headers={
+            "Content-Disposition": 'attachment; filename="SIMULACAO_AJUSTES_NAO_CERTIFICAR.ods"',
+            "Cache-Control": "no-store",
+            "X-Sigef-Validation": "SIMULACAO_PLANO_AJUSTES",
+            "X-Local-Blockers": "0",
+            "X-New-Vertices": quote(new_codes[:600]),
+            "X-Sigef-Unverified": quote(check["sigef_unverified"] or ""),
+            "Access-Control-Expose-Headers": "X-Local-Blockers, X-New-Vertices, X-Sigef-Unverified",
         },
     )
 

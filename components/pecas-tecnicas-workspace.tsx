@@ -254,7 +254,9 @@ export type TopconDraft = {
   replaced_parcels?: string; replaced_justification?: string; replaced_kind?: string; replaced_kinds?: Record<string, string>;
   // Última análise de sobreposição (vale enquanto a assinatura da geometria e as parcelas substituídas forem as mesmas).
   overlap_review?: Record<string, unknown> & { signature: string; analyzed_at?: string };
+  // Antigo: um plano por base+parcela (colidia com várias sobreposições na mesma parcela).
   overlap_plans?: Record<string, Record<string, [number, number]>>;
+  overlap_plan?: AdjustmentPlan;
   // Pré-validação SIGEF e planta/memorial: valem enquanto a assinatura dos dados for a mesma.
   sigef_prevalidation?: { signature: string; review: { status: string; errors: string[]; warnings: string[];
     parcels: Array<{ number: string; area_ha: number }> } };
@@ -542,7 +544,83 @@ type OverlapCorrection = { utm_zone: number; hemisphere: string; strategy: strin
   vertices: Array<{ vertex: string; method: string; rule: string; inside: boolean; original: CorrectionPoint; proposed: CorrectionPoint;
     displacement_m: number; azimuth_deg: number; tolerance_m: number; neighbor_vertex_m: number | null }>;
   area_before_m2: number; area_after_m2: number | null; overlap_before_m2: number; overlap_after_m2: number | null;
-  valid: boolean; notes: string[]; applied_to_piece: boolean };
+  valid: boolean; notes: string[]; applied_to_piece: boolean;
+  // RECORTAR: anel proposto inteiro, vértices novos (depois de qual) e retirados.
+  ring?: Array<{ vertex: string | null; new: boolean; longitude: number; latitude: number; easting_m: number; northing_m: number }>;
+  inserted?: Array<{ after: string | null; longitude: number; latitude: number; easting_m: number; northing_m: number }>;
+  removed?: string[] };
+
+/** Plano de ajustes da peça inteira: todas as sobreposições e a parte fora da gleba juntas. */
+export type AdjustmentPlan = {
+  moves: Record<string, [number, number]>;
+  inserts: Record<string, Array<[number, number]>>;
+  removed: string[];
+  adopted_codes: Record<string, string>;
+};
+export const EMPTY_PLAN: AdjustmentPlan = { moves: {}, inserts: {}, removed: [], adopted_codes: {} };
+export const planIsEmpty = (p?: AdjustmentPlan | null) => !p || (!Object.keys(p.moves).length
+  && !Object.values(p.inserts).some(v => v.length) && !p.removed.length);
+// Vértice novo do plano: código provisório (o definitivo sai na ODS simulada).
+const NEW_PREFIX = "NOVO:";
+export const isPlanNew = (code: string) => code.startsWith(NEW_PREFIX);
+const vCode = (v: Record<string, unknown>) => String(v.sigef_vertex_code ?? v.name ?? "");
+
+/** Anel da parcela com retiradas e vértices novos do plano; withMoves também aplica os deslocamentos. */
+export function planRing(vertices: Array<Record<string, unknown>>, plan: AdjustmentPlan, withMoves = false): Array<Record<string, unknown>> {
+  const out: Array<Record<string, unknown>> = [];
+  for (const v of vertices) {
+    const code = vCode(v);
+    if (!plan.removed.includes(code)) {
+      const m = withMoves ? plan.moves[code] : undefined;
+      out.push(m ? { ...v, longitude: m[0], latitude: m[1] } : v);
+    }
+    (plan.inserts[code] ?? []).forEach((p, k) => {
+      const id = `${NEW_PREFIX}${code}:${k}`; const m = withMoves ? plan.moves[id] : undefined;
+      out.push({ ...v, sigef_vertex_code: id, name: id, longitude: m ? m[0] : p[0], latitude: m ? m[1] : p[1], adjustment_new: true });
+    });
+  }
+  return out;
+}
+
+/** Junta ao plano uma correção calculada sobre o anel atual do plano (moves já aplicados). */
+export function mergeCorrection(plan: AdjustmentPlan, original: Array<Record<string, unknown>>, fix: OverlapCorrection,
+  adopted: Record<string, string> = {}): AdjustmentPlan {
+  const next: AdjustmentPlan = { moves: { ...plan.moves }, inserts: { ...plan.inserts }, removed: [...plan.removed],
+    adopted_codes: { ...plan.adopted_codes } };
+  // Deslocamento de vértice novo vira nova posição dele no próprio plano.
+  const setPoint = (code: string, p: [number, number]) => {
+    if (!isPlanNew(code)) { next.moves[code] = p; return; }
+    const [after, k] = code.slice(NEW_PREFIX.length).split(/:(?=\d+$)/);
+    const list = [...(next.inserts[after] ?? [])]; if (list[Number(k)]) { list[Number(k)] = p; next.inserts[after] = list; }
+  };
+  if (fix.strategy !== "RECORTAR" || !fix.ring) {
+    for (const m of fix.vertices) setPoint(m.vertex, [m.proposed.longitude, m.proposed.latitude]);
+    for (const [own, code] of Object.entries(adopted)) if (code.trim()) next.adopted_codes[own] = code.trim().toUpperCase();
+    return next;
+  }
+  // Recorte: o anel proposto passa a valer para esta parcela inteira.
+  const codes = original.map(vCode);
+  const coords: Record<string, [number, number]> = Object.fromEntries(original.map(v => [vCode(v), [Number(v.longitude), Number(v.latitude)]]));
+  const ring = fix.ring;
+  const start = ring.findIndex(r => r.vertex != null && codes.includes(r.vertex));
+  if (start < 0) return next;
+  const rows = [...ring.slice(start), ...ring.slice(0, start)];
+  for (const c of codes) { delete next.inserts[c]; delete next.moves[c]; }
+  for (const k of Object.keys(next.moves)) if (isPlanNew(k) && codes.includes(k.slice(NEW_PREFIX.length).replace(/:\d+$/, ""))) delete next.moves[k];
+  const kept = new Set<string>();
+  let last = "";
+  for (const r of rows) {
+    if (r.vertex != null && codes.includes(r.vertex)) {
+      last = r.vertex; kept.add(last);
+      const o = coords[last];
+      if (Math.abs(o[0] - r.longitude) > 1e-9 || Math.abs(o[1] - r.latitude) > 1e-9) next.moves[last] = [r.longitude, r.latitude];
+    } else {
+      next.inserts[last] = [...(next.inserts[last] ?? []), [r.longitude, r.latitude]];
+    }
+  }
+  next.removed = [...next.removed.filter(c => !codes.includes(c)), ...codes.filter(c => !kept.has(c))];
+  return next;
+}
 
 const fmtN = (v: number, d = 3) => v.toLocaleString("pt-BR", { minimumFractionDigits: d, maximumFractionDigits: d });
 const dms = (deg: number, pos: string, neg: string) => {
@@ -607,20 +685,22 @@ function OffsetSigmaHelper({ distance, onApply }: { distance: string; onApply: (
   </div>;
 }
 
-function OverlapCorrectionPanel({ item, vertices, onResult, simulationBody, manual = {}, onManualMode, onManualReset, initialManual = false }: {
-  item: { other_geometry?: GeoJsonArea | null; other_certified?: boolean; message?: string };
+function OverlapCorrectionPanel({ item, vertices, planVertices, onResult, onAddToPlan, manual = {}, onManualMode, onManualReset, initialManual = false }: {
+  item: { other_geometry?: GeoJsonArea | null; other_certified?: boolean; message?: string; gleba_outside?: boolean };
   vertices: Array<Record<string, unknown>>;
+  // Anel com o plano já aplicado: as correções automáticas partem dele (somam aos ajustes anteriores).
+  planVertices?: Array<Record<string, unknown>>;
   onResult: (r: OverlapCorrection | null) => void;
-  simulationBody?: () => Record<string, unknown>;
+  onAddToPlan?: (r: OverlapCorrection, adopted: Record<string, string>) => void;
   manual?: Record<string, [number, number]>;
   onManualMode?: (on: boolean) => boolean | void;
   onManualReset?: () => void;
   initialManual?: boolean;
 }) {
-  const [simBusy, setSimBusy] = useState(false);
   const [adoptedCodes, setAdoptedCodes] = useState<Record<string, string>>({});
-  const [sim, setSim] = useState<{ ok: boolean; text: string } | null>(null);
-  const [option, setOption] = useState<"CERTIFICADOS" | "NAO_CERTIFICADOS" | "PROPRIOS" | "MANUAL">(initialManual ? "MANUAL" : item.other_certified ? "CERTIFICADOS" : "PROPRIOS");
+  const [added, setAdded] = useState(false);
+  const [option, setOption] = useState<"CERTIFICADOS" | "NAO_CERTIFICADOS" | "PROPRIOS" | "RECORTAR" | "MANUAL">(
+    initialManual ? "MANUAL" : item.gleba_outside ? "RECORTAR" : item.other_certified ? "CERTIFICADOS" : "PROPRIOS");
   const [margin, setMargin] = useState("0,10");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -638,14 +718,14 @@ function OverlapCorrectionPanel({ item, vertices, onResult, simulationBody, manu
   }, [isManual, manualKey]);
   const mismatch = (option === "CERTIFICADOS" && !item.other_certified) || (option === "NAO_CERTIFICADOS" && item.other_certified);
   const run = async () => {
-    setBusy(true); setError(""); if (!isManual) { setResult(null); onResult(null); } setSim(null);
+    setBusy(true); setError(""); setAdded(false); if (!isManual) { setResult(null); onResult(null); }
     try {
       const m = isManual ? 0 : Number(margin.replace(",", "."));
       if (!Number.isFinite(m) || m < 0 || m > 5) throw new Error("Informe o afastamento de segurança entre 0 e 5 m.");
       const res = await fetch(`${getApiUrl()}/technical-pieces/sigef/overlap-correction`, {
         method: "POST", credentials: "include", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ vertices, other_geometry: item.other_geometry,
-          strategy: isManual ? "MANUAL" : adopt ? "ADOTAR_VIZINHO" : "PROPRIO",
+        body: JSON.stringify({ vertices: isManual ? vertices : planVertices ?? vertices, other_geometry: item.other_geometry,
+          strategy: isManual ? "MANUAL" : adopt ? "ADOTAR_VIZINHO" : option === "RECORTAR" ? "RECORTAR" : "PROPRIO",
           margin_m: m, other_certified: Boolean(item.other_certified), ...(isManual ? { manual } : {}) }),
       });
       const body = await res.json().catch(() => null);
@@ -654,50 +734,25 @@ function OverlapCorrectionPanel({ item, vertices, onResult, simulationBody, manu
     } catch (e) { setError(e instanceof Error ? e.message : "Falha no cálculo."); }
     finally { setBusy(false); }
   };
-  const simulate = async () => {
-    if (!result || !simulationBody) return;
-    setSimBusy(true); setSim(null);
-    try {
-      const base = simulationBody();
-      const res = await fetch(`${getApiUrl()}/technical-pieces/sigef/simulated-ods`, {
-        method: "POST", credentials: "include", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ...base, correction: {
-          parcel_number: String(vertices[0]?.parcel_number ?? "1"), other_geometry: item.other_geometry,
-          strategy: result.strategy, margin_m: result.margin_m, other_certified: Boolean(item.other_certified),
-          ...(result.strategy === "MANUAL" ? { manual } : {}),
-          other_label: String(item.message ?? "").slice(0, 300),
-          adopted_codes: Object.fromEntries(Object.entries(adoptedCodes).filter(([, c]) => c.trim())) } }),
-      });
-      if (!res.ok) {
-        const info = await res.json().catch(() => null);
-        throw new Error(typeof info?.detail === "string" ? info.detail : "Não foi possível gerar a ODS simulada (HTTP " + res.status + ").");
-      }
-      const blockers = Number(res.headers.get("X-Local-Blockers") ?? "0");
-      const detail = decodeURIComponent(res.headers.get("X-Local-Blockers-Detail") ?? "");
-      const unverified = decodeURIComponent(res.headers.get("X-Sigef-Unverified") ?? "");
-      downloadBlob(await res.blob(), "SIMULACAO_CORRECAO_SOBREPOSICAO_NAO_CERTIFICAR.ods");
-      setSim(blockers > 0
-        ? { ok: false, text: `ODS simulada baixada, mas a análise local ainda encontra ${blockers} bloqueio(s) com as coordenadas corrigidas: ${detail}` }
-        : { ok: true, text: "ODS simulada baixada. A análise local com as coordenadas corrigidas não encontrou bloqueio"
-            + (unverified ? ` (atenção: ${unverified}).` : ".")
-            + " Agora valide a planilha no SIGEF, sem protocolar requerimento, para confirmar." });
-    } catch (e) { setSim({ ok: false, text: e instanceof Error ? e.message : "Falha na ODS simulada." }); }
-    finally { setSimBusy(false); }
-  };
   const csv = () => {
     if (!result) return;
     const head = "vertice;regra;E_original;N_original;lat_original;lon_original;E_proposto;N_proposto;lat_proposta;lon_proposta;deslocamento_m;azimute";
-    const rows = result.vertices.map(v => [v.vertex, v.rule === "ADOTAR_VIZINHO" ? "adotar vertice vizinho" : v.rule === "MANUAL" ? "ajuste no desenho" : "vertice proprio",
+    const rows = [...result.vertices.map(v => [v.vertex, v.rule === "ADOTAR_VIZINHO" ? "adotar vertice vizinho" : v.rule === "MANUAL" ? "ajuste no desenho" : "vertice proprio",
       fmtN(v.original.easting_m), fmtN(v.original.northing_m), v.original.latitude.toFixed(9), v.original.longitude.toFixed(9),
       fmtN(v.proposed.easting_m), fmtN(v.proposed.northing_m), v.proposed.latitude.toFixed(9), v.proposed.longitude.toFixed(9),
-      fmtN(v.displacement_m), azDms(v.azimuth_deg)].join(";"));
+      fmtN(v.displacement_m), azDms(v.azimuth_deg)].join(";")),
+      ...(result.inserted ?? []).map((n, k) => [`novo ${k + 1} (depois de ${n.after ?? "—"})`, "vertice novo na divisa", "", "", "", "",
+        fmtN(n.easting_m), fmtN(n.northing_m), n.latitude.toFixed(9), n.longitude.toFixed(9), "", ""].join(";"))];
     const text = [`# Proposta de relocação de marcos - UTM ${result.utm_zone}${result.hemisphere} SIRGAS 2000`,
       `# ${item.message ?? ""}`.replace(/\s+/g, " "), "# A peça não foi alterada. Meça os novos pontos em campo antes de usá-los.", head, ...rows].join("\r\n");
     downloadBlob(new Blob(["﻿" + text], { type: "text/csv;charset=utf-8" }), "correcao_sobreposicao.csv");
   };
   return <div style={{ display: "grid", gap: 8, padding: 10, border: "1px solid #e3c9a0", borderRadius: 8, background: "#fffaf0" }}>
-    <strong>Corrigir sobreposição</strong>
-    <small>O sistema afasta os vértices desta parcela que entram na outra área e mostra as coordenadas finais, para relocar os marcos em campo. A peça não é alterada.</small>
+    <strong>{item.gleba_outside ? "Trazer a parcela para dentro da gleba" : "Corrigir sobreposição"}</strong>
+    <small>{item.gleba_outside
+      ? "A área fora da gleba funciona como uma parcela vizinha: o sistema propõe as coordenadas para a parcela ficar inteira dentro dela. "
+      : "O sistema afasta os vértices desta parcela que entram na outra área e mostra as coordenadas finais, para relocar os marcos em campo. "}
+      O cálculo parte do plano de ajustes atual (soma com o que você já ajustou nas outras sobreposições). A peça não é alterada.</small>
     <div style={{ display: "flex", flexWrap: "wrap", gap: 12, alignItems: "end" }}>
       <label style={{ display: "grid", gap: 4 }}>Como corrigir
         <select value={option} onChange={e => { const v = e.target.value as typeof option;
@@ -706,6 +761,7 @@ function OverlapCorrectionPanel({ item, vertices, onResult, simulationBody, manu
           <option value="CERTIFICADOS" disabled={!item.other_certified}>Usar vértices certificados{item.other_certified ? "" : " (a outra parcela não é certificada)"}</option>
           <option value="NAO_CERTIFICADOS" disabled={Boolean(item.other_certified)}>Usar vértices não certificados{item.other_certified ? " (a outra parcela é certificada)" : ""}</option>
           <option value="PROPRIOS">Utilizar vértices próprios</option>
+          <option value="RECORTAR">Recortar pela divisa (inserir vértices novos)</option>
           <option value="MANUAL">Ajustar no desenho (arrastar os vértices)</option>
         </select></label>
       {!isManual && <><label style={{ display: "grid", gap: 4 }}>Afastamento de segurança da divisa (m)
@@ -718,6 +774,8 @@ function OverlapCorrectionPanel({ item, vertices, onResult, simulationBody, manu
     </div>
     <small>{isManual
       ? "Arraste no desenho acima os vértices M e P (os V construídos ficam travados: mude os pontos de apoio). Enquanto você arrasta, a conta é só uma prévia local; nada é enviado. Use “Aplicar este vértice” ou, no fim, “Confirmar ajuste”: aí o servidor confere a área sobreposta, o deslocamento e o azimute. As coordenadas são proposta: a peça não muda e a ODS final continua bloqueada até você medir os marcos no local e importar o relatório."
+      : option === "RECORTAR"
+      ? "Recorte: a parcela segue a divisa da outra área (mais o afastamento). Entram vértices novos onde a divisa cruza os lados e nos cantos dela; saem os que ficariam do lado de dentro. Use quando a sobreposição passa entre os vértices (ex.: faixa fora da gleba), que mover vértice não resolve."
       : option === "PROPRIOS"
       ? "Vértices próprios: os seus marcos saem da outra área (até a divisa dela, mais o afastamento de segurança). Se a divisa vizinha entrar entre dois marcos, o lado inteiro recua paralelo até não sobrar sobreposição. Nenhum vértice da vizinha é adotado."
       : item.other_certified
@@ -727,7 +785,7 @@ function OverlapCorrectionPanel({ item, vertices, onResult, simulationBody, manu
       {mismatch && <strong style={{ color: "#8d4437" }}> Atenção: a outra parcela {item.other_certified ? "é" : "não é"} certificada.</strong>}</small>
     {error && <small style={{ color: "#8d4437" }}>{error}</small>}
     {result && <>
-      {result.vertices.length === 0
+      {result.vertices.length === 0 && !(result.inserted?.length || result.removed?.length)
         ? <small>Nenhum vértice desta parcela está dentro da outra área ou encostado na divisa dela. A sobreposição vem do traçado entre vértices: inclua um vértice intermediário.</small>
         : <div className="pecas-table-wrap"><table className="pecas-table">
           <thead><tr><th>Vértice</th><th>Regra</th><th>Original E / N</th><th>Final E / N</th><th>Final latitude / longitude</th><th>Deslocamento</th><th>Azimute</th></tr></thead>
@@ -739,19 +797,23 @@ function OverlapCorrectionPanel({ item, vertices, onResult, simulationBody, manu
             <td>{fmtN(v.original.easting_m)}<br />{fmtN(v.original.northing_m)}</td>
             <td><strong>{fmtN(v.proposed.easting_m)}<br />{fmtN(v.proposed.northing_m)}</strong></td>
             <td>{dms(v.proposed.latitude, "N", "S")}<br />{dms(v.proposed.longitude, "E", "W")}</td>
-            <td>{fmtN(v.displacement_m, 2)} m</td><td>{azDms(v.azimuth_deg)}</td></tr>)}</tbody></table></div>}
+            <td>{fmtN(v.displacement_m, 2)} m</td><td>{azDms(v.azimuth_deg)}</td></tr>)}
+            {(result.inserted ?? []).map((n, k) => <tr key={"n" + k}><td>novo {k + 1}</td><td>Vértice novo na divisa (depois de {n.after ?? "—"})</td><td>—</td>
+              <td><strong>{fmtN(n.easting_m)}<br />{fmtN(n.northing_m)}</strong></td>
+              <td>{dms(n.latitude, "N", "S")}<br />{dms(n.longitude, "E", "W")}</td><td>—</td><td>—</td></tr>)}
+            {(result.removed ?? []).map(c => <tr key={"r" + c}><td>{c}</td><td>Sai da parcela</td><td colSpan={5}>fica do lado de dentro da outra área</td></tr>)}
+          </tbody></table></div>}
       <small>UTM {result.utm_zone}{result.hemisphere}, SIRGAS 2000. Área: {fmtN(result.area_before_m2, 2)} m² → {result.area_after_m2 == null ? "—" : fmtN(result.area_after_m2, 2) + " m²"}.
         Sobreposição: {fmtN(result.overlap_before_m2, 2)} m² → {result.overlap_after_m2 == null ? "—" : fmtN(result.overlap_after_m2, 2) + " m²"}.
         No desenho, a linha laranja tracejada é a parcela proposta.</small>
       <ul style={{ margin: 0, paddingLeft: 18 }}>{result.notes.map((n, k) => <li key={k}><small>{n}</small></li>)}</ul>
-      {result.vertices.length > 0 && <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+      {(result.vertices.length > 0 || (result.inserted?.length ?? 0) > 0 || (result.removed?.length ?? 0) > 0) && <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
         <button type="button" className="pecas-secondary" onClick={csv}>Baixar lista para campo (CSV)</button>
-        {simulationBody && <button type="button" className="pecas-secondary" disabled={simBusy || !result.valid} onClick={simulate}>
-          {simBusy ? "Gerando..." : "Gerar ODS simulada com as coordenadas corrigidas"}</button>}
+        {onAddToPlan && !isManual && <button type="button" className="pecas-primary" disabled={!result.valid || added}
+          onClick={() => { onAddToPlan(result, adoptedCodes); setAdded(true); }}>{added ? "Incluída no plano de ajustes" : "Incluir no plano de ajustes"}</button>}
       </div>}
-      {result.vertices.length > 0 && simulationBody && <small>A ODS simulada é a planilha da peça com só esses vértices deslocados, montada e conferida pelo servidor.
-        Use-a para validar no SIGEF se a sobreposição some. Não protocole com ela: depois de relocar os marcos, meça de novo e gere a ODS final com a nova medição.</small>}
-      {sim && <small style={{ color: sim.ok ? "#1d6b4f" : "#8d4437", fontWeight: 600 }}>{sim.text}</small>}
+      {onAddToPlan && !isManual && <small>Inclua cada correção no plano de ajustes. A ODS simulada sai uma vez só, no fim, com todos os ajustes juntos e
+        depois que nenhuma sobreposição nem parte fora da gleba sobrar.</small>}
     </>}
   </div>;
 }
@@ -778,16 +840,18 @@ class SketchBoundary extends Component<{ children: ReactNode }, { error: string 
 }
 const fmtLen = (m: number) => m < 1 ? `${Math.round(m * 100)} cm` : `${m.toLocaleString("pt-BR")} m`;
 
-export function OverlapSketch({ item, parcels, odsVertices = [], simulationBody, imagery = [], plan, onPlan }: {
+export function OverlapSketch({ item, parcels, odsVertices = [], imagery = [], plan = EMPTY_PLAN, onPlan, onAddToPlan }: {
   item: { overlap_geometry?: GeoJsonArea | null; other_geometry?: GeoJsonArea | null; vertex_hints?: VertexHint[];
-    overlap_m2?: number; extent?: string; other_certified?: boolean; message?: string };
+    overlap_m2?: number; extent?: string; other_certified?: boolean; message?: string; gleba_outside?: boolean };
   parcels: Array<Array<{ code: string; lon: number; lat: number }>>;
   odsVertices?: Array<Array<Record<string, unknown>>>;
-  simulationBody?: () => Record<string, unknown>;
   imagery?: SketchImagery[];
-  // Ajuste confirmado salvo na peça (proposta de relocação; as coordenadas medidas não mudam).
-  plan?: Record<string, [number, number]>;
-  onPlan?: (p: Record<string, [number, number]>) => void;
+  // Plano de ajustes da peça inteira (proposta de relocação; as coordenadas medidas não mudam).
+  plan?: AdjustmentPlan;
+  // Deslocamentos confirmados no desenho (todos os vértices da peça).
+  onPlan?: (moves: Record<string, [number, number]>) => void;
+  // Correção automática incluída no plano (calculada sobre o anel original desta parcela).
+  onAddToPlan?: (r: OverlapCorrection, original: Array<Record<string, unknown>>, adopted: Record<string, string>) => void;
 }) {
   const [whole, setWhole] = useState(false);
   // Janela do desenho em metros locais (centro e largura); null = enquadrar a sobreposição.
@@ -853,14 +917,21 @@ export function OverlapSketch({ item, parcels, odsVertices = [], simulationBody,
     return () => { el.removeEventListener("wheel", onWheel); ro?.disconnect(); };
   }, []);
   const [correction, setCorrection] = useState<OverlapCorrection | null>(null);
-  const hasPlan = !!plan && Object.keys(plan).length > 0;
+  const hasPlan = !planIsEmpty(plan);
   const [manualMode, setManualMode] = useState(hasPlan);
-  const [manual, setManualRaw] = useState<Record<string, [number, number]>>(plan ?? {});
+  const [manual, setManualRaw] = useState<Record<string, [number, number]>>(plan.moves);
   // Enviado ao servidor só quando o usuário confirma (todos, ou vértice a vértice).
-  const [confirmed, setConfirmed] = useState<Record<string, [number, number]>>(plan ?? {});
+  const [confirmed, setConfirmed] = useState<Record<string, [number, number]>>(plan.moves);
   const confirmedKey = JSON.stringify(confirmed);
   useEffect(() => { onPlan?.(confirmed); // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [confirmedKey]);
+  // O plano mudou por fora (correção incluída, outra sobreposição): o desenho passa a partir dele.
+  const planMovesKey = JSON.stringify(plan.moves);
+  useEffect(() => {
+    if (planMovesKey === confirmedKey) return;
+    setConfirmed(plan.moves); setManualRaw(plan.moves); setCorrection(null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [planMovesKey]);
   const history = useRef<Array<Record<string, [number, number]>>>([]);
   const setManual = (f: (old: Record<string, [number, number]>) => Record<string, [number, number]>) =>
     setManualRaw(old => { const next = f(old); if (next !== old) history.current = [...history.current.slice(-99), old]; return next; });
@@ -875,9 +946,12 @@ export function OverlapSketch({ item, parcels, odsVertices = [], simulationBody,
     : [...overlap.flat(), ...hints.flatMap(h => [h.boundary_point, ...(h.nearest_vertex ? [h.nearest_vertex] : [])])];
   if (!focus.length) return null;
   const hintCodes = new Set(hints.map(h => h.vertex));
-  const target = odsVertices.reduce<Array<Record<string, unknown>>>((best, pc) =>
+  const original = odsVertices.reduce<Array<Record<string, unknown>>>((best, pc) =>
     pc.filter(v => hintCodes.has(String(v.sigef_vertex_code ?? ""))).length > best.filter(v => hintCodes.has(String(v.sigef_vertex_code ?? ""))).length ? pc : best,
     odsVertices[0] ?? []);
+  // Anel desta parcela com os vértices novos e as retiradas do plano (os deslocamentos ficam em `manual`).
+  const target = planRing(original, plan);
+  const planVertices = planRing(original, plan, true);
   const codeOf = (v: Record<string, unknown>) => String(v.sigef_vertex_code ?? v.name ?? "");
   const baseLL: Array<[number, number]> = target.map(v => manual[codeOf(v)] ?? [Number(v.longitude), Number(v.latitude)]);
   const lat0 = focus.reduce((a, p) => a + p[1], 0) / focus.length;
@@ -928,10 +1002,11 @@ export function OverlapSketch({ item, parcels, odsVertices = [], simulationBody,
     return [(q.x / scale + minX) / kx, ((H - q.y) / scale + minY) / ky];
   };
   const metersBetween = (a: [number, number], b: [number, number]) => Math.hypot((b[0] - a[0]) * kx, (b[1] - a[1]) * ky);
-  const lockedV = (code: string) => /-V-/.test(code);
+  const lockedV = (code: string) => /-V-/.test(code) || isPlanNew(code);
   const toM = (p: [number, number]): [number, number] => [p[0] * kx, p[1] * ky];
   const fromM = (p: [number, number]): [number, number] => [p[0] / kx, p[1] / ky];
-  const proposed = manualMode ? previewRing() : correction ? target.map(v => {
+  const proposed = manualMode ? previewRing() : correction?.ring ? correction.ring.map(r => [r.longitude, r.latitude] as [number, number])
+    : correction ? planVertices.map(v => {
     const m = correction.vertices.find(c => c.vertex === String(v.sigef_vertex_code ?? v.name ?? ""));
     return [m ? m.proposed.longitude : Number(v.longitude), m ? m.proposed.latitude : Number(v.latitude)] as [number, number];
   }) : [];
@@ -1089,6 +1164,9 @@ export function OverlapSketch({ item, parcels, odsVertices = [], simulationBody,
             <title>{lockedV(c) ? c + " (V construído: travado)" : can ? c + " — arraste o vértice: só ele se move (mudam azimute e distância dos dois lados)" : c + " (não causa a sobreposição)"}</title></circle>
           {moved && <text x={X(at[0]) + 9} y={Y(at[1]) + 16} fontSize={11} fill="#0b5cad" stroke="#fff" strokeWidth={3} paintOrder="stroke">{c.replace(/^.*-([MPV]-)/, "$1")} {metersBetween(o, at).toLocaleString("pt-BR", { maximumFractionDigits: 3 })} m</text>}
         </g>; })}
+      {correction?.inserted?.map((n, k) => <rect key={"n" + k} x={X(n.longitude) - 4} y={Y(n.latitude) - 4} width={8} height={8} fill="#7b3fb5" />)}
+      {manualMode && target.filter(t => isPlanNew(codeOf(t))).map((t, k) => <rect key={"pn" + k} x={X(Number(t.longitude)) - 4} y={Y(Number(t.latitude)) - 4}
+        width={8} height={8} fill="#7b3fb5" style={{ pointerEvents: "none" }}><title>Vértice novo do plano (na divisa)</title></rect>)}
       {correction?.vertices.map((c, k) => <g key={"c" + k}>
         <line x1={X(c.original.longitude)} y1={Y(c.original.latitude)} x2={X(c.proposed.longitude)} y2={Y(c.proposed.latitude)} stroke="#d9822b" strokeWidth={1.5} />
         <rect x={X(c.proposed.longitude) - 4} y={Y(c.proposed.latitude) - 4} width={8} height={8} fill="#d9822b" />
@@ -1170,7 +1248,7 @@ export function OverlapSketch({ item, parcels, odsVertices = [], simulationBody,
       {onImagery && <small style={{ color: "#6b4b00" }}>A imagem é só referência visual (pode estar deslocada alguns metros). A coordenada oficial é a calculada aqui e, depois, a medida em campo.</small>}
     </div>}
     <label className="pecas-check"><input type="checkbox" checked={whole} onChange={e => { setWhole(e.target.checked); setView(null); }} /> Mostrar a parcela inteira</label>
-    <small>Verde: esta parcela. Cinza: a outra área. Vermelho: área sobreposta{item.overlap_m2 != null ? ` (${item.overlap_m2.toLocaleString("pt-BR", { maximumFractionDigits: 2 })} m²)` : ""}.
+    <small>Verde: esta parcela (medida). Cinza: {item.gleba_outside ? "fora da gleba" : "a outra área"}. Roxo: vértice novo do plano. Vermelho: área sobreposta{item.overlap_m2 != null ? ` (${item.overlap_m2.toLocaleString("pt-BR", { maximumFractionDigits: 2 })} m²)` : ""}.
       Linha tracejada vermelha: menor distância do vértice até a divisa da outra área.</small>
     {hints.length > 0 && <div className="pecas-table-wrap"><table className="pecas-table">
       <thead><tr><th>Vértice</th><th>Situação</th><th>Até a divisa</th><th>Até o vértice vizinho</th><th>Tolerância</th><th>Como resolver</th></tr></thead>
@@ -1194,8 +1272,9 @@ export function OverlapSketch({ item, parcels, odsVertices = [], simulationBody,
           <td>{h.tolerance_m.toLocaleString("pt-BR", { maximumFractionDigits: 2 })} m</td>
           <td style={{ whiteSpace: "normal", minWidth: 220 }}>{how}</td></tr>;
       })}</tbody></table></div>}
-    {item.other_geometry && target.length >= 3 && <OverlapCorrectionPanel item={item} vertices={target} onResult={setCorrection} simulationBody={simulationBody}
-      manual={confirmed} onManualMode={on => {
+    {item.other_geometry && target.length >= 3 && <OverlapCorrectionPanel item={item} vertices={target} planVertices={planVertices} onResult={setCorrection}
+      onAddToPlan={onAddToPlan ? (r, adopted) => onAddToPlan(r, original, adopted) : undefined}
+      manual={Object.fromEntries(Object.entries(confirmed).filter(([c]) => target.some(t => codeOf(t) === c)))} onManualMode={on => {
         const pending = JSON.stringify(manual) !== JSON.stringify(confirmed);
         if (!on && pending && !window.confirm("Há vértices mexidos que não foram confirmados. Sair do ajuste no desenho mesmo assim?")) return false;
         setManualMode(on); if (on) setWhole(false); return true; }}
@@ -1921,7 +2000,7 @@ export function PecasTecnicasWorkspace({
     message: string; parcel?: string; source?: string; reference_date?: string|null;
     extent?: "QUASE_TOTAL"|"GRANDE"|"PEQUENA"; overlap_m2?: number; overlap_percent?: number;
     overlap_geometry?: GeoJsonArea|null; other_geometry?: GeoJsonArea|null; vertex_hints?: VertexHint[]; other_certified?: boolean;
-    feature?: { id?: string; name?: string; parcel_code?: string } };
+    feature?: { id?: string; name?: string; parcel_code?: string }; gleba_outside?: boolean };
   const [overlapReview, setOverlapReview] = useState<{
     status: string; blocks_final_ods: boolean; complete: boolean;
     counts: Record<string, number>; items: OverlapItem[];
@@ -1937,26 +2016,15 @@ export function PecasTecnicasWorkspace({
   const [replacedKinds, setReplacedKinds] = useState<Record<string, "SUBSTITUICAO"|"CANCELAMENTO">>({});
   const justificationRef = useRef<HTMLTextAreaElement|null>(null);
   const [sketchItem, setSketchItem] = useState(-1);
-  // Ajustes confirmados no desenho, por área sobreposta: proposta de relocação salva com a peça.
-  const [overlapPlans, setOverlapPlans] = useState<Record<string, Record<string, [number, number]>>>({});
-  const planKey = (i: { source?: string; parcel?: string; message: string }) => `${i.source ?? ""}|${i.parcel ?? i.message}`;
-  // Situação da proposta: área que sobraria com os marcos propostos e se a medição nova já os pôs no lugar.
-  const planStatus = (i: OverlapItem) => {
-    const plan = overlapPlans[planKey(i)]; if (!plan || !Object.keys(plan).length) return null;
-    let rings: Array<Array<{ code: string; lon: number; lat: number }>> = [];
-    try { rings = parcelsForOds().map(pc => pc.vertices.map(v => ({ code: String(v.sigef_vertex_code || ""), lon: Number(v.longitude), lat: Number(v.latitude) }))); } catch { return null; }
-    const ring = rings.reduce((best, r) => r.filter(v => plan[v.code]).length > best.filter(v => plan[v.code]).length ? r : best, rings[0] ?? []);
-    if (ring.length < 3) return null;
-    const lat0 = ring[0].lat, kx = 111320 * Math.cos(lat0 * Math.PI / 180), ky = 110540;
-    const m = (p: [number, number]): [number, number] => [p[0] * kx, p[1] * ky];
-    const proposed = ring.map(v => m(plan[v.code] ?? [v.lon, v.lat]));
-    const others = geoRings(i.other_geometry).map(r => r.map(p => m(p as [number, number])));
-    const area = others.reduce((a, r) => a + intersectionArea(proposed, r), 0);
-    const marks = Object.keys(plan).map(code => { const v = ring.find(x => x.code === code);
-      const d = v ? Math.hypot((v.lon - plan[code][0]) * kx, (v.lat - plan[code][1]) * ky) : null;
-      return { code, d, done: d !== null && d <= 0.1 }; });
-    return { area, marks };
-  };
+  // Plano de ajustes da peça inteira (todas as sobreposições e a parte fora da gleba): proposta salva com a peça.
+  const [adjPlan, setAdjPlan] = useState<AdjustmentPlan>(EMPTY_PLAN);
+  const [planCheck, setPlanCheck] = useState<{ key: string; ready: boolean; items: OverlapItem[]; pending: OverlapItem[];
+    summary: { moved: unknown[]; inserted: Array<{ vertex: string }>; removed: string[] } } | null>(null);
+  const [planBusy, setPlanBusy] = useState(false);
+  const [planError, setPlanError] = useState("");
+  const [planSim, setPlanSim] = useState<{ key: string; ok: boolean; text: string } | null>(null);
+  const itemKey = (i: OverlapItem) => `${i.category}|${i.source ?? ""}|${i.parcel ?? ""}|${i.feature?.id ?? ""}|${i.gleba_outside ? "fora" : ""}`;
+  const needsAdjustment = (i: OverlapItem) => i.severity === "BLOQUEIA" || Boolean(i.gleba_outside);
   const replacedParcelIds = () => Array.from(new Set(replacedParcelsText.split(/[\s,;]+/).map(v=>v.trim()).filter(Boolean))).slice(0,20);
   const effectiveKinds = (codes: string[] = replacedParcelIds()) =>
     Object.fromEntries(codes.map(c => [c, replacedKinds[c] ?? replacedKind])) as Record<string, "SUBSTITUICAO"|"CANCELAMENTO">;
@@ -2093,7 +2161,10 @@ export function PecasTecnicasWorkspace({
     setReplacedParcelsText(d.replaced_parcels ?? ""); setReplacedJustification(d.replaced_justification ?? "");
     setReplacedKind(d.replaced_kind === "CANCELAMENTO" ? "CANCELAMENTO" : "SUBSTITUICAO");
     setReplacedKinds(Object.fromEntries(Object.entries(d.replaced_kinds ?? {}).map(([c, k]) => [c, k === "CANCELAMENTO" ? "CANCELAMENTO" : "SUBSTITUICAO"])) as Record<string, "SUBSTITUICAO"|"CANCELAMENTO">);
-    setOverlapPlans(d.overlap_plans ?? {});
+    // Planos antigos (um por sobreposição) viram deslocamentos do plano único.
+    setAdjPlan(d.overlap_plan ? { ...EMPTY_PLAN, ...d.overlap_plan }
+      : { ...EMPTY_PLAN, moves: Object.assign({}, ...Object.values(d.overlap_plans ?? {})) });
+    setPlanCheck(null); setPlanSim(null);
     setOverlapReview(d.overlap_review && Array.isArray(d.overlap_review.items) ? d.overlap_review as unknown as NonNullable<typeof overlapReview> : null);
     setStage(premiumSteps[restoredStep]?.stage ?? (d.stage >= 0 && d.stage <= 4 ? d.stage : 0));
     setPremiumStep(restoredStep);
@@ -2144,7 +2215,7 @@ export function PecasTecnicasWorkspace({
     cns: sigefCns, registration: sigefRegistration,
     area_nature:areaNature, sncr, stage, premium_step:premiumStep, step_order:4,
     replaced_parcels: replacedParcelsText, replaced_justification: replacedJustification, replaced_kind: replacedKind, replaced_kinds: replacedKinds,
-    ...(Object.keys(overlapPlans).length ? { overlap_plans: overlapPlans } : {}),
+    ...(!planIsEmpty(adjPlan) ? { overlap_plan: adjPlan } : {}),
     ...(overlapReview ? { overlap_review: overlapReview as unknown as NonNullable<TopconDraft["overlap_review"]> } : {}),
     ...(sigefParcelReview?.status === "PREVALIDATED" && sigefValidatedSignature
       ? { sigef_prevalidation: { signature: sigefValidatedSignature, review: sigefParcelReview } } : {}),
@@ -3957,6 +4028,87 @@ export function PecasTecnicasWorkspace({
     }
   };
 
+  // Plano de ajustes: confere a geometria com TODOS os ajustes juntos (um ajuste pode abrir outra sobreposição).
+  const planKeyNow = () => JSON.stringify(adjPlan) + "|" + (overlapReview?.signature ?? "");
+  const planCheckCurrent = () => !!planCheck && planCheck.key === planKeyNow();
+  const planBody = () => ({ parcels: parcelsForOds(), uf: municipalityUF.toLowerCase(),
+    replaced_parcel_ids: overlapReview?.replaced ?? [], plan: adjPlan });
+  const runPlanCheck = async () => {
+    if (planIsEmpty(adjPlan) || !overlapReview) { setPlanCheck(null); return; }
+    const key = planKeyNow();
+    setPlanBusy(true); setPlanError("");
+    try {
+      const res = await fetch(`${getApiUrl()}/technical-pieces/sigef/adjustment-plan/check`, {
+        method: "POST", credentials: "include", headers: { "Content-Type": "application/json" }, body: JSON.stringify(planBody()) });
+      const body = await res.json().catch(() => null);
+      if (!res.ok) throw new Error(typeof body?.detail === "string" ? body.detail : "Não foi possível conferir o plano de ajustes.");
+      setPlanCheck({ key, ready: body.ready, items: body.items, pending: body.pending, summary: body.summary });
+    } catch (e) { setPlanCheck(null); setPlanError(e instanceof Error ? e.message : "Falha ao conferir o plano."); }
+    finally { setPlanBusy(false); }
+  };
+  const planAutoKey = overlapReview ? planKeyNow() : "";
+  useEffect(() => {
+    if (!planAutoKey || planIsEmpty(adjPlan)) return;
+    const t = window.setTimeout(() => { void runPlanCheck(); }, 900);
+    return () => window.clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [planAutoKey]);
+  const generatePlanOds = async () => {
+    const key = planKeyNow();
+    setPlanBusy(true); setPlanSim(null);
+    try {
+      const review = overlapReview!;
+      const res = await fetch(`${getApiUrl()}/technical-pieces/sigef/simulated-ods`, {
+        method: "POST", credentials: "include", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ...planBody(), identification: makeSigefIdentity(), piece_id: loadedPieceId || undefined, neighbors: [],
+          replaced_justification: review.justification, replaced_kind: review.kind, replaced_kinds: review.kinds ?? {},
+          sigef_unverified_justification: sigefUnverifiedJustification.trim() }) });
+      if (!res.ok) {
+        const info = await res.json().catch(() => null);
+        throw new Error(typeof info?.detail === "string" ? info.detail : "Não foi possível gerar a ODS simulada (HTTP " + res.status + ").");
+      }
+      const created = decodeURIComponent(res.headers.get("X-New-Vertices") ?? "");
+      const unverified = decodeURIComponent(res.headers.get("X-Sigef-Unverified") ?? "");
+      downloadBlob(await res.blob(), "SIMULACAO_AJUSTES_NAO_CERTIFICAR.ods");
+      setPlanSim({ key, ok: true, text: "ODS simulada baixada, com todos os ajustes do plano e sem sobreposição na análise local"
+        + (unverified ? ` (atenção: ${unverified})` : "") + "."
+        + (created ? ` Vértices novos: ${created}.` : "")
+        + " Valide no SIGEF sem protocolar. Depois de implantar e medir os marcos em campo, gere a ODS final com a nova medição." });
+    } catch (e) { setPlanSim({ key, ok: false, text: e instanceof Error ? e.message : "Falha na ODS simulada." }); }
+    finally { setPlanBusy(false); }
+  };
+  const planSection = overlapReview && overlapReviewCurrent() && (() => {
+    const original = overlapReview.items.filter(needsAdjustment);
+    if (!original.length && planIsEmpty(adjPlan)) return null;
+    const current = planCheckCurrent() ? planCheck : null;
+    const left = current ? original.filter(i => current.pending.some(p => itemKey(p) === itemKey(i))) : original;
+    const fresh = current ? current.pending.filter(p => !original.some(i => itemKey(i) === itemKey(p))) : [];
+    const solved = original.length - left.length;
+    const nMoves = Object.keys(adjPlan.moves).length, nNew = Object.values(adjPlan.inserts).reduce((a, v) => a + v.length, 0);
+    const ready = !!current && current.ready && !planIsEmpty(adjPlan);
+    return <div className="pecas-card" style={{ display: "grid", gap: 6, border: "1px solid #0b5cad55" }}>
+      <strong>Plano de ajustes ({solved} de {original.length} resolvida{original.length === 1 ? "" : "s"})</strong>
+      <small>Ajuste uma sobreposição de cada vez em “Ver no desenho” (inclusive a parte fora da gleba). Todos os ajustes ficam juntos neste plano,
+        e a análise é refeita com eles aplicados, porque mexer num vértice pode resolver uma sobreposição e abrir outra.
+        A ODS simulada só é liberada quando não sobrar nenhum bloqueio nem parte fora da gleba. As coordenadas medidas da peça não mudam.</small>
+      {planIsEmpty(adjPlan) ? <small>Nenhum ajuste no plano ainda.</small>
+        : <small>{nMoves} vértice(s) deslocado(s){nNew ? `, ${nNew} vértice(s) novo(s)` : ""}{adjPlan.removed.length ? `, ${adjPlan.removed.length} retirado(s)` : ""}.
+          {" "}<button type="button" className="pecas-secondary" style={{ padding: "1px 8px" }}
+            onClick={() => { if (window.confirm("Apagar todo o plano de ajustes? A peça não muda.")) { setAdjPlan(EMPTY_PLAN); setSketchItem(-1); } }}>Apagar plano</button></small>}
+      {planBusy && <small>Conferindo o plano…</small>}
+      {planError && <small role="alert" style={{ color: "#8d4437" }}>{planError}</small>}
+      {(left.length > 0 || fresh.length > 0) && <ul style={{ margin: 0, paddingLeft: 18 }}>
+        {left.map((i, k) => <li key={"l" + k}><small>Falta: {i.message}</small></li>)}
+        {fresh.map((i, k) => <li key={"f" + k}><small style={{ color: "#8d4437" }}>Nova, causada pelo plano: {i.message}</small></li>)}
+      </ul>}
+      <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
+        <button type="button" className="pecas-primary" disabled={!ready || planBusy} onClick={() => void generatePlanOds()}>
+          Gerar ODS simulada com todos os ajustes</button>
+        {!ready && <small>{planIsEmpty(adjPlan) ? "Faça os ajustes primeiro." : !current ? "Aguardando a conferência do plano." : "Liberada quando a lista acima zerar."}</small>}
+      </div>
+      {planSim && planSim.key === planKeyNow() && <small style={{ color: planSim.ok ? "#1d6b4f" : "#8d4437", fontWeight: 600 }}>{planSim.text}</small>}
+    </div>;
+  })();
   // Análise de sobreposição única (SIGEF Brasil ao vivo + bases internas): passo 5 e exportação.
   const overlapSection = (
 <section aria-label="Análise de sobreposição" className="pecas-card" style={{display:"grid",gap:8}}>
@@ -4019,15 +4171,12 @@ export function PecasTecnicasWorkspace({
                         {i.source&&<small style={{color:"#666"}}> · {i.source}{i.reference_date?` (${i.reference_date})`:""}</small>}
                         {i.overlap_geometry&&<button type="button" className="pecas-secondary" style={{marginLeft:8,padding:"2px 8px"}}
                           onClick={()=>setSketchItem(sketchItem===idx?-1:idx)}>{sketchItem===idx?"Fechar desenho":"Ver no desenho"}</button>}
-                        {(overlapPlans[planKey(i)]&&Object.keys(overlapPlans[planKey(i)]).length>0)&&<small style={{display:"block",color:"#0b5cad"}}>
-                          {(()=>{const st=planStatus(i);if(!st)return null;const fmt=(x:number)=>x.toLocaleString("pt-BR",{maximumFractionDigits:2});
-                            return <>Medido: {fmt(i.overlap_m2??0)} m². Proposto (ajuste salvo): {fmt(st.area)} m²
-                              {st.marks.every(k=>k.done)?" · os marcos já foram medidos no lugar proposto: analise de novo.":
-                                ` · aguardando remedição de ${st.marks.filter(k=>!k.done).map(k=>k.code.replace(/^.*-([MPV]-)/,"$1")+(k.d!=null?` (a ${fmt(k.d)} m do proposto)`:"")).join(", ")}.`}
-                              {" "}A análise usa as coordenadas medidas; a ODS final libera quando a medição nova não sobrepuser.</>;})()}</small>}
-                        {sketchItem===idx&&i.overlap_geometry&&<SketchBoundary><OverlapSketch item={i} plan={overlapPlans[planKey(i)]}
-                          onPlan={p=>setOverlapPlans(old=>{const k=planKey(i);if(JSON.stringify(old[k]??{})===JSON.stringify(p))return old;
-                            const n={...old};if(Object.keys(p).length)n[k]=p;else delete n[k];return n;})} parcels={(()=>{try{return parcelsForOds().map(pc=>pc.vertices.map(v=>({code:String(v.sigef_vertex_code||""),lon:Number(v.longitude),lat:Number(v.latitude)})));}catch{return [];}})()}
+                        {needsAdjustment(i)&&!planIsEmpty(adjPlan)&&planCheckCurrent()&&<small style={{display:"block",fontWeight:600,
+                          color:planCheck!.pending.some(p=>itemKey(p)===itemKey(i))?"#8d4437":"#0f5a36"}}>
+                          {planCheck!.pending.some(p=>itemKey(p)===itemKey(i))?"Com o plano de ajustes: ainda falta resolver.":"Com o plano de ajustes: resolvida."}</small>}
+                        {sketchItem===idx&&i.overlap_geometry&&<SketchBoundary><OverlapSketch item={i} plan={adjPlan}
+                          onPlan={moves=>setAdjPlan(old=>JSON.stringify(old.moves)===JSON.stringify(moves)?old:{...old,moves})}
+                          onAddToPlan={(r,original,adopted)=>setAdjPlan(old=>mergeCorrection(old,original,r,adopted))} parcels={(()=>{try{return parcelsForOds().map(pc=>pc.vertices.map(v=>({code:String(v.sigef_vertex_code||""),lon:Number(v.longitude),lat:Number(v.latitude)})));}catch{return [];}})()}
                           odsVertices={(()=>{try{return parcelsForOds().map(pc=>pc.vertices.map(v=>({sigef_vertex_code:v.sigef_vertex_code,name:v.name,longitude:v.longitude,latitude:v.latitude,boundary_type:v.boundary_type,sigef_method:v.sigef_method,parcel_number:pc.number})));}catch{return [];}})()}
                           imagery={[
                             ...(/^CBERS4A_WPM_PCA_RGB321_2026(?:1016|0815|0715)_214_113$/.test(ps4SceneId)?[{id:"cbers",label:"CBERS-4A WPM "+ps4SceneId.split("_")[4],url:getApiUrl()+"/inpe-cbers/tiles/"+ps4SceneId+"/{z}/{x}/{y}.png",maxZoom:18}]:[]),
@@ -4035,12 +4184,11 @@ export function PecasTecnicasWorkspace({
                             ...(loadedPieceId&&ps4RasterAsset?.kind==="raster"?[{id:"ps4",label:"Ortoimagem PS4 (desta peça)",url:getApiUrl()+"/technical-pieces/"+loadedPieceId+"/ps4/raster/tiles/"+ps4RasterAsset.sha256+"/{z}/{x}/{y}.png",maxZoom:19}]:[]),
                             ...(pb1PieceId&&pb1Raster?[{id:"pb1",label:"ORIXP PB1 (desta peça)",url:getApiUrl()+"/technical-pieces/"+pb1PieceId+"/pb1/raster/tiles/pb1_color/"+pb1Raster.sha256+"/{z}/{x}/{y}.png",maxZoom:19}]:[]),
                           ]}
-                          simulationBody={()=>({identification:makeSigefIdentity(),parcels:parcelsForOds(),piece_id:loadedPieceId||undefined,neighbors:[],
-                            uf:municipalityUF.toLowerCase(),replaced_parcel_ids:overlapReview.replaced,replaced_justification:overlapReview.justification,
-                            replaced_kind:overlapReview.kind,replaced_kinds:overlapReview.kinds??{},sigef_unverified_justification:sigefUnverifiedJustification.trim()})}/></SketchBoundary>}
+                        /></SketchBoundary>}
                       </li>;})}</ul>
                     </details>;
                   })}
+                  {planSection}
                   <details><summary style={{cursor:"pointer"}}>Bases consultadas</summary>
                     <div className="pecas-table-wrap"><table className="pecas-table"><thead><tr><th>Base</th><th>Situação</th><th>Data</th><th>Feições próximas</th></tr></thead>
                     <tbody>{overlapReview.layers.map((l,k)=><tr key={k}><td>{l.source}</td><td>{l.status}{l.message?` — ${l.message}`:""}</td><td>{l.reference_date??"—"}</td><td>{l.feature_count}</td></tr>)}</tbody></table></div>

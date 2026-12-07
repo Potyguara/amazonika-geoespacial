@@ -3,8 +3,10 @@ import unittest
 from shapely.geometry import Point, box
 
 from app.services.overlap_review import (
-    BLOCKS, INFO, SEVERE, UNVERIFIED, Feature, Layer, review_overlaps, role_for, vertex_tolerance_m,
+    BLOCKS, INFO, SEVERE, UNVERIFIED, Feature, Layer, needs_adjustment, review_overlaps, role_for,
+    vertex_tolerance_m,
 )
+from app.services.overlap_correction import propose_correction
 
 # ~111 m por 0,001 grau perto do equador (Amapá).
 D = 0.001
@@ -74,6 +76,43 @@ class OverlapReviewTests(unittest.TestCase):
         self.assertEqual(item["glebas"][0]["name"], "Gleba Metade")
         self.assertEqual(result["status"], "COM_AVISOS")
         self.assertFalse(result["blocks_final_ods"])
+
+    def test_partially_outside_gleba_is_adjustable_like_a_neighbor(self):
+        x, y = -51.0, 0.0
+        verts = [
+            {"sigef_vertex_code": "ABCD-V-0001", "longitude": x, "latitude": y, "boundary_type": "LA1"},
+            {"sigef_vertex_code": "ABCD-V-0002", "longitude": x + D, "latitude": y, "boundary_type": "LA1"},
+            {"sigef_vertex_code": "ABCD-V-0003", "longitude": x + D, "latitude": y + D, "boundary_type": "LA1"},
+            {"sigef_vertex_code": "ABCD-V-0004", "longitude": x, "latitude": y + D, "boundary_type": "LA1"},
+        ]
+        # A gleba cobre 90% da parcela: a faixa leste (~11 m) fica fora.
+        gleba = Feature("G3", "Gleba Quase", box(-51.01, -0.01, x + 0.9 * D, 0.01))
+        result = review_overlaps([parcel(vertices=verts)], full_bases(layer("GLEBA", gleba)))
+        item = [i for i in result["items"] if i["category"] == "GLEBA"][0]
+        self.assertTrue(item["gleba_outside"])
+        self.assertTrue(needs_adjustment(item))
+        self.assertIn("overlap_geometry", item)
+        self.assertIn("other_geometry", item)
+        hinted = {h["vertex"] for h in item["vertex_hints"]}
+        self.assertEqual(hinted, {"ABCD-V-0002", "ABCD-V-0003"})
+        fix = propose_correction(verts, item["other_geometry"], strategy="PROPRIO", margin_m=0.1)
+        self.assertTrue(fix["valid"])
+        self.assertLess(fix["overlap_after_m2"], 0.01)
+        new = {m["vertex"]: m["proposed"] for m in fix["vertices"]}
+        self.assertEqual(set(new), {"ABCD-V-0002", "ABCD-V-0003"})
+        # Com as coordenadas propostas a parcela fica inteira dentro da gleba.
+        shifted = [dict(v, **{k: new[v["sigef_vertex_code"]][k] for k in ("longitude", "latitude")})
+                   if v["sigef_vertex_code"] in new else v for v in verts]
+        ring = [(v["longitude"], v["latitude"]) for v in shifted]
+        geom = {"type": "Polygon", "coordinates": [ring + [ring[0]]]}
+        again = review_overlaps([{"number": "1", "geometry": geom, "vertices": shifted}], full_bases(layer("GLEBA", gleba)))
+        self.assertFalse(any(needs_adjustment(i) for i in again["items"]))
+
+    def test_inside_gleba_and_info_items_need_no_adjustment(self):
+        self.assertFalse(needs_adjustment({"severity": INFO}))
+        self.assertFalse(needs_adjustment({"severity": SEVERE}))
+        self.assertTrue(needs_adjustment({"severity": BLOCKS}))
+        self.assertTrue(needs_adjustment({"severity": SEVERE, "gleba_outside": True}))
 
     def test_two_glebas_listed(self):
         a = Feature("GA", "Gleba A", box(-51.01, -0.01, -51.0 + D / 2, 0.01))
@@ -354,3 +393,30 @@ class OverlapReviewTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class GlebaNotchTests(unittest.TestCase):
+    """Faixa fora da gleba entre os vértices (caso Retiro del Solo): só o recorte resolve."""
+
+    def test_notch_needs_new_vertices(self):
+        x, y = -51.0, 0.0
+        codes = ["ABCD-M-0001", "ABCD-M-0002", "ABCD-M-0003", "ABCD-M-0004"]
+        corners = [(x, y + D), (x + D, y + D), (x + D, y), (x, y)]  # horário, começando ao norte
+        verts = [{"sigef_vertex_code": c, "longitude": lo, "latitude": la, "boundary_type": "LA1", "sigef_method": "PG1"}
+                 for c, (lo, la) in zip(codes, corners)]
+        strip = box(x + 0.9 * D, y + 0.3 * D, x + 1.2 * D, y + 0.6 * D)
+        gleba = Feature("G1", "Gleba Com Vão", box(-51.01, -0.01, -50.99, 0.01).difference(strip))
+        result = review_overlaps([parcel(vertices=verts)], full_bases(layer("GLEBA", gleba)))
+        item = [i for i in result["items"] if i["category"] == "GLEBA"][0]
+        self.assertTrue(item["gleba_outside"])
+        self.assertEqual(item["vertex_hints"], [])  # nenhum vértice fora: mover não resolve
+        moved = propose_correction(verts, item["other_geometry"], strategy="PROPRIO", margin_m=0.1)
+        clip = propose_correction(verts, item["other_geometry"], strategy="RECORTAR", margin_m=0.1)
+        self.assertTrue(clip["valid"])
+        self.assertLess(clip["overlap_after_m2"], 0.01)
+        self.assertEqual(clip["removed"], [])
+        self.assertEqual(len(clip["inserted"]), 4)
+        self.assertTrue(all(n["after"] == "ABCD-M-0002" for n in clip["inserted"]))
+        self.assertEqual([r["vertex"] for r in clip["ring"] if not r["new"]], codes)
+        # Recuar o lado inteiro também zera, mas perde bem mais área que o recorte.
+        self.assertGreater(clip["area_after_m2"] - moved["area_after_m2"], 500)
