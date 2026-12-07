@@ -2163,7 +2163,7 @@ export function PecasTecnicasWorkspace({
     setReplacedKinds(Object.fromEntries(Object.entries(d.replaced_kinds ?? {}).map(([c, k]) => [c, k === "CANCELAMENTO" ? "CANCELAMENTO" : "SUBSTITUICAO"])) as Record<string, "SUBSTITUICAO"|"CANCELAMENTO">);
     // Planos antigos (um por sobreposição) viram deslocamentos do plano único.
     setAdjPlan(d.overlap_plan ? { ...EMPTY_PLAN, ...d.overlap_plan }
-      : { ...EMPTY_PLAN, moves: Object.assign({}, ...Object.values(d.overlap_plans ?? {})) });
+      : { ...EMPTY_PLAN, moves: Object.assign({}, ...Object.values(d.overlap_plans ?? {}).filter(v => v && typeof v === "object")) });
     setPlanCheck(null); setPlanSim(null);
     setOverlapReview(d.overlap_review && Array.isArray(d.overlap_review.items) ? d.overlap_review as unknown as NonNullable<typeof overlapReview> : null);
     setStage(premiumSteps[restoredStep]?.stage ?? (d.stage >= 0 && d.stage <= 4 ? d.stage : 0));
@@ -4189,7 +4189,7 @@ export function PecasTecnicasWorkspace({
                       </li>;})}</ul>
                     </details>;
                   })}
-                  {planSection}
+                  <SketchBoundary>{planSection}</SketchBoundary>
                   <details><summary style={{cursor:"pointer"}}>Bases consultadas</summary>
                     <div className="pecas-table-wrap"><table className="pecas-table"><thead><tr><th>Base</th><th>Situação</th><th>Data</th><th>Feições próximas</th></tr></thead>
                     <tbody>{overlapReview.layers.map((l,k)=><tr key={k}><td>{l.source}</td><td>{l.status}{l.message?` — ${l.message}`:""}</td><td>{l.reference_date??"—"}</td><td>{l.feature_count}</td></tr>)}</tbody></table></div>
@@ -5603,7 +5603,7 @@ export function PecasTecnicasWorkspace({
                   </details>
                   <small>{pb1OdsAudit.notice}</small>
                 </div>}
-              {overlapSection}
+              <SketchBoundary>{overlapSection}</SketchBoundary>
               <button type="button" className="pecas-primary" disabled={!finalOdsReady} onClick={()=>void downloadReviewedOds()}>{reviewedOdsBusy?"Gerando…":"Gerar ODS final"}</button>
               {!finalOdsReady&&!reviewedOdsBusy&&<p className="pecas-note">ODS final: {finalOdsBlocker()}</p>}
               {reviewedOdsError&&<p role="alert" className="pecas-warning">{reviewedOdsError}</p>}
