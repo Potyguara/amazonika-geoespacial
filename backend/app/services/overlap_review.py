@@ -29,7 +29,7 @@ from typing import Any, Iterable
 from pyproj import Geod
 from shapely.geometry import Point, shape
 from shapely.geometry.base import BaseGeometry
-from shapely.ops import unary_union
+from shapely.ops import transform, unary_union
 
 GEOD = Geod(ellps="GRS80")
 
@@ -581,7 +581,24 @@ def review_overlaps(parcels: list[dict], layers: Iterable[Layer], *,
                     allowed = gleba_union if spu_union is None else unary_union([gleba_union, spu_union])
                     surroundings = geometry.envelope.buffer(GLEBA_SURROUNDING_DEG, join_style=2).difference(allowed)
                     outside_part = geometry.difference(allowed)
-                    items.append(_item(SEVERE, "GLEBA",
+                    gap_width = (_gap_between_glebas(outside_part, [f.geometry for _, f, _ in pool])
+                                 if gleba_rule == "UNIAO" else None)
+                    if gap_width is not None:
+                        # Decisão do RT (07/12/2026): faixa sem gleba entre duas glebas só avisa; quem
+                        # decide é o órgão estadual ou federal. Não trava a ODS nem pede ajuste.
+                        items.append(_item(SEVERE, "GLEBA",
+                                             f"Aviso de intersecção de faixa entre glebas: a parcela {number} intersecta "
+                                             f"faixa sem gleba de {_fmt_area(outside)} ({_br(pct, 2)}%, até "
+                                             f"{_br(gap_width, 1)} m de largura) entre as glebas {listing}. Não impede a "
+                                             "ODS: a destinação dessa faixa cabe ao órgão estadual ou federal competente; "
+                                             "verifique antes do protocolo.",
+                                             outside_m2=round(outside, 2), inside_m2=round(inside, 2), glebas=names,
+                                             gleba_gap=True, gap_width_m=round(gap_width, 2), overlap_m2=round(outside, 2), overlap_percent=round(pct, 4),
+                                             extent=overlap_extent(pct), overlap_geometry=_overlap_geojson(outside_part),
+                                             **common))
+                        outside_part = None
+                    if outside_part is not None:
+                      items.append(_item(SEVERE, "GLEBA",
                                        f"Parcela {number} está parcialmente fora de gleba: {_fmt_area(outside)} "
                                        f"({_br(pct, 2)}%) fora"
                                        + (f" da gleba {pool[0][1].name or pool[0][1].id}" if gleba_rule == "UNICA" else "")
@@ -878,6 +895,40 @@ def final_ods_check(db, parcels: list[dict], *, uf: str | None,
     return {"blockers": [item["message"] for item in result["items"] if item["severity"] == BLOCKS],
             "pending": [item["message"] for item in result["items"] if needs_adjustment(item)],
             "sigef_unverified": unverified}
+
+
+GLEBA_GAP_MAX_WIDTH_M = 30.0
+GLEBA_GAP_TOUCH_M = 1.0
+
+
+def _gap_between_glebas(outside, glebas, *, touch_m: float = GLEBA_GAP_TOUCH_M,
+                        max_width_m: float = GLEBA_GAP_MAX_WIDTH_M) -> float | None:
+    """Largura máxima (m) se a parte fora de gleba é só faixa estreita entre duas glebas diferentes; senão None.
+
+    Cada pedaço precisa encostar (até touch_m) em pelo menos 2 glebas e ter largura
+    máxima (2 × raio do maior círculo inscrito) de até max_width_m.
+    """
+    import shapely
+    if len(glebas) < 2 or outside is None or outside.is_empty:
+        return None
+    pieces = [g for g in getattr(outside, "geoms", [outside]) if g.geom_type == "Polygon" and not g.is_empty]
+    if not pieces:
+        return None
+    lat = pieces[0].centroid.y
+    ky = 110540.0
+    kx = 111320.0 * math.cos(math.radians(lat))
+    widest = 0.0
+    for piece in pieces:
+        metric = transform(lambda x, y, z=None: (x * kx, y * ky), piece)
+        near = [g for g in glebas
+                if metric.distance(transform(lambda x, y, z=None: (x * kx, y * ky), g)) <= touch_m]
+        if len(near) < 2:
+            return None
+        radius = shapely.maximum_inscribed_circle(metric, tolerance=0.05).length
+        widest = max(widest, 2 * radius)
+        if 2 * radius > max_width_m:
+            return None
+    return widest
 
 
 def needs_adjustment(item: dict) -> bool:

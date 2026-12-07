@@ -420,3 +420,32 @@ class GlebaNotchTests(unittest.TestCase):
         self.assertEqual([r["vertex"] for r in clip["ring"] if not r["new"]], codes)
         # Recuar o lado inteiro também zera, mas perde bem mais área que o recorte.
         self.assertGreater(clip["area_after_m2"] - moved["area_after_m2"], 500)
+
+
+class GlebaGapTests(unittest.TestCase):
+    """Decisão do RT (07/12/2026): faixa sem gleba entre duas glebas só avisa."""
+
+    def run_case(self, west_edge, east_start, east=True):
+        west = Feature("GA", "Gleba Oeste", box(-51.01, -0.01, west_edge, 0.01))
+        layers = [west] + ([Feature("GB", "Gleba Leste", box(east_start, -0.01, -50.99, 0.01))] if east else [])
+        result = review_overlaps([parcel()], full_bases(layer("GLEBA", *layers)))
+        return [i for i in result["items"] if i["category"] == "GLEBA"]
+
+    def test_narrow_strip_between_two_glebas_is_warning(self):
+        gap = 10 / 111320  # ~10 m, como a Retiro del Solo
+        items = self.run_case(-51.0 + D / 2, -51.0 + D / 2 + gap)
+        gap_item = [i for i in items if i.get("gleba_gap")][0]
+        self.assertIn("faixa entre glebas", gap_item["message"])
+        self.assertAlmostEqual(gap_item["gap_width_m"], 10.0, delta=0.5)
+        self.assertFalse(any(needs_adjustment(i) for i in items))
+        self.assertEqual(gap_item["severity"], SEVERE)
+
+    def test_wide_strip_needs_adjustment(self):
+        gap = 40 / 111320
+        items = self.run_case(-51.0 + D / 2, -51.0 + D / 2 + gap)
+        self.assertTrue(any(i.get("gleba_outside") for i in items))
+        self.assertFalse(any(i.get("gleba_gap") for i in items))
+
+    def test_leaving_a_single_gleba_needs_adjustment(self):
+        items = self.run_case(-51.0 + D / 2, None, east=False)
+        self.assertTrue(any(needs_adjustment(i) for i in items))
