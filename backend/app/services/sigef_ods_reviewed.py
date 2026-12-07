@@ -143,7 +143,8 @@ def _write_perimeter(sheet, parcel: dict) -> None:
         sheet.insert(template_index + index, row)
 
 
-def build_reviewed_sigef_ods(payload: dict, *, approved_ps1_vertices: list[dict] | None = None, approved_pb1_vertices: list[dict] | None = None) -> bytes:
+def build_reviewed_sigef_ods(payload: dict, *, approved_ps1_vertices: list[dict] | None = None, approved_pb1_vertices: list[dict] | None = None,
+                             ignore_precision: bool = False, ignored: list[str] | None = None) -> bytes:
     """Exportação estruturada, sem validar certificação nem obter dados faltantes."""
     identity = payload.get("identification") or {}
     parcels = payload.get("parcels") or []
@@ -200,8 +201,15 @@ def build_reviewed_sigef_ods(payload: dict, *, approved_ps1_vertices: list[dict]
         "parcels": validated_parcels,
         "neighbors": payload.get("neighbors") or [],
     })
-    if check["errors"]:
-        raise ValueError("Pré-validação SIGEF: " + "; ".join(check["errors"][:8]))
+    errors = check["errors"]
+    if ignore_precision:
+        # Só ODS simulada (coordenadas deslocadas para remedição): precisão σP acima do padrão não trava.
+        skipped = [e for e in errors if "acima do padrão de" in e]
+        if ignored is not None:
+            ignored.extend(skipped)
+        errors = [e for e in errors if e not in skipped]
+    if errors:
+        raise ValueError("Pré-validação SIGEF: " + "; ".join(errors[:8]))
 
     template = _template_path()
     if not template.is_file():

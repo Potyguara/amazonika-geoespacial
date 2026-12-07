@@ -2021,6 +2021,8 @@ export function PecasTecnicasWorkspace({
   const [planCheck, setPlanCheck] = useState<{ key: string; ready: boolean; items: OverlapItem[]; pending: OverlapItem[];
     summary: { moved: unknown[]; inserted: Array<{ vertex: string }>; removed: string[] } } | null>(null);
   const [planBusy, setPlanBusy] = useState(false);
+  // Só para a ODS simulada (coordenadas de relocação): não é salvo na peça.
+  const [ignorePrecision, setIgnorePrecision] = useState(false);
   const [planError, setPlanError] = useState("");
   const [planSim, setPlanSim] = useState<{ key: string; ok: boolean; text: string } | null>(null);
   const itemKey = (i: OverlapItem) => `${i.category}|${i.source ?? ""}|${i.parcel ?? ""}|${i.feature?.id ?? ""}|${i.gleba_outside ? "fora" : ""}`;
@@ -4075,17 +4077,19 @@ export function PecasTecnicasWorkspace({
         method: "POST", credentials: "include", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ ...planBody(), identification: makeSigefIdentity(), piece_id: loadedPieceId || undefined, neighbors: [],
           replaced_justification: review.justification, replaced_kind: review.kind, replaced_kinds: review.kinds ?? {},
-          sigef_unverified_justification: sigefUnverifiedJustification.trim() }) });
+          sigef_unverified_justification: sigefUnverifiedJustification.trim(), ignore_precision: ignorePrecision }) });
       if (!res.ok) {
         const info = await res.json().catch(() => null);
         throw new Error(typeof info?.detail === "string" ? info.detail : "Não foi possível gerar a ODS simulada (HTTP " + res.status + ").");
       }
       const created = decodeURIComponent(res.headers.get("X-New-Vertices") ?? "");
+      const skipped = decodeURIComponent(res.headers.get("X-Precision-Ignored") ?? "");
       const unverified = decodeURIComponent(res.headers.get("X-Sigef-Unverified") ?? "");
-      downloadBlob(await res.blob(), "SIMULACAO_AJUSTES_NAO_CERTIFICAR.ods");
+      downloadBlob(await res.blob(), ignorePrecision ? "SIMULACAO_AJUSTES_NAO_CERTIFICAR_SEM_PRECISAO.ods" : "SIMULACAO_AJUSTES_NAO_CERTIFICAR.ods");
       setPlanSim({ key, ok: true, text: "ODS simulada baixada, com todos os ajustes do plano e sem sobreposição na análise local"
         + (unverified ? ` (atenção: ${unverified})` : "") + "."
         + (created ? ` Vértices novos: ${created}.` : "")
+        + (skipped ? ` Precisões desconsideradas (só simulação; remeça antes da ODS final): ${skipped}` : "")
         + " Valide no SIGEF sem protocolar. Depois de implantar e medir os marcos em campo, gere a ODS final com a nova medição." });
     } catch (e) { setPlanSim({ key, ok: false, text: e instanceof Error ? e.message : "Falha na ODS simulada." }); }
     finally { setPlanBusy(false); }
@@ -4119,8 +4123,12 @@ export function PecasTecnicasWorkspace({
       <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
         <button type="button" className="pecas-primary" disabled={!ready || planBusy} onClick={() => void generatePlanOds()}>
           Gerar ODS simulada com todos os ajustes</button>
+        <label className="pecas-check" style={{ margin: 0 }}><input type="checkbox" checked={ignorePrecision}
+          onChange={e => setIgnorePrecision(e.target.checked)} /> Desconsiderar precisões (σ), só para obter as coordenadas de relocação em campo</label>
         {!ready && <small>{planIsEmpty(adjPlan) ? "Faça os ajustes primeiro." : !current ? "Aguardando a conferência do plano." : "Liberada quando a lista acima zerar."}</small>}
       </div>
+      {ignorePrecision && <small style={{ color: "#8a5a00" }}>Com essa opção, σP acima do limite da NTGIR 4.4 não trava a simulação. A ODS sai marcada "SEM_PRECISAO" e não deve ser protocolada.
+        Os vértices fora do limite precisam ser remedidos antes da ODS final, que continua exigindo as precisões.</small>}
       {planSim && planSim.key === planKeyNow() && <small style={{ color: planSim.ok ? "#1d6b4f" : "#8d4437", fontWeight: 600 }}>{planSim.text}</small>}
     </div>;
   })();

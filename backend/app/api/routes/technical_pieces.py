@@ -607,6 +607,8 @@ class SimulatedSigefOdsInput(ReviewedSigefOdsInput):
     correction: SimulatedCorrectionInput | None = None
     plan: AdjustmentPlanInput | None = None
     gleba_rule: Literal["UNIAO", "UNICA"] = "UNIAO"
+    # Só simulação: σP acima do padrão (NTGIR 4.4) não impede; fica registrado na auditoria.
+    ignore_precision: bool = False
 
 
 class AdjustmentPlanCheckInput(BaseModel):
@@ -759,11 +761,13 @@ def _simulated_ods_from_plan(payload, body: dict, db: Session, user: User) -> Re
         raise HTTPException(422, "Ainda há ajustes a fazer com as coordenadas do plano: " + " ".join(check["pending"][:4]))
     body["parcels"] = corrected
     try:
-        data = build_reviewed_sigef_ods(body)
+        ignored: list[str] = []
+        data = build_reviewed_sigef_ods(body, ignore_precision=payload.ignore_precision, ignored=ignored)
     except ValueError as exc:
         raise HTTPException(422, "Simulação: " + str(exc)) from exc
     write_audit(db, action="SIGEF_ODS_SIMULADA", user_id=user.id,
-                details={"plan": True, **summary, "gleba_rule": payload.gleba_rule, "local_blockers": 0},
+                details={"plan": True, **summary, "gleba_rule": payload.gleba_rule, "local_blockers": 0,
+                         "ignore_precision": payload.ignore_precision, "precision_ignored": ignored[:50]},
                 entity_type="technical_piece" if payload.piece_id else None,
                 entity_id=str(payload.piece_id) if payload.piece_id else None)
     db.commit()
@@ -772,13 +776,15 @@ def _simulated_ods_from_plan(payload, body: dict, db: Session, user: User) -> Re
         content=data,
         media_type="application/vnd.oasis.opendocument.spreadsheet",
         headers={
-            "Content-Disposition": 'attachment; filename="SIMULACAO_AJUSTES_NAO_CERTIFICAR.ods"',
+            "Content-Disposition": 'attachment; filename="SIMULACAO_AJUSTES_NAO_CERTIFICAR'
+                                   + ('_SEM_PRECISAO' if payload.ignore_precision else '') + '.ods"',
             "Cache-Control": "no-store",
-            "X-Sigef-Validation": "SIMULACAO_PLANO_AJUSTES",
+            "X-Sigef-Validation": "SIMULACAO_PLANO_AJUSTES" + ("_SEM_PRECISAO" if payload.ignore_precision else ""),
             "X-Local-Blockers": "0",
             "X-New-Vertices": quote(new_codes[:600]),
+            "X-Precision-Ignored": quote(" ".join(ignored)[:900]),
             "X-Sigef-Unverified": quote(check["sigef_unverified"] or ""),
-            "Access-Control-Expose-Headers": "X-Local-Blockers, X-New-Vertices, X-Sigef-Unverified",
+            "Access-Control-Expose-Headers": "X-Local-Blockers, X-New-Vertices, X-Precision-Ignored, X-Sigef-Unverified",
         },
     )
 

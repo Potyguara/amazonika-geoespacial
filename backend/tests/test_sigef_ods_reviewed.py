@@ -191,3 +191,23 @@ class SigefValidatorCompatibilityTests(unittest.TestCase):
         self.assertEqual(texts[:3], ["Macapá-AP", "Macapá-AP", "Santana-AP"])
         self.assertEqual(texts[3], "")
         self.assertIsNone(cells[3].get(office + "value-type"))
+
+
+class SimulatedPrecisionTests(unittest.TestCase):
+    def test_ignore_precision_only_skips_sigma_limit(self):
+        if not _template_path().is_file():
+            self.skipTest("Modelo SIGEF não está disponível.")
+        case = payload()
+        case["parcels"][0]["vertices"][1].update(sigma_lat_m=0.483, sigma_lon_m=0.205)
+        with self.assertRaises(ValueError) as raised:
+            build_reviewed_sigef_ods(case)
+        self.assertIn("acima do padrão", str(raised.exception))
+        ignored = []
+        blob = build_reviewed_sigef_ods(case, ignore_precision=True, ignored=ignored)
+        self.assertTrue(blob)
+        self.assertEqual(len(ignored), 1)
+        self.assertIn("TEST-M-0002", ignored[0])
+        # Outras pendências continuam travando.
+        case["parcels"][0]["vertices"][2]["confrontant"] = ""
+        with self.assertRaises(ValueError):
+            build_reviewed_sigef_ods(case, ignore_precision=True)
