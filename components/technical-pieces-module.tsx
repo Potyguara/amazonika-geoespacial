@@ -1,6 +1,4 @@
 "use client";
-import {CartographicCatalog} from "@/components/cartographic-catalog";
-
 import { useCallback, useEffect, useState } from "react";
 import { getApiUrl } from "@/lib/api";
 
@@ -25,6 +23,7 @@ export type TechnicalPieceSnapshot = {
   generated_pdf_id?: string | null;
   situation?: Record<string, unknown> | null;
   topcon?: Record<string, unknown> | null;
+  project_name?: string;
 };
 
 type Props = {
@@ -90,6 +89,27 @@ export function TechnicalPiecesModule({ onOpen, revision = 0, onImportTopcon }: 
     }
   };
 
+  const [renaming, setRenaming] = useState<{ id: string; title: string } | null>(null);
+  const [renameBusy, setRenameBusy] = useState(false);
+  const saveRename = async () => {
+    if (!renaming) return;
+    const title = renaming.title.replace(/\s+/g, " ").trim();
+    if (!title) { setError("Informe um nome para o projeto."); return; }
+    setRenameBusy(true); setError("");
+    try {
+      const response = await fetch(`${getApiUrl()}/technical-pieces/${renaming.id}/title`, {
+        method: "PATCH", credentials: "include",
+        headers: { "Content-Type": "application/json" }, body: JSON.stringify({ title }),
+      });
+      if (!response.ok) throw new Error("Não foi possível renomear o projeto.");
+      const saved = await response.json();
+      setItems((old) => old.map((p) => p.id === saved.id ? { ...p, title: saved.title, updated_at: saved.updated_at } : p));
+      setRenaming(null);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Erro ao renomear.");
+    } finally { setRenameBusy(false); }
+  };
+
   const remove = async (id: string) => {
     if (!window.confirm("Excluir definitivamente este rascunho?")) return;
     setError("");
@@ -115,17 +135,27 @@ export function TechnicalPiecesModule({ onOpen, revision = 0, onImportTopcon }: 
         <button className="pecas-secondary" type="button" onClick={() => void load()}>Atualizar lista</button>
       </div>
     </header>
-    <details className="pecas-card"><summary>Gerenciar bases cartográficas</summary><CartographicCatalog/></details>
     {loading && <p>Carregando peças salvas…</p>}
     {error && <p className="pecas-warning" role="alert">{error}</p>}
     {!loading && !items.length && <p>Nenhuma peça salva. Inicie uma planta pelo mapa e clique em Salvar peça.</p>}
     <div className="pecas-saved-rows">
       {items.map((piece) => (
         <article className="pecas-saved-row" key={piece.id}>
-          <div><strong>{piece.title}</strong>
+          <div>{renaming?.id === piece.id
+            ? <form style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}
+                onSubmit={(e) => { e.preventDefault(); void saveRename(); }}>
+                <input aria-label="Novo nome do projeto" autoFocus maxLength={180} value={renaming.title}
+                  style={{ minWidth: 260, padding: "8px 10px", border: "2px solid #1d6b4f", borderRadius: 8, fontWeight: 700 }}
+                  onChange={(e) => setRenaming({ id: piece.id, title: e.target.value })}
+                  onKeyDown={(e) => { if (e.key === "Escape") setRenaming(null); }} />
+                <button type="submit" className="pecas-primary" disabled={renameBusy}>{renameBusy ? "Salvando…" : "Salvar nome"}</button>
+                <button type="button" className="pecas-secondary" onClick={() => setRenaming(null)}>Cancelar</button>
+              </form>
+            : <strong>{piece.title}</strong>}
             <small>Rascunho · Atualizado em {piece.updated_at ? new Date(piece.updated_at).toLocaleString("pt-BR") : "—"}</small>
           </div>
           <button className="pecas-primary" onClick={() => void open(piece.id)}>Abrir e editar</button>
+          <button className="pecas-secondary" onClick={() => setRenaming({ id: piece.id, title: piece.title })}>✎ Renomear</button>
           <button className="pecas-secondary" onClick={() => void downloadPdf(piece.id)}>Baixar último PDF</button>
           <button className="pecas-secondary" onClick={() => void remove(piece.id)}>Excluir</button>
         </article>

@@ -20,7 +20,7 @@ from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.platypus import Paragraph
 
-from app.services.plant_memorial_v2 import _dms, _br_number, _azimuth_minutes
+from app.services.plant_memorial_v2 import _dms, _br_number, _azimuth_minutes, hn_interpolated
 from app.services.plant_detail_elements import (
     confrontations_card, reference_card, signature_card, scale_card,
     compass_rose, grouped_label_positions, header_technical,
@@ -224,7 +224,7 @@ def _rows(parcels, transformer):
                 f"{east:.3f}", f"{north:.3f}",
                 _br_number(p.altitudes[i], 2) if i < len(p.altitudes) and p.altitudes[i] is not None else "—",
                 (( _br_number(p.normal_altitudes[i], 2) +
-                    ("~" if "-V-" in p.names[i].upper() else ""))
+                    ("~" if hn_interpolated(p, i) else ""))
                  if i < len(p.normal_altitudes) and p.normal_altitudes[i] is not None
                  else "—"),
                 _azimuth_minutes(segment["azimuth"]), _br_number(segment["distance"], 2),

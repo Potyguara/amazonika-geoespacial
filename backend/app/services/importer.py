@@ -177,9 +177,9 @@ def _persist_frames(db:Session, source:Source, version:SourceVersion, frames, ac
     seen_external_ids=set()
     for frame in frames:
         if frame.empty: continue
-        if frame.crs is None: raise ValueError("A camada não possui sistema de referência definido.")
+        if frame.crs is None: raise ValueError("A camada não possui sistema de referência definido. No Shapefile, inclua o arquivo .prj dentro do ZIP.")
         frame=frame.to_crs(4674)
-        name_fields=[column for column in ("nome","NOME","name","PROCESSO","DSProcesso","nome_uc","nome_proje","nom_pessoa","nm_imovel","denominacao","assentamento","parcela_codigo","codigo") if column in frame.columns]
+        name_fields=[column for column in ("nome","NOME","name","nome_gleba","NOME_GLEBA","nm_gleba","gleba","GLEBA","nome_imove","NOME_IMOVE","vertice","VERTICE","cod_vertice","codigo_vertice","PROCESSO","DSProcesso","nome_uc","nome_proje","nom_pessoa","nm_imovel","denominacao","assentamento","parcela_codigo","codigo") if column in frame.columns]
         id_fields=[column for column in ("id","ID","fid","FID","objectid","OBJECTID","PROCESSO","seq_tad","cd_sipra","codigo","parcela_codigo","gid") if column in frame.columns]
         for idx,row in frame.iterrows():
             if row.geometry is None or row.geometry.is_empty: continue
@@ -266,46 +266,109 @@ def import_geopackage(db:Session, source:Source, path:Path, reference_date:date|
             failed.status="FAILED"; failed.error_message=str(exc); db.commit()
         raise
 
-def import_vector_file(db:Session, source:Source, path:Path, reference_date:date|None, layer_name:str|None=None, original_filename:str|None=None)->SourceVersion:
+MAX_ZIP_UNCOMPRESSED_BYTES=2*1024**3
+MAX_ZIP_MEMBERS=5000
+ALLOWED_ASSUMED_CRS={"EPSG:4674","EPSG:4326","EPSG:4618","EPSG:31974","EPSG:31975","EPSG:31976",
+                     "EPSG:31977","EPSG:31978","EPSG:31979","EPSG:31980","EPSG:31981","EPSG:31982",
+                     "EPSG:31983","EPSG:31984","EPSG:31985","EPSG:29192","EPSG:29193"}
+ALLOWED_ENCODINGS={"UTF-8","ISO-8859-1","CP1252"}
+
+
+def _check_import_options(assume_crs:str|None,encoding:str|None)->tuple[str|None,str|None]:
+    crs=(assume_crs or "").strip().upper() or None
+    enc=(encoding or "").strip().upper() or None
+    if crs and crs not in ALLOWED_ASSUMED_CRS: raise ValueError(f"Sistema de referência não suportado: {crs}.")
+    if enc and enc not in ALLOWED_ENCODINGS: raise ValueError(f"Codificação não suportada: {enc}.")
+    return crs,enc
+
+
+def _apply_assumed_crs(frame,assume_crs:str|None):
+    """Sem .prj o usuário precisa escolher o sistema; nada é presumido."""
+    if frame.crs is None:
+        if not assume_crs:
+            raise ValueError("A camada não possui sistema de referência definido (falta o .prj no ZIP). "
+                             "Inclua o .prj ou escolha o sistema de referência na importação.")
+        frame=frame.set_crs(assume_crs)
+    return frame
+
+
+def dbf_looks_utf8(dbf:Path,sample_bytes:int=8*1024*1024)->bool:
+    """True quando os registros têm bytes não ASCII e todos formam UTF-8 válido."""
+    import codecs
+    with dbf.open("rb") as handle:
+        header=handle.read(32)
+        if len(header)<32: return False
+        header_size=int.from_bytes(header[8:10],"little")
+        handle.seek(header_size)
+        data=handle.read(sample_bytes)
+    if not any(byte>=0x80 for byte in data): return False
+    try:
+        codecs.getincrementaldecoder("utf-8")().decode(data,final=False)
+    except UnicodeDecodeError:
+        return False
+    return True
+
+
+def read_vector_zip(path:Path,layer_name:str|None=None,assume_crs:str|None=None,encoding:str|None=None):
+    """Lê um Shapefile compactado em ZIP, com limites de segurança, codificação e sistema de referência."""
+    assume_crs,encoding=_check_import_options(assume_crs,encoding)
+    with tempfile.TemporaryDirectory(prefix="amazonika_shapefile_") as temporary:
+        root=Path(temporary).resolve()
+        with zipfile.ZipFile(path) as archive:
+            members=archive.infolist()
+            if len(members)>MAX_ZIP_MEMBERS: raise ValueError("O ZIP contém arquivos demais.")
+            if sum(member.file_size for member in members)>MAX_ZIP_UNCOMPRESSED_BYTES:
+                raise ValueError("O ZIP descompactado ultrapassa 2 GB. Divida a base por município ou região.")
+            for member in members:
+                target=(root/member.filename).resolve()
+                if target!=root and root not in target.parents:
+                    raise ValueError("O ZIP contém um caminho de arquivo inválido.")
+            archive.extractall(root)
+        shapefiles=[
+            item for item in root.rglob("*")
+            if item.is_file() and item.suffix.lower()==".shp"
+            and "__MACOSX" not in item.parts and not item.name.startswith("._")
+        ]
+        if not shapefiles: raise ValueError("O ZIP não contém um Shapefile (.shp).")
+        if layer_name:
+            normalized=Path(layer_name).stem.lower()
+            matches=[item for item in shapefiles if item.stem.lower()==normalized]
+            if not matches: raise ValueError(f"A camada '{layer_name}' não foi encontrada no ZIP.")
+            shapefile=matches[0]
+        elif len(shapefiles)==1: shapefile=shapefiles[0]
+        else:
+            names=", ".join(sorted(item.stem for item in shapefiles))
+            raise ValueError(f"O ZIP contém várias camadas ({names}). Informe a camada interna desejada.")
+        siblings={item.suffix.lower() for item in shapefile.parent.iterdir() if item.is_file() and item.stem.lower()==shapefile.stem.lower()}
+        missing=[extension for extension in (".dbf",".shx") if extension not in siblings]
+        if missing: raise ValueError(f"Shapefile incompleto: faltando {', '.join(missing)}.")
+        # Com .cpg o GDAL usa a codificação declarada; a escolha do usuário prevalece.
+        # Sem .cpg o GDAL supõe ISO-8859-1, e DBF em UTF-8 vira "IgarapÃ©": detectamos.
+        if not encoding and ".cpg" not in siblings:
+            dbf=next(item for item in shapefile.parent.iterdir()
+                     if item.stem.lower()==shapefile.stem.lower() and item.suffix.lower()==".dbf")
+            if dbf_looks_utf8(dbf): encoding="UTF-8"
+        frame=gpd.read_file(shapefile,encoding=encoding) if encoding else gpd.read_file(shapefile)
+        return _apply_assumed_crs(frame,assume_crs)
+
+
+def import_vector_file(db:Session, source:Source, path:Path, reference_date:date|None, layer_name:str|None=None,
+                       original_filename:str|None=None, assume_crs:str|None=None, encoding:str|None=None)->SourceVersion:
     checksum=_file_checksum(path)
     version=_create_version(db,source,reference_date or date.today(),checksum,original_filename or path.name)
     try:
         suffix=path.suffix.lower()
         selected=layer_name
         if suffix==".zip":
-            with tempfile.TemporaryDirectory(prefix="amazonika_shapefile_") as temporary:
-                root=Path(temporary).resolve()
-                with zipfile.ZipFile(path) as archive:
-                    for member in archive.infolist():
-                        target=(root/member.filename).resolve()
-                        if target!=root and root not in target.parents:
-                            raise ValueError("O ZIP contém um caminho de arquivo inválido.")
-                    archive.extractall(root)
-                shapefiles=[
-                    item for item in root.rglob("*")
-                    if item.is_file() and item.suffix.lower()==".shp"
-                    and "__MACOSX" not in item.parts and not item.name.startswith("._")
-                ]
-                if not shapefiles: raise ValueError("O ZIP não contém um Shapefile (.shp).")
-                if selected:
-                    normalized=Path(selected).stem.lower()
-                    matches=[item for item in shapefiles if item.stem.lower()==normalized]
-                    if not matches: raise ValueError(f"A camada '{selected}' não foi encontrada no ZIP.")
-                    shapefile=matches[0]
-                elif len(shapefiles)==1: shapefile=shapefiles[0]
-                else:
-                    names=", ".join(sorted(item.stem for item in shapefiles))
-                    raise ValueError(f"O ZIP contém várias camadas ({names}). Informe a camada interna desejada.")
-                siblings={item.suffix.lower() for item in shapefile.parent.iterdir() if item.is_file() and item.stem.lower()==shapefile.stem.lower()}
-                missing=[extension for extension in (".dbf",".shx") if extension not in siblings]
-                if missing: raise ValueError(f"Shapefile incompleto: faltando {', '.join(missing)}.")
-                frame=gpd.read_file(shapefile)
-                return _persist_frame(db,source,version,frame)
+            frame=read_vector_zip(path,selected,assume_crs,encoding)
+            return _persist_frame(db,source,version,frame)
+        assume_crs,_=_check_import_options(assume_crs,None)
         if suffix==".gpkg":
             available=pyogrio.list_layers(path)
             if not len(available): raise ValueError("O arquivo não contém nenhuma camada vetorial.")
             selected=selected or str(available[0][0])
         frame=gpd.read_file(path,layer=selected) if selected else gpd.read_file(path)
+        frame=_apply_assumed_crs(frame,assume_crs)
         return _persist_frame(db,source,version,frame)
     except Exception as exc:
         db.rollback(); failed=db.get(SourceVersion,version.id)

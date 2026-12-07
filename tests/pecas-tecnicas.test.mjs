@@ -133,8 +133,9 @@ test("medição usa camada isolada e cálculos geodésicos sem alterar parcelas"
   const map = await read("components/geo-map.tsx");
   assert.match(map, /measureSourceRef = useRef\(new VectorSource\(\)\)/);
   assert.match(map, /source: measureSourceRef\.current/);
-  assert.match(map, /getLength\(geom, \{ projection:/);
-  assert.match(map, /getArea\(geom, \{ projection:/);
+  // Desde a medição profissional: Vincenty (distância/azimute) e área elipsoidal GRS80.
+  assert.match(map, /Problema inverso de Vincenty/);
+  assert.match(map, /function ellipsoidalArea\(/);
   assert.match(map, /<span>Distância<\/span>/);
   assert.match(map, /<span>Área<\/span>/);
   assert.match(map, /measureSourceRef\.current\.clear\(\)/);
@@ -151,4 +152,25 @@ test("Mapas Temáticos possui menu, templates e exportação PDF independente", 
   assert.match(module, /Baixar mapa temático PDF/);
   assert.match(module, /Visualizar prévia A3/);
   assert.match(module, /proposeDesign/);
+});
+
+test("V criado a partir de marco não herda HN oficial", async () => {
+  const source = await readFile(
+    new URL("../components/pecas-tecnicas-workspace.tsx", import.meta.url),
+    "utf8",
+  );
+  // Todo V montado copiando um marco precisa zerar a marca de HN oficial.
+  const copies = source.match(/\.\.\.(base, name|previous, name|initial,name:v\.name|initial),[^\n]*/g) ?? [];
+  assert.ok(copies.length >= 4);
+  for (const line of copies) assert.match(line, /derived_physical_official:\s*false/);
+  const map = await readFile(new URL("../components/geo-map.tsx", import.meta.url), "utf8");
+  assert.match(map, /derived_physical_official !== true/);
+});
+
+test("nenhum hook do workspace fica depois do retorno antecipado (tela branca ao abrir a peça)", async () => {
+  const ui = await read("components/pecas-tecnicas-workspace.tsx");
+  const start = ui.indexOf("export function PecasTecnicasWorkspace(");
+  const early = ui.indexOf("  if (!open) return null;", start);
+  assert.ok(start > 0 && early > start);
+  assert.doesNotMatch(ui.slice(early), /\buse(State|Effect|Ref|Memo|Callback|LayoutEffect)\(/);
 });

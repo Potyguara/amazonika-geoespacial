@@ -1,6 +1,7 @@
 """Rascunhos das peças técnicas, isolados pelo usuário autenticado."""
 from __future__ import annotations
 
+from typing import Literal
 from uuid import UUID
 from datetime import datetime, timezone
 from fastapi.responses import FileResponse
@@ -33,6 +34,7 @@ from app.services.vertical_datum import convert_altitudes
 from app.services.pa2_intersection import intersect_pa2
 from app.services.constructed_vertices import calculate_constructed_vertex
 from app.services.pa2_support_line import pa2_support_line
+from app.services.pa_offset_intersection import intersect_offset_lines, offset_polyline
 
 router = APIRouter(
     prefix="/technical-pieces", tags=["Peças técnicas"],
@@ -210,6 +212,81 @@ def calculate_constructed_vertex_route(
         raise HTTPException(422, str(exc)) from exc
 
 
+class OffsetLinesIntersectionInput(BaseModel):
+    method: str
+    lines: list[dict] = Field(min_length=2, max_length=2)
+    utm_zone: int | None = None
+    hemisphere: str | None = None
+    sirgas2000_confirmed: bool = False
+
+
+@router.post("/topcon/offset-lines-intersection")
+def calculate_offset_lines_intersection(
+    payload: OffsetLinesIntersectionInput,
+    user: User = Depends(get_current_user),
+):
+    """Vértice V por interseção de duas paralelas (PA1/PA2), sem clique.
+
+    Propaga sigma horizontal quando todos os desvios-padrão são informados;
+    nunca calcula h nem marca o vértice como pronto para o SIGEF.
+    """
+    try:
+        return intersect_offset_lines(
+            payload.lines,
+            method=payload.method,
+            utm_zone=payload.utm_zone,
+            hemisphere=payload.hemisphere,
+            sirgas2000_confirmed=payload.sirgas2000_confirmed,
+        )
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+class OffsetPolylineInput(BaseModel):
+    method: str
+    points: list[dict] = Field(min_length=2, max_length=200)
+    offset_m: float | None = None
+    side: str | None = None
+    offset_sigma_m: float | None = None
+    end_mode: str = "PERPENDICULAR"
+    offset_from: str | None = None
+    # Afastamento medido em cada ponto da cadeia (mesma ordem de points) e seus σ.
+    offsets_m: list[float | None] | None = Field(default=None, max_length=200)
+    offset_sigmas_m: list[float | None] | None = Field(default=None, max_length=200)
+    anchor_start: bool = False
+    anchor_end: bool = False
+    utm_zone: int | None = None
+    hemisphere: str | None = None
+    sirgas2000_confirmed: bool = False
+
+
+@router.post("/topcon/offset-polyline")
+def calculate_offset_polyline(
+    payload: OffsetPolylineInput,
+    user: User = Depends(get_current_user),
+):
+    """Vértices V de uma paralela a uma cadeia de pontos P (PA1/PA2)."""
+    try:
+        return offset_polyline(
+            payload.points,
+            method=payload.method,
+            offset_m=payload.offset_m,
+            side=payload.side,
+            offset_sigma_m=payload.offset_sigma_m,
+            end_mode=payload.end_mode,
+            offset_from=payload.offset_from,
+            offsets_m=payload.offsets_m,
+            offset_sigmas_m=payload.offset_sigmas_m,
+            anchor_start=payload.anchor_start,
+            anchor_end=payload.anchor_end,
+            utm_zone=payload.utm_zone,
+            hemisphere=payload.hemisphere,
+            sirgas2000_confirmed=payload.sirgas2000_confirmed,
+        )
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
 class SigefParcelReviewInput(BaseModel):
     identification: dict = Field(default_factory=dict)
     parcels: list[dict] = Field(default_factory=list, max_length=50)
@@ -224,6 +301,86 @@ def review_sigef_parcels_route(
     """Validação preliminar: nunca modifica vértices nem certifica parcelas."""
     try:
         return review_sigef_parcels(payload.model_dump())
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+class OverlapReviewInput(BaseModel):
+    parcels: list[dict] = Field(default_factory=list, min_length=1, max_length=50)
+    uf: str | None = Field(default=None, min_length=2, max_length=2)
+    near_m: float = Field(default=3.0, ge=0, le=50)
+    # Parcelas SIGEF que esta peça substitui (retificação/reenvio), informadas pelo RT.
+    replaced_parcel_ids: list[str] = Field(default_factory=list, max_length=20)
+    replaced_justification: str = Field(default="", max_length=1000)
+    # SUBSTITUICAO (retificação/reenvio desta parcela) ou CANCELAMENTO (pedido de cancelamento
+    # de parcela inserida irregularmente). Nos dois casos a sobreposição com elas não impede a ODS.
+    replaced_kind: Literal["SUBSTITUICAO", "CANCELAMENTO"] = "SUBSTITUICAO"
+    # Tipo por código quando há várias parcelas (uma cancelada, outra substituída).
+    replaced_kinds: dict[str, Literal["SUBSTITUICAO", "CANCELAMENTO"]] = Field(default_factory=dict, max_length=20)
+    # UNIAO: basta ficar dentro do conjunto das glebas; UNICA: inteira numa gleba só.
+    gleba_rule: Literal["UNIAO", "UNICA"] = "UNIAO"
+
+
+def _replacement_note(ids: list[str], justification: str, user, kind: str = "SUBSTITUICAO",
+                      kinds: dict[str, str] | None = None) -> dict | None:
+    """Parcela substituída exige justificativa; fica registrada com usuário e data."""
+    if not [i for i in ids if str(i).strip()]:
+        return None
+    text = " ".join(justification.split())
+    if len(text) < 15:
+        raise HTTPException(422, "Informe a justificativa do pedido de cancelamento da parcela SIGEF."
+                            if kind == "CANCELAMENTO" else
+                            "Informe a justificativa da parcela SIGEF substituída (retificação ou reenvio).")
+    from datetime import datetime, timezone
+    codes = [str(i).strip() for i in ids if str(i).strip()]
+    per_code = {c: (kinds or {}).get(c, kind) for c in codes}
+    if per_code and all(v == "CANCELAMENTO" for v in per_code.values()):
+        kind = "CANCELAMENTO"
+    return {"kind": kind, "kinds": per_code, "codes": codes, "justification": text,
+            "informed_by": getattr(user, "full_name", None) or getattr(user, "email", None),
+            "informed_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+
+
+@router.post("/sigef/overlap-review")
+def overlap_review_route(
+    payload: OverlapReviewInput,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Sobreposição avançada: bloqueios da ODS final e avisos (gleba, SPU, áreas protegidas)."""
+    from app.services.overlap_review import load_layers, review_overlaps
+    note = _replacement_note(payload.replaced_parcel_ids, payload.replaced_justification, user, payload.replaced_kind,
+                                payload.replaced_kinds)
+    try:
+        layers = load_layers(db, payload.parcels, uf=payload.uf, near_m=payload.near_m)
+        # Severidades são regra do sistema (decisão do RT em 01/12/2026), não parâmetro da requisição.
+        return review_overlaps(payload.parcels, layers, near_m=payload.near_m,
+                               replaced_parcel_ids=payload.replaced_parcel_ids, replacement_note=note,
+                               gleba_rule=payload.gleba_rule)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+class OverlapCorrectionInput(BaseModel):
+    vertices: list[dict] = Field(min_length=3, max_length=2000)
+    other_geometry: dict
+    strategy: Literal["ADOTAR_VIZINHO", "PROPRIO", "MANUAL", "RECORTAR"] = "PROPRIO"
+    margin_m: float = Field(default=0.0, ge=0, le=5)
+    other_certified: bool = False
+    manual: dict[str, list[float]] = Field(default_factory=dict, max_length=200)
+
+
+@router.post("/sigef/overlap-correction")
+def overlap_correction_route(
+    payload: OverlapCorrectionInput,
+    user: User = Depends(get_current_user),
+):
+    """Proposta de novas coordenadas para eliminar sobreposição pequena (não altera a peça)."""
+    from app.services.overlap_correction import propose_correction
+    try:
+        return propose_correction(payload.vertices, payload.other_geometry, strategy=payload.strategy,
+                                  margin_m=payload.margin_m, other_certified=payload.other_certified,
+                                  manual=payload.manual)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
 
@@ -247,6 +404,17 @@ def convert_topcon_vertical(
 
 class ReviewedSigefOdsInput(BaseModel):
     piece_id: UUID | None = None
+    uf: str | None = Field(default=None, min_length=2, max_length=2)
+    # Parcelas SIGEF que esta peça substitui (retificação/reenvio), informadas pelo RT.
+    replaced_parcel_ids: list[str] = Field(default_factory=list, max_length=20)
+    replaced_justification: str = Field(default="", max_length=1000)
+    # SUBSTITUICAO (retificação/reenvio desta parcela) ou CANCELAMENTO (pedido de cancelamento
+    # de parcela inserida irregularmente). Nos dois casos a sobreposição com elas não impede a ODS.
+    replaced_kind: Literal["SUBSTITUICAO", "CANCELAMENTO"] = "SUBSTITUICAO"
+    # Tipo por código quando há várias parcelas (uma cancelada, outra substituída).
+    replaced_kinds: dict[str, Literal["SUBSTITUICAO", "CANCELAMENTO"]] = Field(default_factory=dict, max_length=20)
+    # Justificativa do RT quando o SIGEF Brasil do INCRA não pôde ser consultado.
+    sigef_unverified_justification: str = Field(default="", max_length=1000)
     identification: dict = Field(default_factory=dict)
     parcels: list[dict] = Field(default_factory=list, max_length=50)
     neighbors: list[dict] = Field(default_factory=list, max_length=200)
@@ -357,12 +525,53 @@ def export_reviewed_sigef_ods(
                 and hashes == {k:v["sha256"] for k,v in attached.items() if k in ("pb1_dtm","pb1_color")}
                 and all(exists_matching(user.id,piece.id,attached[k]) for k in hashes)):
             parcels_pb1 = [p for p in payload.parcels if any(v.get("sigef_method")=="PB1" for v in p.get("vertices",[]))]
-            if len(parcels_pb1)==1 and same_perimeter(decision.get("vertices"),parcels_pb1[0]["vertices"]):
+            from app.services.ps1_persistence import same_perimeter_cyclic
+            if len(parcels_pb1)==1 and same_perimeter_cyclic(decision.get("vertices"),parcels_pb1[0]["vertices"]):
                 approved_pb1 = decision.get("generated") or []
+    # Sobreposição avançada: o que BLOQUEIA impede a ODS final (gleba, SPU e
+    # demais avisos não impedem). Base indisponível fica "não verificada".
+    from app.services.overlap_review import final_ods_check
+    replacement = _replacement_note(payload.replaced_parcel_ids, payload.replaced_justification, user, payload.replaced_kind,
+                                payload.replaced_kinds)
+    check = final_ods_check(db, payload.parcels, uf=payload.uf,
+                            replaced_parcel_ids=payload.replaced_parcel_ids)
+    blockers = check["blockers"]
+    if blockers:
+        raise HTTPException(422, "ODS final bloqueada pela análise de sobreposição: " + " ".join(blockers[:5])
+                            + (f" (+{len(blockers) - 5} outro(s))" if len(blockers) > 5 else ""))
+    unverified_note = None
+    if check["sigef_unverified"]:
+        # INCRA fora do ar: a ODS sai só com a justificativa do RT, registrada.
+        text = " ".join(payload.sigef_unverified_justification.split())
+        if len(text) < 15:
+            raise HTTPException(422, "O SIGEF Brasil do INCRA não pôde ser consultado ("
+                                + check["sigef_unverified"] + "). Para gerar a ODS final, informe a "
+                                "justificativa do RT (ex.: conferido manualmente no SIGEF em dd/mm).")
+        from datetime import datetime, timezone
+        unverified_note = {"reason": check["sigef_unverified"], "justification": text,
+                           "informed_by": getattr(user, "full_name", None) or getattr(user, "email", None),
+                           "informed_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
     try:
         data = build_reviewed_sigef_ods(payload.model_dump(), approved_ps1_vertices=approved, approved_pb1_vertices=approved_pb1)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
+    owned = (_owned(payload.piece_id, db, user)
+             if payload.piece_id is not None and (replacement or unverified_note) else None)
+    entity = {"entity_type": "technical_piece" if payload.piece_id else None,
+              "entity_id": str(payload.piece_id) if payload.piece_id else None}
+    if replacement:
+        # Registro permanente, só com a ODS montada: auditoria e snapshot da peça
+        # (preservado nos salvamentos por _validated_snapshot).
+        write_audit(db, action=("SIGEF_PARCELA_CANCELAMENTO" if replacement.get("kind") == "CANCELAMENTO"
+                                else "SIGEF_PARCELA_SUBSTITUIDA"), user_id=user.id, details=replacement, **entity)
+        if owned is not None:
+            owned.snapshot = {**(owned.snapshot or {}), "sigef_replacement": replacement}
+    if unverified_note:
+        write_audit(db, action="SIGEF_NAO_VERIFICADO", user_id=user.id, details=unverified_note, **entity)
+        if owned is not None:
+            owned.snapshot = {**(owned.snapshot or {}), "sigef_unverified": unverified_note}
+    if replacement or unverified_note:
+        db.commit()
     return Response(
         content=data,
         media_type="application/vnd.oasis.opendocument.spreadsheet",
@@ -370,6 +579,212 @@ def export_reviewed_sigef_ods(
             "Content-Disposition": 'attachment; filename="SIGEF_PREVALIDACAO_AMAZONIKA.ods"',
             "Cache-Control": "no-store",
             "X-Sigef-Validation": "PREVALIDACAO_LOCAL",
+        },
+    )
+
+
+class SimulatedCorrectionInput(BaseModel):
+    parcel_number: str = Field(min_length=1, max_length=20)
+    other_geometry: dict
+    strategy: Literal["ADOTAR_VIZINHO", "PROPRIO", "MANUAL"] = "PROPRIO"
+    margin_m: float = Field(default=0.0, ge=0, le=5)
+    other_certified: bool = False
+    other_label: str = Field(default="", max_length=300)
+    manual: dict[str, list[float]] = Field(default_factory=dict, max_length=200)
+    # Código do vértice vizinho adotado (o SIGEF exige o mesmo código para a mesma coordenada).
+    adopted_codes: dict[str, str] = Field(default_factory=dict, max_length=200)
+
+
+class AdjustmentPlanInput(BaseModel):
+    # Plano de ajustes da peça inteira (todas as sobreposições e a parte fora da gleba).
+    moves: dict[str, list[float]] = Field(default_factory=dict, max_length=1000)
+    inserts: dict[str, list[list[float]]] = Field(default_factory=dict, max_length=500)
+    removed: list[str] = Field(default_factory=list, max_length=500)
+    adopted_codes: dict[str, str] = Field(default_factory=dict, max_length=500)
+
+
+class SimulatedSigefOdsInput(ReviewedSigefOdsInput):
+    correction: SimulatedCorrectionInput | None = None
+    plan: AdjustmentPlanInput | None = None
+    gleba_rule: Literal["UNIAO", "UNICA"] = "UNIAO"
+    # Só simulação: σP acima do padrão (NTGIR 4.4) não impede; fica registrado na auditoria.
+    ignore_precision: bool = False
+
+
+class AdjustmentPlanCheckInput(BaseModel):
+    parcels: list[dict] = Field(default_factory=list, min_length=1, max_length=50)
+    uf: str | None = Field(default=None, min_length=2, max_length=2)
+    replaced_parcel_ids: list[str] = Field(default_factory=list, max_length=20)
+    gleba_rule: Literal["UNIAO", "UNICA"] = "UNIAO"
+    plan: AdjustmentPlanInput
+
+
+@router.post("/sigef/adjustment-plan/check")
+def check_adjustment_plan(
+    payload: AdjustmentPlanCheckInput,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Refaz a análise de sobreposição com TODOS os ajustes do plano aplicados (não altera a peça)."""
+    from app.services.adjustment_plan import apply_plan
+    from app.services.overlap_review import load_layers, needs_adjustment, parcels_with_geometry, review_overlaps
+    try:
+        corrected, summary = apply_plan(payload.parcels, payload.plan.model_dump())
+        prepared = parcels_with_geometry(corrected)
+        layers = load_layers(db, prepared, uf=payload.uf)
+        result = review_overlaps(prepared, layers, replaced_parcel_ids=payload.replaced_parcel_ids,
+                                 gleba_rule=payload.gleba_rule)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    pending = [item for item in result["items"] if needs_adjustment(item)]
+    return {"status": result["status"], "items": result["items"], "pending": pending,
+            "ready": not pending, "summary": summary,
+            "parcels": [{"number": p.get("number"),
+                         "vertices": [{"code": v.get("sigef_vertex_code"), "longitude": v["longitude"],
+                                       "latitude": v["latitude"], "new": bool(v.get("adjustment_new"))}
+                                      for v in p.get("vertices") or []]} for p in corrected]}
+
+
+def apply_overlap_correction(parcels: list[dict], correction: dict) -> tuple[list[dict], dict]:
+    """Recalcula a correção no servidor e devolve as parcelas com as coordenadas propostas."""
+    from app.services.overlap_correction import propose_correction
+    target = [p for p in parcels if str(p.get("number")) == str(correction["parcel_number"])]
+    if len(target) != 1:
+        raise ValueError("Parcela da correção não encontrada.")
+    result = propose_correction(target[0].get("vertices") or [], correction["other_geometry"],
+                                strategy=correction.get("strategy", "PROPRIO"),
+                                margin_m=float(correction.get("margin_m") or 0),
+                                other_certified=bool(correction.get("other_certified")),
+                                manual=correction.get("manual") or None)
+    if not result["vertices"]:
+        raise ValueError("Nenhum vértice a deslocar: a simulação seria igual à ODS atual.")
+    if not result["valid"]:
+        raise ValueError("A geometria corrigida ficou inválida (cruzamento); revise antes de simular.")
+    moved = {m["vertex"]: m for m in result["vertices"]}
+    import re as _re
+    codes = {}
+    for own, code in (correction.get("adopted_codes") or {}).items():
+        code = str(code or "").strip().upper()
+        if not code or own not in moved or moved[own]["rule"] != "ADOTAR_VIZINHO":
+            continue
+        if not _re.fullmatch(r"[A-Z0-9]{3,6}-[MPV]-[A-Z0-9]{4,5}", code):
+            raise ValueError(f"Código do vértice vizinho inválido: {code}.")
+        codes[own] = code
+    out = []
+    for parcel in parcels:
+        if parcel is not target[0]:
+            out.append(parcel)
+            continue
+        vertices = []
+        for v in parcel.get("vertices") or []:
+            m = moved.get(str(v.get("sigef_vertex_code") or v.get("name") or ""))
+            own = str(v.get("sigef_vertex_code") or v.get("name") or "")
+            if m:
+                v = {**v, "longitude": m["proposed"]["longitude"], "latitude": m["proposed"]["latitude"]}
+                if own in codes:
+                    v["sigef_vertex_code"] = codes[own]
+                    m["adopted_code"] = codes[own]
+            vertices.append(v)
+        # Sem a geometria antiga: a análise refaz o polígono a partir dos vértices corrigidos.
+        out.append({**{k: x for k, x in parcel.items() if k != "geometry"}, "vertices": vertices})
+    return out, result
+
+
+@router.post("/sigef/simulated-ods")
+def export_simulated_sigef_ods(
+    payload: SimulatedSigefOdsInput,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """ODS simulada com os vértices deslocados pelo "Corrigir sobreposição".
+
+    Serve para o credenciado validar no SIGEF se a sobreposição deixa de existir.
+    Não é a ODS da peça: os marcos precisam ser relocados e medidos de novo em campo.
+    """
+    from urllib.parse import quote
+    from app.services.overlap_review import final_ods_check
+    body = payload.model_dump()
+    if payload.plan:
+        return _simulated_ods_from_plan(payload, body, db, user)
+    if payload.correction is None:
+        raise HTTPException(422, "Informe o plano de ajustes.")
+    try:
+        corrected, result = apply_overlap_correction(body["parcels"], body["correction"])
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    body["parcels"] = corrected
+    check = final_ods_check(db, corrected, uf=payload.uf, replaced_parcel_ids=payload.replaced_parcel_ids)
+    try:
+        data = build_reviewed_sigef_ods(body)
+    except ValueError as exc:
+        raise HTTPException(422, "Simulação: " + str(exc)) from exc
+    details = {"parcel_number": payload.correction.parcel_number, "other": payload.correction.other_label,
+               "strategy": result["strategy"], "margin_m": result["margin_m"],
+               "overlap_before_m2": result["overlap_before_m2"], "overlap_after_m2": result["overlap_after_m2"],
+               "local_blockers": len(check["blockers"]),
+               "vertices": [{"vertex": m["vertex"], "displacement_m": m["displacement_m"], "azimuth_deg": m["azimuth_deg"],
+                             "rule": m["rule"], "proposed": m["proposed"], "adopted_code": m.get("adopted_code")}
+                            for m in result["vertices"]]}
+    write_audit(db, action="SIGEF_ODS_SIMULADA", user_id=user.id, details=details,
+                entity_type="technical_piece" if payload.piece_id else None,
+                entity_id=str(payload.piece_id) if payload.piece_id else None)
+    db.commit()
+    blockers = check["blockers"]
+    return Response(
+        content=data,
+        media_type="application/vnd.oasis.opendocument.spreadsheet",
+        headers={
+            "Content-Disposition": 'attachment; filename="SIMULACAO_CORRECAO_SOBREPOSICAO_NAO_CERTIFICAR.ods"',
+            "Cache-Control": "no-store",
+            "X-Sigef-Validation": "SIMULACAO_CORRECAO",
+            "X-Overlap-After-M2": "" if result["overlap_after_m2"] is None else str(result["overlap_after_m2"]),
+            "X-Local-Blockers": str(len(blockers)),
+            "X-Local-Blockers-Detail": quote(" ".join(blockers[:3])[:600]),
+            "X-Sigef-Unverified": quote(check["sigef_unverified"] or ""),
+            "Access-Control-Expose-Headers": "X-Overlap-After-M2, X-Local-Blockers, X-Local-Blockers-Detail, X-Sigef-Unverified",
+        },
+    )
+
+
+def _simulated_ods_from_plan(payload, body: dict, db: Session, user: User) -> Response:
+    """ODS simulada só depois de todos os ajustes: sem bloqueio e sem parte fora da gleba."""
+    from urllib.parse import quote
+    from app.services.adjustment_plan import apply_plan
+    from app.services.overlap_review import final_ods_check
+    try:
+        corrected, summary = apply_plan(body["parcels"], body["plan"])
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    check = final_ods_check(db, corrected, uf=payload.uf, replaced_parcel_ids=payload.replaced_parcel_ids,
+                            gleba_rule=payload.gleba_rule)
+    if check["pending"]:
+        raise HTTPException(422, "Ainda há ajustes a fazer com as coordenadas do plano: " + " ".join(check["pending"][:4]))
+    body["parcels"] = corrected
+    try:
+        ignored: list[str] = []
+        data = build_reviewed_sigef_ods(body, ignore_precision=payload.ignore_precision, ignored=ignored)
+    except ValueError as exc:
+        raise HTTPException(422, "Simulação: " + str(exc)) from exc
+    write_audit(db, action="SIGEF_ODS_SIMULADA", user_id=user.id,
+                details={"plan": True, **summary, "gleba_rule": payload.gleba_rule, "local_blockers": 0,
+                         "ignore_precision": payload.ignore_precision, "precision_ignored": ignored[:50]},
+                entity_type="technical_piece" if payload.piece_id else None,
+                entity_id=str(payload.piece_id) if payload.piece_id else None)
+    db.commit()
+    new_codes = ", ".join(n["vertex"] for n in summary["inserted"])
+    return Response(
+        content=data,
+        media_type="application/vnd.oasis.opendocument.spreadsheet",
+        headers={
+            "Content-Disposition": 'attachment; filename="SIMULACAO_AJUSTES_NAO_CERTIFICAR'
+                                   + ('_SEM_PRECISAO' if payload.ignore_precision else '') + '.ods"',
+            "Cache-Control": "no-store",
+            "X-Sigef-Validation": "SIMULACAO_PLANO_AJUSTES" + ("_SEM_PRECISAO" if payload.ignore_precision else ""),
+            "X-Local-Blockers": "0",
+            "X-New-Vertices": quote(new_codes[:600]),
+            "X-Precision-Ignored": quote(" ".join(ignored)[:900]),
+            "X-Sigef-Unverified": quote(check["sigef_unverified"] or ""),
+            "Access-Control-Expose-Headers": "X-Local-Blockers, X-New-Vertices, X-Precision-Ignored, X-Sigef-Unverified",
         },
     )
 
@@ -410,6 +825,11 @@ def _validated_snapshot(
     snapshot = dict(incoming)
     # PS1: somente anexos e aprovação produzidos pelo servidor são confiáveis.
     prior = (piece.snapshot or {}) if piece else {}
+    # Registro de parcela substituída é do servidor: o cliente não grava nem apaga.
+    for key in ("sigef_replacement", "sigef_unverified"):
+        snapshot.pop(key, None)
+        if prior.get(key):
+            snapshot[key] = prior[key]
     previous_ps1 = prior.get("ps1") or {}
     snapshot["ps1"] = {"assets": previous_ps1.get("assets", {})}
     if ((snapshot.get("topcon") or {}).get("boundary") ==
@@ -616,6 +1036,27 @@ def update_piece(
     db.commit()
     db.refresh(piece)
     return {**_view(piece), "snapshot": piece.snapshot}
+
+
+class PieceRenameInput(BaseModel):
+    title: str = Field(min_length=1, max_length=180)
+
+
+@router.patch("/{piece_id}/title")
+def rename_piece(
+    piece_id: UUID, payload: PieceRenameInput,
+    db: Session = Depends(get_db), user: User = Depends(get_current_user),
+):
+    """Renomeia só o projeto. Não toca no título impresso na planta/memorial."""
+    title = " ".join(payload.title.split())
+    if not title:
+        raise HTTPException(422, "Informe um nome para o projeto.")
+    piece = _owned(piece_id, db, user)
+    piece.title = title
+    piece.snapshot = {**(piece.snapshot or {}), "project_name": title}
+    db.commit()
+    db.refresh(piece)
+    return _view(piece)
 
 
 @router.delete("/{piece_id}", status_code=204)
@@ -943,9 +1384,13 @@ def pb1_process_partial(piece_id: UUID, payload: PB1PartialInput,
     color, dtm = assets.get("pb1_color"), assets.get("pb1_dtm")
     if not dtm or not points or len(points)>500 or not exists_matching(user.id, piece.id, dtm):
         raise HTTPException(422, "É necessário MDT numérico válido e de 1 a 500 vértices salvos.")
-    source = top.get("pb1_source") or {}
-    params = partial_parameters(source, payload.model_dump())
-    factors = {}
+    from app.services.pb1_bridge import bridge_inputs
+    source, merged_inputs, derived_factors = bridge_inputs(
+        top.get("pb1_source") or {}, payload.model_dump(),
+        pb.get("technical_preview") or {}, points, color, dtm
+    )
+    params = partial_parameters(source, merged_inputs)
+    factors = dict(derived_factors)
     record = pb.get("ibge_factors") or {}
     if record.get("raw"):
         try:
@@ -955,6 +1400,8 @@ def pb1_process_partial(piece_id: UUID, payload: PB1PartialInput,
                 factors = {}
         except ValueError:
             factors = {}
+    if not factors and derived_factors:
+        factors = derived_factors
     path = stored_file_path(user.id,piece.id,"pb1_dtm",dtm["sha256"]) if dtm else None
     bands = ((dtm or {}).get("metadata") or {}).get("bands") or [{}]
     local_model=None
@@ -991,6 +1438,10 @@ def pb1_process_partial(piece_id: UUID, payload: PB1PartialInput,
     pb.pop("approval", None)
     pb["review_status"] = "PRELIMINARY"
     pb["partial_preview"]=result
+    if source != (top.get("pb1_source") or {}):
+        top = dict(top)
+        top["pb1_source"] = source
+        snapshot["topcon"] = top
     snapshot["pb1"]=pb
     piece.snapshot=snapshot
     db.commit()
@@ -1061,6 +1512,21 @@ def pb1_report_pdf(piece_id: UUID, db: Session = Depends(get_db), user: User = D
         raise HTTPException(422, str(exc)) from exc
     return Response(content=data, media_type="application/pdf", headers={
         "Content-Disposition": 'attachment; filename="RELATORIO_TECNICO_PB1.pdf"',
+        "Cache-Control": "private, no-store",
+    })
+
+
+@router.get("/{piece_id}/pa/report.pdf")
+def pa_report_pdf(piece_id: UUID, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    """Memória de cálculo dos V por paralela (PA1), refeita a partir da peça salva."""
+    from app.services.pa_report import build_pa_report
+    piece = _owned(piece_id, db, user)
+    try:
+        data = build_pa_report(piece.title, str(piece.id), piece.snapshot or {})
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    return Response(content=data, media_type="application/pdf", headers={
+        "Content-Disposition": 'attachment; filename="RELATORIO_CALCULO_PA1.pdf"',
         "Cache-Control": "private, no-store",
     })
 

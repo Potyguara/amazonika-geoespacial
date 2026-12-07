@@ -14,6 +14,8 @@ from test_sigef_ods_reviewed import payload, vertex
 class PB1RouteTests(TestCase):
     def setUp(self):
         self.case = payload()
+        # Mock sem a fonte SIGEF Brasil: a ODS final exige a justificativa do RT.
+        self.case["sigef_unverified_justification"] = "Conferido manualmente no SIGEF."
         self.m = deepcopy(self.case["parcels"][0]["vertices"])
         self.v = vertex("TEST-V-0001", -51.395, .395)
         self.v.update(sigef_method="PB1", boundary_type="LN1",

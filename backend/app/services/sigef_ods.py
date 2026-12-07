@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from app.services.sigef_document import format_sigef_document
+import re
+
 from copy import deepcopy
 from io import BytesIO
 from pathlib import Path
@@ -68,6 +71,31 @@ ET.register_namespace(
 )
 
 
+def serialize_ods_content(root, original: bytes) -> bytes:
+    """Serializa content.xml mantendo os prefixos e TODAS as declarações do modelo.
+
+    O ElementTree só declara os namespaces usados em tags/atributos e inventa
+    prefixos (ns7, ns10...). O modelo SIGEF usa prefixos dentro de VALORES
+    (ex.: form:control-implementation="ooo:com.sun.star.form.component.Form");
+    sem a declaração xmlns:ooo o LibreOffice descarta os formulários das abas e
+    as macros do validador falham em DrawPage.Forms.getByIndex(0).
+    """
+    import io as _io
+    for _event, (prefix, uri) in ET.iterparse(_io.BytesIO(original), events=("start-ns",)):
+        if prefix and not re.match(r"ns\d+$", prefix):
+            try:
+                ET.register_namespace(prefix, uri)
+            except ValueError:
+                pass
+    data = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+    text = original.decode("utf-8")
+    start = re.search(r"<office:document-content\b[^>]*>", text)
+    new_start = re.search(rb"<office:document-content\b[^>]*>", data)
+    if start and new_start:
+        data = data[:new_start.start()] + start.group(0).encode("utf-8") + data[new_start.end():]
+    return data
+
+
 def _template_path() -> Path:
     return (
         Path(__file__).resolve().parents[1]
@@ -127,10 +155,37 @@ def _set_string(cell: ET.Element, value: str) -> None:
     cell.attrib.pop(f"{OFFICE}value", None)
     cell.attrib.pop(f"{OFFICE}date-value", None)
     cell.attrib.pop(f"{OFFICE}boolean-value", None)
+    cell.attrib.pop(f"{OFFICE}string-value", None)
+    if value == "":
+        # Célula vazia de verdade: sem tipo. Texto vazio tipado faz o SIGEF
+        # entender campo informado (ex.: matrícula) e cobrar os demais.
+        cell.attrib.pop(f"{OFFICE}value-type", None)
+        cell.attrib.pop(f"{{urn:oasis:names:tc:opendocument:xmlns:of:1.2}}value-type", None)
+        cell.attrib.pop("{urn:org:documentfoundation:names:experimental:calc:xmlns:calcext:1.0}value-type", None)
+        return
     cell.set(f"{OFFICE}value-type", "string")
 
     paragraph = ET.SubElement(cell, f"{TEXT}p")
     paragraph.text = value
+
+
+def compact_row(row: ET.Element) -> None:
+    """Reagrupa células vazias idênticas e consecutivas (number-columns-repeated), como no modelo."""
+    rep = f"{TABLE}number-columns-repeated"
+    cells = list(row)
+    out: list[ET.Element] = []
+    for cell in cells:
+        prev = out[-1] if out else None
+        if (prev is not None and cell.tag == prev.tag and len(cell) == 0 and len(prev) == 0
+                and not (cell.text or "").strip() and not (prev.text or "").strip()
+                and {k: v for k, v in cell.attrib.items() if k != rep} == {k: v for k, v in prev.attrib.items() if k != rep}):
+            prev.set(rep, str(int(prev.get(rep, "1")) + int(cell.get(rep, "1"))))
+            continue
+        out.append(cell)
+    for cell in cells:
+        row.remove(cell)
+    for cell in out:
+        row.append(cell)
 
 
 def _set_number(cell: ET.Element, value: float) -> None:
@@ -171,6 +226,7 @@ def _set_identification_value(
         )
 
     _set_string(cells[column_number - 1], value)
+    compact_row(row)
 
 
 def _extract_polygon(
@@ -458,7 +514,7 @@ def build_sigef_simulation_ods(
             identification,
             7,
             2,
-            holder_document,
+            format_sigef_document(holder_document),
         )
         _set_identification_value(
             identification,
@@ -541,11 +597,7 @@ def build_sigef_simulation_ods(
             polygon,
         )
 
-        new_content = ET.tostring(
-            root,
-            encoding="utf-8",
-            xml_declaration=True,
-        )
+        new_content = serialize_ods_content(root, content_xml)
 
         output = BytesIO()
 

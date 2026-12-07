@@ -1,6 +1,6 @@
 from io import BytesIO
 from pathlib import Path
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from xml.sax.saxutils import escape
 import subprocess
 import tempfile
@@ -25,26 +25,42 @@ def build_pb1_report(title, piece_id, snapshot, paths):
     calculated = {p["vertex_id"]:p for p in preview.get("points",[]) if p.get("vertex_id")}
     if preview.get("color_sha256") != (assets.get("pb1_color") or {}).get("sha256") or preview.get("dtm_sha256") != (assets.get("pb1_dtm") or {}).get("sha256"):
         calculated = {}
-    styles = getSampleStyleSheet()
-    styles["Normal"].fontSize=9
-    styles["Normal"].leading=13
-    story=[]
+    from app.services import technical_report_style as ts
+    import re
+    emitted = datetime.now(timezone.utc).astimezone(timezone(timedelta(hours=-3)))
+    data = snapshot.get("data") or {}
+    rt = snapshot.get("professional") or {}
+    name_ = str(data.get("title") or title or "Imóvel")
+    doc = ts.TechnicalReport(
+        doc_type="Relatório técnico preliminar",
+        title="Determinação de vértices PB1",
+        subtitle=name_,
+        running_title=f"Relatório técnico PB1 · {name_}",
+        reference=f"PB1-{emitted:%Y}-{str(piece_id).replace('-', '')[:8].upper()}",
+        issued=emitted.strftime("%d/%m/%Y"),
+        rt=rt,
+        pdf_title=f"Relatório técnico PB1 · {name_}",
+    )
+    story = doc.story
     def p(value, style="Normal"):
-        story.append(Paragraph(escape(str(value)),styles[style]))
-        story.append(Spacer(1,6))
+        if style == "Heading2":
+            doc.section(re.sub(r"^\d+\.\s*", "", str(value)))
+        elif style == "Heading3":
+            doc.subsection(str(value))
+        else:
+            doc.para(str(value), style=doc.body_left)
     def val(x):
         return "Não informado" if x is None or x=="" else str(x)
     def num(x):
-        return "—" if x is None else f"{float(x):.3f}"
+        return "—" if x is None else f"{float(x):.3f}".replace(".", ",")
     def table(rows,widths):
-        t=LongTable([[Paragraph(escape(str(v)),styles["Normal"]) for v in row] for row in rows],colWidths=widths,repeatRows=1)
-        t.setStyle(TableStyle([("BACKGROUND",(0,0),(-1,0),colors.HexColor("#dcece5")),("VALIGN",(0,0),(-1,-1),"TOP"),("LINEBELOW",(0,0),(-1,-1),.25,colors.lightgrey)]))
-        story.append(t);story.append(Spacer(1,10))
-    p("AMAZÔNIKA GEOESPACIAL","Heading2")
-    p("Relatório técnico do cálculo de vértices — PB1","Title")
-    p("PRELIMINAR — sujeito à revisão do responsável técnico")
-    p(f"Imóvel: {title} | Peça: {piece_id}")
-    p("Emissão UTC: "+datetime.now(timezone.utc).isoformat())
+        k = ts.CONTENT_W / sum(widths)
+        doc.table([[str(v) for v in row] for row in rows], [w * k for w in widths])
+    doc.section("Identificação", min_space=20 * ts.mm)
+    doc.kv([("Imóvel", name_), ("Proprietário", str(data.get("owner") or "—")),
+            ("Responsável técnico", ts.rt_line(rt) or "—"),
+            ("Vértices PB1", f"{len(vertices)} vértice(s); {len(calculated)} conversão(ões) altimétrica(s) calculada(s)")])
+    doc.para("Documento preliminar, sujeito à revisão do responsável técnico. Não equivale à certificação do SIGEF.")
     p("1. Origem e parâmetros declarados","Heading2")
     for k,label in [("product","Produto"),("sheet","Folhas INOM/MI"),("scale","Escala"),("pec","PEC"),("accuracy_reference","Documento de exatidão"),("vertical_kind","Tipo de altitude"),("vertical_datum","Datum vertical"),("source_model","Modelo original"),("vertical_reference","Documento vertical")]:
         p(label+": "+val(source.get(k)))
@@ -157,12 +173,5 @@ def build_pb1_report(title, piece_id, snapshot, paths):
         p("7. Revisão e responsabilidade técnica","Heading2")
         p("Resultados disponíveis: "+str(len(calculated))+" conversões na prévia vinculada aos rasters. A exatidão deve ser fundamentada por documentação ou avaliação técnica adequada. Ajustes empíricos sem validação externa permanecem preliminares. Não equivale a aprovação RT ou certificação SIGEF.")
         p("Referência do cálculo: "+val(preview.get("calculated_at")))
-        p("Responsável técnico: __________________________________")
-        p("Registro profissional / ART: ____________________________")
-        p("Assinatura e data: _____________________________________")
-        buf=BytesIO()
-        def footer(c,d):
-            c.setFont("Helvetica",8);c.drawString(56,32,"Amazônika Geoespacial | PB1 | PRELIMINAR")
-            c.drawRightString(539,32,str(d.page))
-        SimpleDocTemplate(buf,pagesize=A4,leftMargin=56,rightMargin=56,topMargin=45,bottomMargin=48).build(story,onFirstPage=footer,onLaterPages=footer)
-        return buf.getvalue()
+        doc.signature()
+        return doc.build()

@@ -160,3 +160,54 @@ class ReviewedSigefOdsTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SigefValidatorCompatibilityTests(unittest.TestCase):
+    """O validador do SIGEF (macros LibreOffice) e o SIGEF exigem o formato do modelo."""
+
+    def setUp(self):
+        case = payload()
+        case["parcels"] = case["parcels"][:1]
+        self.content = ZipFile(io.BytesIO(build_reviewed_sigef_ods(case))).read("content.xml").decode("utf-8")
+        self.root = ET.fromstring(self.content)
+
+    def test_mantem_declaracoes_e_prefixos_do_modelo(self):
+        head = self.content[:self.content.index(">", self.content.index("<office:document-content")) + 1]
+        for prefix in ("ooo", "form", "draw", "of", "dom"):
+            self.assertIn(f"xmlns:{prefix}=", head)
+        # Valores como "ooo:com.sun.star.form.component.Form" precisam do prefixo declarado.
+        self.assertIn('form:control-implementation="ooo:', self.content)
+        self.assertNotRegex(self.content, r"<ns\d+:")
+
+    def test_identificacao_sem_texto_vazio_e_municipios_a_partir_de_b17(self):
+        from app.services.sigef_ods import _sheet, _expand_row_cells
+        office = "{urn:oasis:names:tc:opendocument:xmlns:office:1.0}"
+        rows = _sheet(self.root, "identificacao").findall(TABLE + "table-row")
+        for line in (13, 14, 15):  # SNCR, CNS e matrícula não informados
+            cell = _expand_row_cells(rows[line - 1])[1]
+            self.assertIsNone(cell.get(office + "value-type"), f"linha {line}")
+        cells = _expand_row_cells(rows[16])
+        texts = ["".join(c.itertext()) for c in cells[:4]]
+        self.assertEqual(texts[:3], ["Macapá-AP", "Macapá-AP", "Santana-AP"])
+        self.assertEqual(texts[3], "")
+        self.assertIsNone(cells[3].get(office + "value-type"))
+
+
+class SimulatedPrecisionTests(unittest.TestCase):
+    def test_ignore_precision_only_skips_sigma_limit(self):
+        if not _template_path().is_file():
+            self.skipTest("Modelo SIGEF não está disponível.")
+        case = payload()
+        case["parcels"][0]["vertices"][1].update(sigma_lat_m=0.483, sigma_lon_m=0.205)
+        with self.assertRaises(ValueError) as raised:
+            build_reviewed_sigef_ods(case)
+        self.assertIn("acima do padrão", str(raised.exception))
+        ignored = []
+        blob = build_reviewed_sigef_ods(case, ignore_precision=True, ignored=ignored)
+        self.assertTrue(blob)
+        self.assertEqual(len(ignored), 1)
+        self.assertIn("TEST-M-0002", ignored[0])
+        # Outras pendências continuam travando.
+        case["parcels"][0]["vertices"][2]["confrontant"] = ""
+        with self.assertRaises(ValueError):
+            build_reviewed_sigef_ods(case, ignore_precision=True)

@@ -23,7 +23,7 @@ from reportlab.platypus import Paragraph
 from app.services.plant_label_layout import LabelLayout, Box
 from app.services.plant_memorial_v2 import (
     DISCLAIMER, Parcel, _dms, _azimuth_minutes, _br_number,
-    _raster_reader, build_joint_memorial,
+    _raster_reader, build_joint_memorial, hn_interpolated,
 )
 
 PAPERS = {"A4": A4, "A3": A3, "A2": A2, "A1": A1, "A0": A0}
@@ -222,7 +222,7 @@ def _coordinates_table(pdf, bounds, parcels, transformer, font_size, *, row_star
          f"{transformer.transform(lon,lat)[0]:.3f}",
          f"{transformer.transform(lon,lat)[1]:.3f}",
          _br_number(p.altitudes[i],2) if p.altitudes[i] is not None else "—",
-         (("~" if "-V-" in p.names[i].upper() else "")+_br_number(p.normal_altitudes[i],2))
+         (("~" if hn_interpolated(p, i) else "")+_br_number(p.normal_altitudes[i],2))
          if len(p.normal_altitudes)>i and p.normal_altitudes[i] is not None else "—",
          _azimuth_minutes(seg["azimuth"]),
          _br_number(seg["distance"],2))

@@ -26,8 +26,14 @@ import VectorSource from "ol/source/Vector";
 import VectorTileSource from "ol/source/VectorTile";
 import { Fill, Stroke, Style, Circle as CircleStyle, Text as TextStyle } from "ol/style";
 import View from "ol/View";
+import Overlay from "ol/Overlay";
+import { unByKey } from "ol/Observable";
+import type { EventsKey } from "ol/events";
+import type { FeatureLike } from "ol/Feature";
+import MultiPoint from "ol/geom/MultiPoint";
 import { getArea, getLength } from "ol/sphere";
 import { getApiUrl } from "@/lib/api";
+import { trackedFetch } from "@/components/app-feedback";
 import { LayerAttributeSearch, type LayerSearchResult } from "@/components/layer-attribute-search";
 import { PecasTecnicasWorkspace, DEFAULT_PLANT_ELEMENTS, type PecasData, type PlantElementFlags, type PlantElementKey, type ProfessionalDocumentProfile, type TopconBoundaryPoint, type TopconDraft } from "@/components/pecas-tecnicas-workspace";
 import type { SituationSnapshot } from "@/components/situation-map-preview";
@@ -43,6 +49,7 @@ import {
   Magnet,
   Layers3,
   Download,
+  ListPlus,
   Trash2,
   Pencil,
   Pentagon,
@@ -80,6 +87,224 @@ interface GeoMapProps {
   }>;
 }
 
+// ---- Medição profissional: geodésia no elipsoide GRS80 (SIRGAS 2000) ----
+const GRS80_A = 6378137;
+const GRS80_F = 1 / 298.257222101;
+
+type MeasureKind = "LineString" | "Polygon";
+type MeasureSegment = { index: number; length: number; azimuth: number | null };
+type MeasureStats = { segments: MeasureSegment[]; total: number; area: number | null; path: number[][] };
+type MeasureRecord = MeasureStats & { id: string; kind: MeasureKind; name: string; visible: boolean };
+
+// Problema inverso de Vincenty: distância (m) e azimute direto (graus, 0–360).
+function geodesicInverse(lon1: number, lat1: number, lon2: number, lat2: number) {
+  const a = GRS80_A;
+  const f = GRS80_F;
+  const b = a * (1 - f);
+  const rad = Math.PI / 180;
+  const L = (lon2 - lon1) * rad;
+  const U1 = Math.atan((1 - f) * Math.tan(lat1 * rad));
+  const U2 = Math.atan((1 - f) * Math.tan(lat2 * rad));
+  const sinU1 = Math.sin(U1), cosU1 = Math.cos(U1);
+  const sinU2 = Math.sin(U2), cosU2 = Math.cos(U2);
+  let lambda = L;
+  let sinSigma = 0, cosSigma = 0, sigma = 0, cosSqAlpha = 0, cos2SigmaM = 0;
+  let sinLambda = 0, cosLambda = 0;
+  for (let iteration = 0; iteration < 200; iteration += 1) {
+    sinLambda = Math.sin(lambda);
+    cosLambda = Math.cos(lambda);
+    sinSigma = Math.sqrt((cosU2 * sinLambda) ** 2
+      + (cosU1 * sinU2 - sinU1 * cosU2 * cosLambda) ** 2);
+    if (sinSigma === 0) return { distance: 0, azimuth: null as number | null };
+    cosSigma = sinU1 * sinU2 + cosU1 * cosU2 * cosLambda;
+    sigma = Math.atan2(sinSigma, cosSigma);
+    const sinAlpha = (cosU1 * cosU2 * sinLambda) / sinSigma;
+    cosSqAlpha = 1 - sinAlpha * sinAlpha;
+    cos2SigmaM = cosSqAlpha !== 0 ? cosSigma - (2 * sinU1 * sinU2) / cosSqAlpha : 0;
+    const C = (f / 16) * cosSqAlpha * (4 + f * (4 - 3 * cosSqAlpha));
+    const previous = lambda;
+    lambda = L + (1 - C) * f * sinAlpha
+      * (sigma + C * sinSigma * (cos2SigmaM + C * cosSigma * (-1 + 2 * cos2SigmaM * cos2SigmaM)));
+    if (Math.abs(lambda - previous) < 1e-12) break;
+  }
+  const uSq = (cosSqAlpha * (a * a - b * b)) / (b * b);
+  const A = 1 + (uSq / 16384) * (4096 + uSq * (-768 + uSq * (320 - 175 * uSq)));
+  const B = (uSq / 1024) * (256 + uSq * (-128 + uSq * (74 - 47 * uSq)));
+  const deltaSigma = B * sinSigma * (cos2SigmaM + (B / 4) * (cosSigma * (-1 + 2 * cos2SigmaM * cos2SigmaM)
+    - (B / 6) * cos2SigmaM * (-3 + 4 * sinSigma * sinSigma) * (-3 + 4 * cos2SigmaM * cos2SigmaM)));
+  const distance = b * A * (sigma - deltaSigma);
+  const alpha = Math.atan2(cosU2 * sinLambda, cosU1 * sinU2 - sinU1 * cosU2 * cosLambda);
+  return { distance, azimuth: ((alpha / rad) + 360) % 360 };
+}
+
+// Área no elipsoide: projeção cilíndrica equivalente (latitude autálica).
+function ellipsoidalArea(ring: number[][]): number {
+  const e2 = GRS80_F * (2 - GRS80_F);
+  const e = Math.sqrt(e2);
+  const rad = Math.PI / 180;
+  const q = (lat: number) => {
+    const s = Math.sin(lat * rad);
+    return (1 - e2) * (s / (1 - e2 * s * s) - (1 / (2 * e)) * Math.log((1 - e * s) / (1 + e * s)));
+  };
+  const lon0 = ring[0]?.[0] ?? 0;
+  const points = ring.map(([lon, lat]) => {
+    let dLon = lon - lon0;
+    if (dLon > 180) dLon -= 360;
+    if (dLon < -180) dLon += 360;
+    return [GRS80_A * dLon * rad, (GRS80_A * q(lat)) / 2];
+  });
+  let sum = 0;
+  for (let i = 0; i < points.length - 1; i += 1) {
+    sum += points[i][0] * points[i + 1][1] - points[i + 1][0] * points[i][1];
+  }
+  return Math.abs(sum) / 2;
+}
+
+const formatLength = (meters: number) => meters >= 1000
+  ? `${(meters / 1000).toLocaleString("pt-BR", { minimumFractionDigits: 3, maximumFractionDigits: 3 })} km`
+  : `${meters.toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} m`;
+
+const formatAzimuth = (degrees: number | null) => {
+  if (degrees === null) return "—";
+  let totalSeconds = Math.round(degrees * 3600);
+  totalSeconds = ((totalSeconds % 1296000) + 1296000) % 1296000;
+  const d = Math.floor(totalSeconds / 3600);
+  const m = Math.floor((totalSeconds % 3600) / 60);
+  const s = totalSeconds % 60;
+  return `${d}°${String(m).padStart(2, "0")}'${String(s).padStart(2, "0")}"`;
+};
+
+// Coordenada geográfica em graus, minutos e segundos (SIRGAS 2000).
+const formatDms = (value: number, positive: string, negative: string) => {
+  const hemisphere = value < 0 ? negative : positive;
+  let milli = Math.round(Math.abs(value) * 3600 * 1000);
+  const d = Math.floor(milli / 3600000);
+  milli -= d * 3600000;
+  const m = Math.floor(milli / 60000);
+  const seconds = (milli - m * 60000) / 1000;
+  return `${d}°${String(m).padStart(2, "0")}'${seconds.toFixed(3).padStart(6, "0").replace(".", ",")}" ${hemisphere}`;
+};
+
+const formatArea = (m2: number) =>
+  `${(m2 / 10000).toLocaleString("pt-BR", { minimumFractionDigits: 4, maximumFractionDigits: 4 })} ha · ${m2.toLocaleString("pt-BR", { maximumFractionDigits: 2 })} m²`;
+
+// Coordenadas abertas (sem repetir o primeiro vértice) em EPSG:3857.
+function openMeasureCoordinates(geometry: unknown): { kind: MeasureKind; coords: number[][] } | null {
+  if (geometry instanceof LineString) return { kind: "LineString", coords: geometry.getCoordinates() };
+  if (geometry instanceof Polygon) {
+    const ring = geometry.getCoordinates()[0] ?? [];
+    return { kind: "Polygon", coords: ring.slice(0, -1) };
+  }
+  return null;
+}
+
+// Linha que termina exatamente no ponto inicial (fechada pelo snap).
+function isClosedPath(coords: number[][]) {
+  if (coords.length < 4) return false;
+  const first = coords[0];
+  const last = coords[coords.length - 1];
+  return Math.abs(first[0] - last[0]) < 1e-6 && Math.abs(first[1] - last[1]) < 1e-6;
+}
+
+function measureStatsFromCoordinates(kind: MeasureKind, coords: number[][]): MeasureStats {
+  const lonLat = coords.map((coordinate) => toLonLat(coordinate));
+  const path = kind === "Polygon" && lonLat.length >= 3 ? [...lonLat, lonLat[0]] : lonLat;
+  const segments: MeasureSegment[] = [];
+  let total = 0;
+  for (let i = 0; i < path.length - 1; i += 1) {
+    const result = geodesicInverse(path[i][0], path[i][1], path[i + 1][0], path[i + 1][1]);
+    total += result.distance;
+    segments.push({ index: i + 1, length: result.distance, azimuth: result.azimuth });
+  }
+  const closedLine = kind === "LineString" && isClosedPath(coords);
+  const area = kind === "Polygon" && lonLat.length >= 3
+    ? ellipsoidalArea([...lonLat, lonLat[0]])
+    : closedLine ? ellipsoidalArea(lonLat) : null;
+  return { segments, total, area, path };
+}
+
+const measureLineStyle = new Style({
+  stroke: new Stroke({ color: "#f59e0b", width: 3 }),
+  fill: new Fill({ color: "rgba(245,158,11,0.14)" }),
+});
+const measureVertexStyle = new Style({
+  image: new CircleStyle({ radius: 4.5, fill: new Fill({ color: "#ffffff" }),
+    stroke: new Stroke({ color: "#b45309", width: 2 }) }),
+});
+
+function measureLabel(text: string, coordinate: number[], bold = false) {
+  return new Style({
+    geometry: new Point(coordinate),
+    text: new TextStyle({
+      text,
+      font: `${bold ? 800 : 700} ${bold ? 13 : 11}px Inter, sans-serif`,
+      fill: new Fill({ color: "#5c2d00" }),
+      backgroundFill: new Fill({ color: "rgba(255,251,235,0.95)" }),
+      backgroundStroke: new Stroke({ color: "#f59e0b", width: 1 }),
+      padding: [2, 4, 2, 4],
+      overflow: true,
+    }),
+  });
+}
+
+// Estilo das medições concluídas: linha, vértices e rótulo de cada segmento.
+function measureLayerStyle(feature: FeatureLike) {
+  const geometry = feature.getGeometry();
+  const open = openMeasureCoordinates(geometry);
+  if (!open) return measureLineStyle;
+  const stats = (feature.get("measureStats") as MeasureStats | undefined)
+    ?? measureStatsFromCoordinates(open.kind, open.coords);
+  const path = open.kind === "Polygon" && open.coords.length >= 3
+    ? [...open.coords, open.coords[0]] : open.coords;
+  const styles: Style[] = [measureLineStyle,
+    new Style({ geometry: new MultiPoint(open.coords), image: measureVertexStyle.getImage() ?? undefined })];
+  stats.segments.forEach((segment, i) => {
+    const a = path[i];
+    const b = path[i + 1];
+    if (!a || !b) return;
+    styles.push(measureLabel(formatLength(segment.length), [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2]));
+  });
+  if (open.kind === "LineString" && stats.area !== null) {
+    const hectares = `${(stats.area / 10000).toLocaleString("pt-BR", { minimumFractionDigits: 4, maximumFractionDigits: 4 })} ha`;
+    styles.push(measureLabel(hectares, new Polygon([open.coords]).getInteriorPoint().getCoordinates(), true));
+  } else if (open.kind === "Polygon" && stats.area !== null && geometry instanceof Polygon) {
+    const hectares = `${(stats.area / 10000).toLocaleString("pt-BR", { minimumFractionDigits: 4, maximumFractionDigits: 4 })} ha`;
+    styles.push(measureLabel(hectares, geometry.getInteriorPoint().getCoordinates(), true));
+  } else if (open.kind === "LineString" && stats.segments.length > 1) {
+    const last = open.coords[open.coords.length - 1];
+    styles.push(measureLabel(`Total ${formatLength(stats.total)}`, last, true));
+  }
+  return styles;
+}
+
+// Estilo do traço em desenho: segmentos já fixados com a distância rotulada.
+const measureSketchLine = new Style({
+  stroke: new Stroke({ color: "#d97706", width: 2.5, lineDash: [8, 5] }),
+  fill: new Fill({ color: "rgba(245,158,11,0.10)" }),
+});
+const measureSketchCursor = new Style({
+  image: new CircleStyle({ radius: 5, fill: new Fill({ color: "#d97706" }),
+    stroke: new Stroke({ color: "#ffffff", width: 2 }) }),
+});
+function measureSketchStyle(feature: FeatureLike) {
+  const geometry = feature.getGeometry();
+  if (geometry instanceof Point) return measureSketchCursor;
+  const open = openMeasureCoordinates(geometry);
+  if (!open || open.coords.length < 2) return measureSketchLine;
+  const styles: Style[] = [measureSketchLine,
+    new Style({ geometry: new MultiPoint(open.coords.slice(0, -1)), image: measureVertexStyle.getImage() ?? undefined })];
+  // O último segmento acompanha o cursor e é mostrado na etiqueta flutuante.
+  const fixed = open.coords.slice(0, -1);
+  for (let i = 0; i < fixed.length - 1; i += 1) {
+    const a = toLonLat(fixed[i]);
+    const b = toLonLat(fixed[i + 1]);
+    const length = geodesicInverse(a[0], a[1], b[0], b[1]).distance;
+    styles.push(measureLabel(formatLength(length),
+      [(fixed[i][0] + fixed[i + 1][0]) / 2, (fixed[i][1] + fixed[i + 1][1]) / 2]));
+  }
+  return styles;
+}
+
 const subjectStyle = new Style({
   fill: new Fill({ color: "rgba(27, 126, 85, 0.18)" }),
   stroke: new Stroke({ color: "#0d6847", width: 3 }),
@@ -89,6 +314,20 @@ const subjectStyle = new Style({
     stroke: new Stroke({ color: "#ffffff", width: 2 }),
   }),
 });
+
+// Parcelas escolhidas para download (qualquer base).
+const downloadParcelStyle = new Style({
+  fill: new Fill({ color: "rgba(255, 128, 0, 0.22)" }),
+  stroke: new Stroke({ color: "#ff8000", width: 3, lineDash: [8, 4] }),
+});
+
+type DownloadParcel = {
+  id: string;
+  name: string;
+  layer: string;
+  properties: Record<string, string>;
+  visible: boolean;
+};
 
 const officialStyleCache = new globalThis.Map<string, Style>();
 const selectedOfficialStyle = new Style({
@@ -235,6 +474,15 @@ export function GeoMap({ onGeometryChange, layers, incraUf, resetNonce = 0, hide
   const attributeSearchSourceRef = useRef(new VectorSource());
   const [measureMode, setMeasureMode] = useState<"LineString" | "Polygon" | null>(null);
   const [measureValue, setMeasureValue] = useState("");
+  const [measurements, setMeasurements] = useState<MeasureRecord[]>([]);
+  const [liveMeasure, setLiveMeasure] = useState<{
+    segment: number; azimuth: number | null; total: number; area: number | null; count: number;
+  } | null>(null);
+  const [measurePanelOpen, setMeasurePanelOpen] = useState(true);
+  const [measureCopied, setMeasureCopied] = useState(false);
+  const measureSequenceRef = useRef(0);
+  const measureOverlayRef = useRef<Overlay | null>(null);
+  const hiddenMeasureFeaturesRef = useRef(new globalThis.Map<string, Feature>());
   const officialSourceRef = useRef(new VectorSource());
   const snapLayerSourceRef = useRef(new VectorSource());
   const vertexLabelSourceRef = useRef(new VectorSource());
@@ -286,6 +534,14 @@ export function GeoMap({ onGeometryChange, layers, incraUf, resetNonce = 0, hide
   const [polygons, setPolygons] = useState<Array<{ id: string; name: string; vertices: string[]; confrontants: string[]; altitudes: string[]; areaHa: number; perimeterM: number }>>([]);
   const [selectedPolygonIds, setSelectedPolygonIds] = useState<string[]>([]);
   const polygonSequenceRef = useRef(0);
+  // Polígonos de trabalho desmarcados pelo usuário ficam ocultos no mapa.
+  const hiddenPolygonIdsRef = useRef(new Set<string>());
+  const downloadSourceRef = useRef(new VectorSource());
+  const downloadSequenceRef = useRef(0);
+  const [downloadParcels, setDownloadParcels] = useState<DownloadParcel[]>([]);
+  const [downloadPanelOpen, setDownloadPanelOpen] = useState(true);
+  const [downloadBusy, setDownloadBusy] = useState(false);
+  const [downloadError, setDownloadError] = useState<string | null>(null);
   const [exportBusy, setExportBusy] = useState(false);
   const [croquiNote, setCroquiNote] = useState(true);
   const [documentError, setDocumentError] = useState<string | null>(null);
@@ -329,9 +585,11 @@ export function GeoMap({ onGeometryChange, layers, incraUf, resetNonce = 0, hide
     ++metricsRevision.current;
     setPolygons([]);
     setSelectedPolygonIds([]);
+    hiddenPolygonIdsRef.current.clear();
     setImportedMetadata(null);
     setLegalMetadata({});
     setMemorialTitle("Novo projeto");
+    setProjectName("");
     setPlantHeading("PLANTA GEORREFERENCIADA");
     setMemorialHeading("MEMORIAL DESCRITIVO");
     setMemorialOwner("");
@@ -396,6 +654,8 @@ export function GeoMap({ onGeometryChange, layers, incraUf, resetNonce = 0, hide
   const [memorialText, setMemorialText] = useState("");
   const [editedMemorial, setEditedMemorial] = useState<string | null>(null);
   const [memorialTitle, setMemorialTitle] = useState("Área analisada");
+  // Nome do projeto na lista (renomeável); independente do título impresso na planta.
+  const [projectName, setProjectName] = useState("");
   const [legalMetadata,setLegalMetadata] = useState<Record<string,string>>({});
   const [plantHeading, setPlantHeading] = useState("PLANTA GEORREFERENCIADA");
   const [memorialHeading, setMemorialHeading] = useState("MEMORIAL DESCRITIVO");
@@ -421,6 +681,7 @@ export function GeoMap({ onGeometryChange, layers, incraUf, resetNonce = 0, hide
     ++metricsRevision.current;
     setPolygons([]);
     setSelectedPolygonIds([]);
+    hiddenPolygonIdsRef.current.clear();
     vertexLabelSourceRef.current.clear();
     identifySelectionSourceRef.current.clear();
     setDrawKind(null);
@@ -509,6 +770,19 @@ export function GeoMap({ onGeometryChange, layers, incraUf, resetNonce = 0, hide
 
   const polygonFeatures = (): Feature[] =>
     sourceRef.current.getFeatures().filter((feature) => feature.getGeometry() instanceof Polygon) as Feature[];
+  // Área de importação TOPCON antiga: versões anteriores salvavam a parcela como polígono comum
+  // (POL-n), com nomes de vértice no padrão SIGEF (ex.: EQGV-M-0299). Desenho à mão tem nomes POL-n-V01.
+  const SIGEF_CODE = /^[A-Z0-9]{3,6}-[MPVOX]-\d{1,6}$/i;
+  const codePrefix = (code: string) => String(code).trim().split("-")[0].toUpperCase();
+  // prefixes: códigos de credenciado do levantamento atual; sem eles, qualquer código SIGEF serve.
+  const isOldImportedArea = (feature: Feature, prefixes?: Set<string>): boolean => {
+    const id = String(feature.get("workPolygonId") ?? "");
+    if (/^TOPCON-/.test(id)) return true;
+    const names = ((feature.get("vertexNames") as string[] | undefined) ?? []).map(String);
+    const coded = names.filter((n) => SIGEF_CODE.test(n.trim()));
+    if (names.length < 3 || coded.length / names.length < 0.6) return false;
+    return !prefixes || !prefixes.size || coded.some((n) => prefixes.has(codePrefix(n)));
+  };
 
   const metricsRevision = useRef(0);
   const syncPolygonRegistry = () => {
@@ -770,6 +1044,10 @@ export function GeoMap({ onGeometryChange, layers, incraUf, resetNonce = 0, hide
       feature.set("normalAltitudeEstimates", vertices.map(p =>
         p.derived_physical_model==="HN" && Number.isFinite(p.derived_physical_altitude_m)
           ? p.derived_physical_altitude_m : null), true);
+      // Toda HN que não veio da conversão oficial no próprio ponto é estimativa
+      // (interpolação entre marcos, ajuste local do MDT no PB1, peças antigas).
+      feature.set("normalAltitudeInterpolated", vertices.map(p =>
+        p.derived_physical_official !== true), true);
       feature.set("mdtAltitudes",vertices.map(p=>p.sigef_method==="PB1" && typeof p.derived_calculation?.source_elevation_m==="number" ? p.derived_calculation.source_elevation_m : null),true);
       feature.set("technical_piece_status",
         vertices.some(p => (p.sigef_method === "PS4" || p.sigef_method === "PB1")
@@ -790,11 +1068,11 @@ export function GeoMap({ onGeometryChange, layers, incraUf, resetNonce = 0, hide
     }
     // Evita acumular a antiga parcela TOPCON sobre o traçado M–V revisado.
     // Apenas geometrias de trabalho TOPCON são substituídas, nunca camadas SIGEF oficiais.
-    const incomingNumbers = new Set(parcels.map(p => p.number));
+    // A sequência atual gera TODAS as parcelas da peça: qualquer parcela TOPCON antiga
+    // (outro número, relatório anterior, id legado) sai, para não aparecerem duas áreas.
+    const prefixes = new Set(parcels.flatMap((p) => p.vertices.map((v) => codePrefix(v.sigef_vertex_code || ""))).filter(Boolean));
     for (const existing of polygonFeatures()) {
-      const id = String(existing.get("workPolygonId") ?? "");
-      const match = /^TOPCON-(?:\d+|PARCEL)-(.+)$/.exec(id);
-      if (match && incomingNumbers.has(match[1])) sourceRef.current.removeFeature(existing);
+      if (isOldImportedArea(existing, prefixes)) sourceRef.current.removeFeature(existing);
     }
     sourceRef.current.addFeatures(candidates);
     setMemorialText("");
@@ -814,6 +1092,29 @@ export function GeoMap({ onGeometryChange, layers, incraUf, resetNonce = 0, hide
     }
   };
 
+  // Novo relatório TOPCON: o trabalho anterior (pontos, parcela M–V e V
+  // construídos) não tem relação com o novo levantamento e é descartado.
+  // Somente geometrias de trabalho TOPCON são removidas; camadas oficiais não.
+  const resetTopconWork = () => {
+    let removed = false;
+    const gone: string[] = [];
+    for (const existing of polygonFeatures()) {
+      if (isOldImportedArea(existing)) {
+        gone.push(String(existing.get("workPolygonId") ?? ""));
+        sourceRef.current.removeFeature(existing); removed = true;
+      }
+    }
+    if (!removed) return;
+    setMemorialText("");
+    setEditedMemorial(null);
+    setLastGeneratedPdfId(null);
+    syncPolygonRegistry();
+    setSelectedPolygonIds((old) => old.filter((id) => !/^TOPCON-/.test(id) && !gone.includes(id)));
+    setSituationSnapshot(null);
+    refreshVertexLabels();
+    emitGeometry();
+  };
+
   const documentParcels = () => {
     const features = selectedFeatures();
     if (!features.length) throw new Error("Selecione ao menos um polígono.");
@@ -828,6 +1129,7 @@ export function GeoMap({ onGeometryChange, layers, incraUf, resetNonce = 0, hide
       confrontants: feature.get("confrontants") as string[],
       is_preliminary: feature.get("technical_piece_status") === "PRELIMINAR_NAO_CERTIFICADA",
       normal_altitudes_m: feature.get("normalAltitudeEstimates") as Array<number|null> | undefined,
+      normal_altitudes_interpolated: feature.get("normalAltitudeInterpolated") as boolean[] | undefined,
       mdt_altitudes_m: feature.get("mdtAltitudes") as Array<number|null> | undefined,
       altitudes_m: ((feature.get("altitudes") as string[] | undefined) ?? []).map((value) =>
         value?.trim() ? Number(value.replace(",", ".")) : null
@@ -865,6 +1167,7 @@ export function GeoMap({ onGeometryChange, layers, incraUf, resetNonce = 0, hide
       generated_pdf_id: lastGeneratedPdfId,
       situation: situationSnapshot,
       topcon: topconDraft,
+      ...(projectName ? { project_name: projectName } : {}),
     };
     const url = currentPieceId
       ? `${getApiUrl()}/technical-pieces/${currentPieceId}`
@@ -873,7 +1176,7 @@ export function GeoMap({ onGeometryChange, layers, incraUf, resetNonce = 0, hide
       method: currentPieceId ? "PUT" : "POST",
       credentials: "include",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ title: memorialTitle || "Imóvel sem nome", snapshot }),
+      body: JSON.stringify({ title: projectName || memorialTitle || "Imóvel sem nome", snapshot }),
     });
     const result = await response.json().catch(() => null);
     if (!response.ok) throw new Error(result?.detail ?? "Não foi possível salvar a peça.");
@@ -896,12 +1199,12 @@ export function GeoMap({ onGeometryChange, layers, incraUf, resetNonce = 0, hide
         vertex_names: feature.get("vertexNames"),
         format,
       };
-      const response = await fetch(`${getApiUrl()}/tools/export-polygon`, {
+      const response = await trackedFetch(`${getApiUrl()}/tools/export-polygon`, {
         method: "POST",
         credentials: "include",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
-      });
+      }, "Exportando o polígono");
       if (!response.ok) {
         const body = await response.json().catch(() => null);
         throw new Error(typeof body?.detail === "string" ? body.detail : "Falha na exportação.");
@@ -928,6 +1231,7 @@ export function GeoMap({ onGeometryChange, layers, incraUf, resetNonce = 0, hide
   const refreshVertexLabels = () => {
     vertexLabelSourceRef.current.clear();
     for (const feature of polygonFeatures()) {
+      if (hiddenPolygonIdsRef.current.has(String(feature.get("workPolygonId") ?? ""))) continue;
       const geometry = feature.getGeometry() as Polygon;
       const ring = geometry.getCoordinates()[0] ?? [];
       const names = (feature.get("vertexNames") as string[] | undefined) ?? [];
@@ -1021,6 +1325,25 @@ export function GeoMap({ onGeometryChange, layers, incraUf, resetNonce = 0, hide
     refreshVertexLabels();
   };
 
+  // Polígono marcado é sempre visível; desmarcado pelo usuário fica oculto.
+  const setPolygonVisible = (id: string, visible: boolean) => {
+    if (visible) hiddenPolygonIdsRef.current.delete(id);
+    else hiddenPolygonIdsRef.current.add(id);
+    sourceRef.current.changed();
+    refreshVertexLabels();
+  };
+
+  useEffect(() => {
+    let changed = false;
+    for (const id of selectedPolygonIds) {
+      if (hiddenPolygonIdsRef.current.delete(id)) changed = true;
+    }
+    if (changed) {
+      sourceRef.current.changed();
+      refreshVertexLabels();
+    }
+  }, [selectedPolygonIds]);
+
   useEffect(() => {
     const features = sourceRef.current.getFeatures();
     if (!features.length) return;
@@ -1035,6 +1358,137 @@ export function GeoMap({ onGeometryChange, layers, incraUf, resetNonce = 0, hide
       decimals: 8,
     }) as Record<string, unknown>);
   }, [selectedPolygonIds]);
+
+  // ---- Seleção de parcelas (qualquer base) para download em SHP/KML ----
+  // Usa o perímetro destacado pelo Identificar (geometria integral do WFS
+  // quando disponível) ou a própria geometria poligonal da feição.
+  const identifiedPolygonGeometry = () => {
+    const highlighted = identifySelectionSourceRef.current.getFeatures()
+      .map((item) => item.getGeometry())
+      .find((geometry) => geometry && ["Polygon", "MultiPolygon"].includes(geometry.getType()));
+    if (highlighted) return highlighted;
+    const own = selectedFeatureRef.current?.getGeometry();
+    return own && ["Polygon", "MultiPolygon"].includes(own.getType()) ? own : null;
+  };
+
+  const addIdentifiedToDownload = () => {
+    if (!identifiedFeature) return;
+    const geometry = identifiedPolygonGeometry();
+    if (!geometry) {
+      setDownloadError("Esta feição não tem perímetro poligonal disponível para download.");
+      setDownloadPanelOpen(true);
+      return;
+    }
+    const key = (geometry: NonNullable<ReturnType<typeof identifiedPolygonGeometry>>) =>
+      JSON.stringify(new GeoJSON().writeGeometryObject(geometry, {
+        featureProjection: "EPSG:3857", dataProjection: "EPSG:4326", decimals: 7,
+      }));
+    const newKey = key(geometry);
+    const duplicate = downloadSourceRef.current.getFeatures().some((item) => {
+      const existing = item.getGeometry();
+      return existing && ["Polygon", "MultiPolygon"].includes(existing.getType())
+        && key(existing as typeof geometry) === newKey;
+    });
+    setDownloadError(null);
+    setDownloadPanelOpen(true);
+    if (duplicate) {
+      setDownloadError("Esta parcela já está na seleção.");
+      return;
+    }
+    downloadSequenceRef.current += 1;
+    const id = `DL-${downloadSequenceRef.current}`;
+    const properties: Record<string, string> = {};
+    for (const [field, value] of identifiedFeature.attributes) {
+      if (value === null || value === undefined || typeof value === "object") continue;
+      const text = String(value).trim();
+      if (text && !/^(Consultando|Localizando)/.test(text)) properties[field] = text;
+    }
+    const feature = new Feature({ geometry: geometry.clone() });
+    feature.setId(id);
+    feature.set("hidden", false);
+    downloadSourceRef.current.addFeature(feature);
+    setDownloadParcels((current) => [...current, {
+      id,
+      name: identifiedFeature.title || `Parcela ${downloadSequenceRef.current}`,
+      layer: identifiedFeature.layer,
+      properties,
+      visible: true,
+    }]);
+  };
+
+  const toggleDownloadParcel = (id: string, visible: boolean) => {
+    const feature = downloadSourceRef.current.getFeatureById(id);
+    feature?.set("hidden", !visible);
+    setDownloadParcels((current) => current.map((item) => item.id === id ? { ...item, visible } : item));
+  };
+
+  const removeDownloadParcel = (id: string) => {
+    const feature = downloadSourceRef.current.getFeatureById(id);
+    if (feature) downloadSourceRef.current.removeFeature(feature);
+    setDownloadParcels((current) => current.filter((item) => item.id !== id));
+  };
+
+  const clearDownloadParcels = () => {
+    downloadSourceRef.current.clear();
+    setDownloadParcels([]);
+    setDownloadError(null);
+  };
+
+  const zoomToDownloadParcel = (id: string) => {
+    const geometry = downloadSourceRef.current.getFeatureById(id)?.getGeometry();
+    if (geometry) mapRef.current?.getView().fit(geometry.getExtent(), {
+      padding: [70, 70, 70, 70], maxZoom: 17, duration: 300,
+    });
+  };
+
+  const downloadSelectedParcels = async (format: "kml" | "shp") => {
+    const chosen = downloadParcels.filter((item) => item.visible);
+    if (!chosen.length) {
+      setDownloadError("Marque ao menos uma parcela para baixar.");
+      return;
+    }
+    setDownloadBusy(true);
+    setDownloadError(null);
+    try {
+      const writer = new GeoJSON();
+      const parcels = chosen.flatMap((item) => {
+        const geometry = downloadSourceRef.current.getFeatureById(item.id)?.getGeometry();
+        return geometry ? [{
+          name: item.name,
+          layer: item.layer,
+          properties: item.properties,
+          geometry: writer.writeGeometryObject(geometry, {
+            featureProjection: "EPSG:3857", dataProjection: "EPSG:4326", decimals: 9,
+          }),
+        }] : [];
+      });
+      const response = await trackedFetch(`${getApiUrl()}/tools/export-parcels`, {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ filename: "parcelas-selecionadas", format, parcels }),
+      }, "Preparando o download das parcelas");
+      if (!response.ok) {
+        const body = await response.json().catch(() => null);
+        throw new Error(typeof body?.detail === "string" ? body.detail : "Falha no download das parcelas.");
+      }
+      const blob = await response.blob();
+      const url = URL.createObjectURL(blob);
+      const disposition = response.headers.get("content-disposition") ?? "";
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = disposition.match(/filename="([^"]+)"/)?.[1]
+        ?? `parcelas-selecionadas.${format === "shp" ? "zip" : "kml"}`;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 3000);
+    } catch (error) {
+      setDownloadError(error instanceof Error ? error.message : "Falha no download das parcelas.");
+    } finally {
+      setDownloadBusy(false);
+    }
+  };
 
   const clearIdentifiedFeature = () => {
     identifyAbortRef.current?.abort();
@@ -1398,16 +1852,19 @@ export function GeoMap({ onGeometryChange, layers, incraUf, resetNonce = 0, hide
         new VectorLayer({
           source: sourceRef.current,
           zIndex: 3,
-          style: subjectStyle,
+          style: (feature) =>
+            hiddenPolygonIdsRef.current.has(String(feature.get("workPolygonId") ?? ""))
+              ? undefined
+              : subjectStyle,
+        }),
+        new VectorLayer({
+          source: downloadSourceRef.current,
+          zIndex: 6,
+          style: (feature) => (feature.get("hidden") ? undefined : downloadParcelStyle),
         }),
         new VectorLayer({
           source: measureSourceRef.current, zIndex: 5,
-          style: new Style({
-            stroke: new Stroke({ color: "#eab308", width: 3, lineDash: [7, 5] }),
-            fill: new Fill({ color: "rgba(234,179,8,0.16)" }),
-            image: new CircleStyle({ radius: 5, fill: new Fill({ color: "#eab308" }),
-              stroke: new Stroke({ color: "#fff", width: 2 }) }),
-          }),
+          style: measureLayerStyle,
         }),
         new VectorLayer({
           source: vertexLabelSourceRef.current,
@@ -2039,22 +2496,206 @@ export function GeoMap({ onGeometryChange, layers, incraUf, resetNonce = 0, hide
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !measureMode) return;
-    const draw = new Draw({ source: measureSourceRef.current, type: measureMode });
-    draw.on("drawend", ({ feature }) => {
-      const geom = feature.getGeometry();
-      if (geom instanceof LineString) {
-        const meters = getLength(geom, { projection: map.getView().getProjection() });
-        setMeasureValue(meters >= 1000
-          ? `Distância: ${(meters / 1000).toLocaleString("pt-BR", { maximumFractionDigits: 3 })} km`
-          : `Distância: ${meters.toLocaleString("pt-BR", { maximumFractionDigits: 2 })} m`);
-      } else if (geom instanceof Polygon) {
-        const m2 = getArea(geom, { projection: map.getView().getProjection() });
-        setMeasureValue(`Área: ${(m2 / 10000).toLocaleString("pt-BR", { maximumFractionDigits: 4 })} ha | ${m2.toLocaleString("pt-BR", { maximumFractionDigits: 2 })} m²`);
-      }
+    const kind = measureMode;
+    const draw = new Draw({ source: measureSourceRef.current, type: kind, style: measureSketchStyle });
+    // Etiqueta que acompanha o cursor com as medidas em tempo real.
+    if (!measureOverlayRef.current) {
+      const element = document.createElement("div");
+      element.className = "measure-live-tooltip";
+      measureOverlayRef.current = new Overlay({
+        element, offset: [16, -12], positioning: "bottom-left", stopEvent: false,
+      });
+      map.addOverlay(measureOverlayRef.current);
+    }
+    const overlay = measureOverlayRef.current;
+    const tooltip = overlay.getElement() as HTMLElement;
+    // Snap nos vértices já clicados da própria medição, sobretudo o ponto
+    // inicial, para fechar a figura exatamente no começo.
+    const sketchSnapSource = new VectorSource();
+    const sketchSnap = new Snap({ source: sketchSnapSource, vertex: true, edge: false, pixelTolerance: 16 });
+    let snappedCount = -1;
+    let changeKey: EventsKey | null = null;
+    const stopLive = () => {
+      if (changeKey) unByKey(changeKey);
+      changeKey = null;
+      sketchSnapSource.clear();
+      snappedCount = -1;
+      overlay.setPosition(undefined);
+      setLiveMeasure(null);
+    };
+    draw.on("drawstart", (event) => {
+      const geometry = event.feature.getGeometry();
+      if (!geometry) return;
+      changeKey = geometry.on("change", () => {
+        const open = openMeasureCoordinates(geometry);
+        if (!open || open.coords.length < 2) return;
+        const fixed = open.coords.slice(0, -1);
+        if (fixed.length !== snappedCount) {
+          snappedCount = fixed.length;
+          sketchSnapSource.clear();
+          // O último vértice fixado fica de fora para não criar segmento nulo.
+          sketchSnapSource.addFeatures(fixed.slice(0, -1).map((coordinate) => new Feature(new Point(coordinate))));
+        }
+        // Clique no ponto inicial fecha e conclui a distância automaticamente.
+        if (kind === "LineString" && isClosedPath(fixed)) {
+          window.setTimeout(() => draw.finishDrawing(), 0);
+          return;
+        }
+        const lonLat = open.coords.map((coordinate) => toLonLat(coordinate));
+        const last = lonLat.length - 1;
+        const segment = geodesicInverse(lonLat[last - 1][0], lonLat[last - 1][1], lonLat[last][0], lonLat[last][1]);
+        let total = 0;
+        for (let i = 0; i < last; i += 1) {
+          total += geodesicInverse(lonLat[i][0], lonLat[i][1], lonLat[i + 1][0], lonLat[i + 1][1]).distance;
+        }
+        const closing = kind === "LineString" && isClosedPath(open.coords);
+        const area = kind === "Polygon" && lonLat.length >= 3
+          ? ellipsoidalArea([...lonLat, lonLat[0]])
+          : closing ? ellipsoidalArea(lonLat) : null;
+        setLiveMeasure({ segment: segment.distance, azimuth: segment.azimuth, total, area, count: last });
+        const lines = [
+          `<strong>${formatLength(segment.distance)}</strong> · Az ${formatAzimuth(segment.azimuth)}`,
+          `${kind === "Polygon" ? "Perímetro aberto" : "Total"}: ${formatLength(total)}`,
+        ];
+        if (closing) lines.push("Fechando no ponto inicial");
+        if (area !== null) lines.push(`Área: ${formatArea(area)}`);
+        tooltip.innerHTML = lines.join("<br>");
+        // Perto da borda direita a etiqueta passa para o lado esquerdo do cursor.
+        const pixel = map.getPixelFromCoordinate(open.coords[last]);
+        const nearRight = pixel ? pixel[0] > (map.getSize()?.[0] ?? 0) - 280 : false;
+        overlay.setPositioning(nearRight ? "bottom-right" : "bottom-left");
+        overlay.setOffset(nearRight ? [-16, -12] : [16, -12]);
+        overlay.setPosition(open.coords[last]);
+      });
     });
+    draw.on("drawabort", stopLive);
+    draw.on("drawend", ({ feature }) => {
+      stopLive();
+      const open = openMeasureCoordinates(feature.getGeometry());
+      if (!open) return;
+      const stats = measureStatsFromCoordinates(open.kind, open.coords);
+      measureSequenceRef.current += 1;
+      const id = `MED-${measureSequenceRef.current}`;
+      const name = `${kind === "Polygon" ? "Área" : "Distância"} ${measureSequenceRef.current}`;
+      feature.setId(id);
+      feature.set("measureStats", stats);
+      setMeasurements((current) => [...current, { id, kind, name, ...stats, visible: true }]);
+      setMeasureValue(stats.area !== null
+        ? `${name}: ${formatArea(stats.area)} · perímetro ${formatLength(stats.total)}`
+        : `${name}: ${formatLength(stats.total)}`);
+      setMeasurePanelOpen(true);
+    });
+    const onKey = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (target && ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName)) return;
+      if (event.key === "Backspace" || ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "z")) {
+        event.preventDefault();
+        draw.removeLastPoint();
+      } else if (event.key === "Escape") {
+        draw.abortDrawing();
+      } else if (event.key === "Enter") {
+        draw.finishDrawing();
+      }
+    };
+    window.addEventListener("keydown", onKey);
     map.addInteraction(draw);
-    return () => { map.removeInteraction(draw); };
+    map.addInteraction(sketchSnap);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      stopLive();
+      map.removeInteraction(sketchSnap);
+      map.removeInteraction(draw);
+    };
   }, [measureMode]);
+
+  const toggleMeasurementVisible = (id: string, visible: boolean) => {
+    // Medição oculta sai da fonte: some do mapa e deixa de servir de snap.
+    if (visible) {
+      const feature = hiddenMeasureFeaturesRef.current.get(id);
+      if (feature) measureSourceRef.current.addFeature(feature);
+      hiddenMeasureFeaturesRef.current.delete(id);
+    } else {
+      const feature = measureSourceRef.current.getFeatureById(id);
+      if (feature) {
+        hiddenMeasureFeaturesRef.current.set(id, feature as Feature);
+        measureSourceRef.current.removeFeature(feature as Feature);
+      }
+    }
+    setMeasurements((current) => current.map((item) => item.id === id ? { ...item, visible } : item));
+  };
+
+  const removeMeasurement = (id: string) => {
+    const feature = measureSourceRef.current.getFeatureById(id);
+    if (feature) measureSourceRef.current.removeFeature(feature as Feature);
+    hiddenMeasureFeaturesRef.current.delete(id);
+    setMeasurements((current) => current.filter((item) => item.id !== id));
+  };
+
+  const clearMeasurements = () => {
+    measureSourceRef.current.clear();
+    hiddenMeasureFeaturesRef.current.clear();
+    setMeasurements([]);
+    setMeasureValue("");
+  };
+
+  const measurementFeature = (id: string) =>
+    (measureSourceRef.current.getFeatureById(id) as Feature | null)
+      ?? hiddenMeasureFeaturesRef.current.get(id) ?? null;
+
+  const zoomToMeasurement = (id: string) => {
+    const geometry = measurementFeature(id)?.getGeometry();
+    if (geometry) mapRef.current?.getView().fit(geometry.getExtent(), {
+      padding: [90, 420, 90, 90], maxZoom: 18, duration: 300,
+    });
+  };
+
+  const measurementToPolygon = (id: string) => {
+    const geometry = measurementFeature(id)?.getGeometry();
+    let polygon: Polygon | null = null;
+    if (geometry instanceof Polygon) polygon = geometry.clone();
+    else if (geometry instanceof LineString && isClosedPath(geometry.getCoordinates())) {
+      polygon = new Polygon([geometry.getCoordinates()]);
+    }
+    if (!polygon) return;
+    sourceRef.current.addFeature(new Feature({ geometry: polygon }));
+    window.setTimeout(emitGeometry, 0);
+  };
+
+  const copyMeasurements = () => {
+    // Uma linha por segmento, com as coordenadas geográficas dos dois vértices.
+    const decimal = (value: number) => value.toFixed(8).replace(".", ",");
+    const rows = [[
+      "Medição", "Segmento", "Vértice inicial", "Latitude", "Longitude", "Latitude (GMS)", "Longitude (GMS)",
+      "Vértice final", "Latitude", "Longitude", "Latitude (GMS)", "Longitude (GMS)",
+      "Distância (m)", "Azimute", "Total/Perímetro (m)", "Área (ha)",
+    ].join("\t")];
+    for (const item of measurements) {
+      const vertexCount = item.area !== null && item.kind === "LineString"
+        ? item.path.length - 1 : item.kind === "Polygon" ? item.path.length - 1 : item.path.length;
+      const vertexName = (index: number) => `V${(index % Math.max(vertexCount, 1)) + 1}`;
+      item.segments.forEach((segment, i) => {
+        const from = item.path[i];
+        const to = item.path[i + 1];
+        if (!from || !to) return;
+        rows.push([
+          item.name, segment.index,
+          vertexName(i), decimal(from[1]), decimal(from[0]), formatDms(from[1], "N", "S"), formatDms(from[0], "E", "W"),
+          vertexName(i + 1), decimal(to[1]), decimal(to[0]), formatDms(to[1], "N", "S"), formatDms(to[0], "E", "W"),
+          segment.length.toFixed(3).replace(".", ","),
+          formatAzimuth(segment.azimuth),
+          item.total.toFixed(3).replace(".", ","),
+          item.area === null ? "" : (item.area / 10000).toFixed(4).replace(".", ","),
+        ].join("\t"));
+      });
+    }
+    rows.push("");
+    rows.push("Coordenadas geográficas SIRGAS 2000; distâncias e azimutes geodésicos no elipsoide GRS80.");
+    void navigator.clipboard?.writeText(rows.join("\n")).then(() => {
+      setMeasureCopied(true);
+      window.setTimeout(() => setMeasureCopied(false), 2000);
+    });
+  };
+
 
   useEffect(() => {
     const map = mapRef.current;
@@ -2275,6 +2916,15 @@ export function GeoMap({ onGeometryChange, layers, incraUf, resetNonce = 0, hide
         })
       : null;
 
+    const measureSnap = new Snap({
+      source: measureSourceRef.current,
+      vertex: true,
+      edge: true,
+      intersection: true,
+      pixelTolerance: 14,
+    });
+    map.addInteraction(measureSnap);
+
     const layerSnap = snapLayersEnabled
       ? new Snap({
           source: snapLayerSourceRef.current,
@@ -2323,6 +2973,7 @@ export function GeoMap({ onGeometryChange, layers, incraUf, resetNonce = 0, hide
 
       if (subjectSnap) map.removeInteraction(subjectSnap);
       if (layerSnap) map.removeInteraction(layerSnap);
+      map.removeInteraction(measureSnap);
 
       if (snapSubjectRef.current === subjectSnap) {
         snapSubjectRef.current = null;
@@ -2334,7 +2985,7 @@ export function GeoMap({ onGeometryChange, layers, incraUf, resetNonce = 0, hide
 
       snapLayerSourceRef.current.clear();
     };
-  }, [snapSubjectEnabled, snapLayersEnabled, drawKind, modifyActive, layers, incraUf]);
+  }, [snapSubjectEnabled, snapLayersEnabled, drawKind, modifyActive, measureMode, layers, incraUf]);
 
   const returnToIdentifyCandidates = () => {
     identifyAbortRef.current?.abort();
@@ -2362,6 +3013,7 @@ export function GeoMap({ onGeometryChange, layers, incraUf, resetNonce = 0, hide
     ++metricsRevision.current;
     setPolygons([]);
     setSelectedPolygonIds([]);
+    hiddenPolygonIdsRef.current.clear();
     vertexLabelSourceRef.current.clear();
     setGeometryMetrics({ areaHectares: null, perimeterMeters: null, vertices: 0 });
     setDrawKind(null);
@@ -2396,9 +3048,9 @@ export function GeoMap({ onGeometryChange, layers, incraUf, resetNonce = 0, hide
       if (extension === "ods") {
         const body = new FormData();
         body.append("file", file);
-        const response = await fetch(`${getApiUrl()}/technical-pieces/import-sigef-ods`, {
+        const response = await trackedFetch(`${getApiUrl()}/technical-pieces/import-sigef-ods`, {
           method: "POST", credentials: "include", body,
-        });
+        }, "Enviando a planilha SIGEF");
         const payload = await response.json().catch(() => null);
         if (!response.ok) throw new Error(typeof payload?.detail === "string"
           ? payload.detail : "Não foi possível importar a planilha SIGEF.");
@@ -2430,11 +3082,11 @@ export function GeoMap({ onGeometryChange, layers, incraUf, resetNonce = 0, hide
       } else {
         const body = new FormData();
         body.append("file", file);
-        const response = await fetch(`${getApiUrl()}/tools/convert-vector`, {
+        const response = await trackedFetch(`${getApiUrl()}/tools/convert-vector`, {
           method: "POST",
           credentials: "include",
           body,
-        });
+        }, "Enviando o arquivo vetorial");
         const payload = await response.json().catch(() => null);
         if (!response.ok) {
           throw new Error(
@@ -2687,7 +3339,7 @@ export function GeoMap({ onGeometryChange, layers, incraUf, resetNonce = 0, hide
     setMemorialLoading(true);
     try {
       const parcels = documentParcels();
-      const response = await fetch(`${getApiUrl()}/tools/memorial/docx`, {
+      const response = await trackedFetch(`${getApiUrl()}/tools/memorial/docx`, {
         method: "POST",
         credentials: "include",
         headers: { "Content-Type": "application/json" },
@@ -2704,7 +3356,7 @@ export function GeoMap({ onGeometryChange, layers, incraUf, resetNonce = 0, hide
           professional_override: documentProfessional,
           edited_memorial: editedMemorial,
         }),
-      });
+      }, "Gerando o memorial (DOCX)");
       if (!response.ok) {
         const payload = await response.json().catch(() => null);
         throw new Error(typeof payload?.detail === "string" ? payload.detail : "Falha no DOCX.");
@@ -2737,7 +3389,7 @@ export function GeoMap({ onGeometryChange, layers, incraUf, resetNonce = 0, hide
     }
     const capture = situationSnapshot ?? await captureMapSituation();
     const { raster_b64, raster_source } = capture;
-    const response = await fetch(`${getApiUrl()}/tools/plant-memorial/pdf`, {
+    const response = await trackedFetch(`${getApiUrl()}/tools/plant-memorial/pdf`, {
       method: "POST",
       credentials: "include",
       headers: { "Content-Type": "application/json" },
@@ -2768,7 +3420,7 @@ export function GeoMap({ onGeometryChange, layers, incraUf, resetNonce = 0, hide
             ? Number(customScale)
             : Number(scaleChoice),
       }),
-    });
+    }, "Gerando a planta e o memorial (PDF)");
     if (!response.ok) {
       const payload = await response.json().catch(() => null);
       const detail = payload?.detail;
@@ -2803,9 +3455,9 @@ export function GeoMap({ onGeometryChange, layers, incraUf, resetNonce = 0, hide
       throw new Error("ODS SIGEF bloqueada: vértice PS4 sem acurácia horizontal, altura elipsoidal confirmada ou sigmas individuais completos.");
     }
     if (!analysisId) throw new Error("Conclua uma análise espacial antes de exportar o ODS SIGEF.");
-    const response = await fetch(`${getApiUrl()}/analyses/${analysisId}/sigef-ods`, {
+    const response = await trackedFetch(`${getApiUrl()}/analyses/${analysisId}/sigef-ods`, {
       credentials: "include",
-    });
+    }, "Baixando a ODS SIGEF");
     if (!response.ok) {
       const payload = await response.json().catch(() => null);
       throw new Error(payload?.detail ?? "Não foi possível exportar o ODS SIGEF.");
@@ -2830,6 +3482,7 @@ export function GeoMap({ onGeometryChange, layers, incraUf, resetNonce = 0, hide
         type: "FeatureCollection", features: [],
       }, { dataProjection: "EPSG:4326", featureProjection: "EPSG:3857" });
       sourceRef.current.clear();
+      hiddenPolygonIdsRef.current.clear();
       sourceRef.current.addFeatures(features as Feature[]);
       polygonSequenceRef.current = Math.max(
         polygonSequenceRef.current,
@@ -2838,10 +3491,20 @@ export function GeoMap({ onGeometryChange, layers, incraUf, resetNonce = 0, hide
           return Number(id.match(/^POL-(\d+)$/)?.[1] ?? 0);
         }),
       );
+      // Peça com relatório TOPCON: sobras de importações antigas (não marcadas) saem ao abrir.
+      const keep = new Set(Array.isArray(snapshot.selected_ids) ? snapshot.selected_ids.map(String) : []);
+      if (Array.isArray(snapshot.topcon?.boundary) && snapshot.topcon.boundary.length >= 3) {
+        const prefixes = new Set(snapshot.topcon.boundary.map((p) => codePrefix(p.sigef_vertex_code || "")).filter(Boolean));
+        for (const feature of features as Feature[]) {
+          const id = String(feature.get("workPolygonId") ?? "");
+          if (!keep.has(id) && !/^TOPCON-/.test(id) && isOldImportedArea(feature, prefixes)) sourceRef.current.removeFeature(feature);
+        }
+      }
       setSelectedPolygonIds(Array.isArray(snapshot.selected_ids) ? snapshot.selected_ids : []);
       setImportedMetadata((snapshot.imported_sigef_metadata ?? null) as Record<string, string> | null);
       setLegalMetadata((snapshot.legal_metadata??{}) as Record<string,string>);
       setMemorialTitle(String(data.title ?? "Área analisada"));
+      setProjectName(typeof snapshot.project_name === "string" ? snapshot.project_name : "");
       setPlantHeading(String(data.plantHeading ?? "PLANTA GEORREFERENCIADA"));
       setMemorialHeading(String(data.memorialHeading ?? "MEMORIAL DESCRITIVO"));
       setMemorialOwner(String(data.owner ?? ""));
@@ -3050,14 +3713,97 @@ export function GeoMap({ onGeometryChange, layers, incraUf, resetNonce = 0, hide
           <span>Limpar</span>
         </button>
       </div>
-      {(measureMode || measureValue) && (
-        <div className="geo-measure-panel" role="status">
-          <strong>{measureValue || (measureMode === "LineString"
-            ? "Clique nos pontos e dê dois cliques para concluir a distância"
-            : "Clique nos vértices e dê dois cliques para concluir a área")}</strong>
-          <button type="button" onClick={() => { measureSourceRef.current.clear(); setMeasureValue(""); }}>Limpar medição</button>
-          <button type="button" onClick={() => setMeasureMode(null)}>Concluir</button>
-        </div>
+      {(measureMode || measurements.length > 0) && (
+        <aside className="geo-measure-panel geo-measure-pro" aria-label="Medições">
+          <header>
+            <button type="button" className="measure-panel-toggle" aria-expanded={measurePanelOpen}
+              onClick={() => setMeasurePanelOpen((open) => !open)}>
+              <Ruler size={15} />
+              <strong>Medições ({measurements.length})</strong>
+            </button>
+            <div>
+              {measureMode && <button type="button" onClick={() => setMeasureMode(null)}>Concluir</button>}
+              {measurements.length > 0 && (
+                <button type="button" onClick={clearMeasurements} title="Apagar todas as medições">Limpar</button>
+              )}
+            </div>
+          </header>
+          {measurePanelOpen && (
+            <>
+              {measureMode && (
+                <div className="measure-live" role="status" aria-live="polite">
+                  {liveMeasure ? (
+                    <>
+                      <span>Segmento {liveMeasure.count}: <strong>{formatLength(liveMeasure.segment)}</strong> · Az {formatAzimuth(liveMeasure.azimuth)}</span>
+                      <span>{measureMode === "Polygon" ? "Perímetro aberto" : "Total"}: <strong>{formatLength(liveMeasure.total)}</strong></span>
+                      {liveMeasure.area !== null && <span>Área: <strong>{formatArea(liveMeasure.area)}</strong></span>}
+                    </>
+                  ) : (
+                    <span>{measureMode === "LineString"
+                      ? "Clique no ponto inicial e vá clicando: cada clique fecha um segmento. Dois cliques ou Enter concluem."
+                      : "Clique nos vértices da área. Dois cliques ou Enter fecham o polígono."}</span>
+                  )}
+                  <small>Volte ao ponto inicial para fechar (o snap prende nele) · Backspace desfaz o último ponto · Esc cancela</small>
+                </div>
+              )}
+              {measurements.length > 0 && (
+                <ul className="measure-list">
+                  {measurements.map((item, itemIndex) => (
+                    <li key={item.id} className={item.visible ? "" : "is-hidden"}>
+                      <div className="measure-item-head">
+                        <input type="checkbox" checked={item.visible}
+                          aria-label={`Mostrar ${item.name}`}
+                          title="Marcar mostra no mapa; desmarcar oculta"
+                          onChange={(event) => toggleMeasurementVisible(item.id, event.target.checked)} />
+                        <button type="button" className="measure-name" onClick={() => zoomToMeasurement(item.id)} title="Aproximar no mapa">
+                          <strong>{item.name}</strong>
+                          <span>{item.area !== null
+                            ? `${formatArea(item.area)} · perímetro ${formatLength(item.total)}`
+                            : `${formatLength(item.total)} · ${item.segments.length} segmento(s)`}</span>
+                        </button>
+                        {item.area !== null && (
+                          <button type="button" onClick={() => measurementToPolygon(item.id)}
+                            title="Criar um polígono de trabalho com esta área" aria-label="Criar polígono">
+                            <Pentagon size={14} />
+                          </button>
+                        )}
+                        <button type="button" className="measure-remove" onClick={() => removeMeasurement(item.id)}
+                          title="Excluir medição" aria-label={`Excluir ${item.name}`}>
+                          <Trash2 size={14} />
+                        </button>
+                      </div>
+                      <details className="measure-segments-wrap" open={itemIndex === measurements.length - 1}>
+                      <summary>Segmentos e azimutes</summary>
+                      <table className="measure-segments">
+                        <thead><tr><th>Seg.</th><th>Distância</th><th>Azimute</th></tr></thead>
+                        <tbody>
+                          {item.segments.map((segment) => (
+                            <tr key={segment.index}>
+                              <td>{segment.index}</td>
+                              <td>{formatLength(segment.length)}</td>
+                              <td>{formatAzimuth(segment.azimuth)}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                      </details>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {measurements.length > 0 && (
+                <div className="measure-actions">
+                  <button type="button" onClick={copyMeasurements}>{measureCopied ? "Copiado" : "Copiar tabela"}</button>
+                  <button type="button" className="primary" onClick={() => activateDraw("Polygon")}
+                    title="Desenhar um polígono de trabalho com snap nas medições">
+                    <Pentagon size={13} /> Desenhar polígono sobre as medições
+                  </button>
+                </div>
+              )}
+              <small className="measure-note">Distâncias e azimutes geodésicos (Vincenty) e área elipsoidal no GRS80 / SIRGAS 2000.</small>
+            </>
+          )}
+        </aside>
       )}
       {!hideAdvancedTools && <div className="geo-advanced-tools" aria-label="Ferramentas avançadas">
         <button className={advancedPanel === "coordinates" ? "active" : ""} onClick={() => setAdvancedPanel((current) => current === "coordinates" ? null : "coordinates")} title="Inserir coordenadas manualmente"><MapPin size={18} /></button>
@@ -3130,11 +3876,16 @@ export function GeoMap({ onGeometryChange, layers, incraUf, resetNonce = 0, hide
                   aria-label={`Selecionar ${polygon.name}`}
                   type="checkbox"
                   checked={selectedPolygonIds.includes(polygon.id)}
-                  onChange={(event) => setSelectedPolygonIds((current) =>
-                    event.target.checked
-                      ? [...new Set([...current, polygon.id])]
-                      : current.filter((id) => id !== polygon.id)
-                  )}
+                  title="Marcar mostra o polígono no mapa; desmarcar oculta"
+                  onChange={(event) => {
+                    const checked = event.target.checked;
+                    setPolygonVisible(polygon.id, checked);
+                    setSelectedPolygonIds((current) =>
+                      checked
+                        ? [...new Set([...current, polygon.id])]
+                        : current.filter((id) => id !== polygon.id)
+                    );
+                  }}
                 />
                 <input
                   aria-label="Nome do polígono"
@@ -3271,6 +4022,11 @@ export function GeoMap({ onGeometryChange, layers, incraUf, resetNonce = 0, hide
         )}
         onRenamePolygon={setPolygonName}
         onAdoptTopconParcels={adoptTopconParcels}
+        onResetTopconWork={resetTopconWork}
+        onRemovePolygon={(id) => {
+          removePolygon(id); syncPolygonRegistry();
+          setSelectedPolygonIds((old) => old.filter((item) => item !== id));
+        }}
         onRenameVertex={renameVertex}
         onConfrontant={(id, index, value) => updateParcelVertexData(id, index, "confrontants", value)}
         memorialText={memorialText}
@@ -3286,6 +4042,7 @@ export function GeoMap({ onGeometryChange, layers, incraUf, resetNonce = 0, hide
         loadedPieceId={currentPieceId}
         loadedMemorialDraft={loadedMemorialDraft}
         loadedTopconDraft={loadedTopconDraft}
+        savedPdfDocumentId={lastGeneratedPdfId}
         loadedTopconRevision={loadedTopconRevision}
         sigefAvailable={Boolean(analysisId)}
       />
@@ -3442,6 +4199,63 @@ export function GeoMap({ onGeometryChange, layers, incraUf, resetNonce = 0, hide
                 </div>
               ))}
             </dl>
+          )}
+          <div className="feature-info-actions">
+            <button type="button" onClick={addIdentifiedToDownload}
+              title="Adiciona esta parcela à lista para baixar em SHP (.zip) ou KML">
+              <ListPlus size={15} /> Adicionar à seleção para download
+            </button>
+          </div>
+        </aside>
+      )}
+      {(downloadParcels.length > 0 || downloadError) && (
+        <aside className={`download-parcels-panel ${downloadPanelOpen ? "" : "collapsed"}`}
+          aria-label="Parcelas selecionadas para download">
+          <header>
+            <button type="button" className="download-parcels-toggle"
+              onClick={() => setDownloadPanelOpen((open) => !open)}
+              aria-expanded={downloadPanelOpen}>
+              <Download size={15} />
+              <strong>Parcelas para download ({downloadParcels.filter((item) => item.visible).length}/{downloadParcels.length})</strong>
+            </button>
+            <button type="button" onClick={clearDownloadParcels} aria-label="Limpar seleção" title="Limpar seleção">
+              <X size={16} />
+            </button>
+          </header>
+          {downloadPanelOpen && (
+            <>
+              <small>Use Identificar, clique numa parcela de qualquer base e escolha “Adicionar à seleção para download”. Somente as parcelas marcadas aparecem no mapa e entram no arquivo.</small>
+              <ul>
+                {downloadParcels.map((item) => (
+                  <li key={item.id}>
+                    <input type="checkbox" checked={item.visible}
+                      aria-label={`Mostrar e incluir ${item.name}`}
+                      title="Marcar mostra no mapa e inclui no download; desmarcar oculta"
+                      onChange={(event) => toggleDownloadParcel(item.id, event.target.checked)} />
+                    <button type="button" className="download-parcel-name"
+                      onClick={() => zoomToDownloadParcel(item.id)} title="Aproximar no mapa">
+                      <strong>{item.name}</strong>
+                      <span>{item.layer}</span>
+                    </button>
+                    <button type="button" onClick={() => removeDownloadParcel(item.id)}
+                      aria-label={`Remover ${item.name}`} title="Remover da seleção">
+                      <Trash2 size={14} />
+                    </button>
+                  </li>
+                ))}
+              </ul>
+              {downloadError && <p className="geo-tool-error" role="alert">{downloadError}</p>}
+              <div className="download-parcels-actions">
+                <button type="button" disabled={downloadBusy || !downloadParcels.some((item) => item.visible)}
+                  onClick={() => void downloadSelectedParcels("shp")}>
+                  <Download size={13} /> ZIP (SHP)
+                </button>
+                <button type="button" disabled={downloadBusy || !downloadParcels.some((item) => item.visible)}
+                  onClick={() => void downloadSelectedParcels("kml")}>
+                  <Download size={13} /> KML
+                </button>
+              </div>
+            </>
           )}
         </aside>
       )}

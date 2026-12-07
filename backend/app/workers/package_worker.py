@@ -306,6 +306,8 @@ def _process_vector(meta_path: Path) -> None:
             reference_date,
             layer_name,
             filename,
+            assume_crs=meta.get("assume_crs") or None,
+            encoding=meta.get("encoding") or None,
         )
 
         file_removed = False
