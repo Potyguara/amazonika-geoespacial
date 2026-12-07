@@ -3998,6 +3998,32 @@ export function PecasTecnicasWorkspace({
   const anyBusy=Boolean(actionBusy||pdfBusy||pb1Busy||verticalLoading||sigefParcelBusy||topconReviewBusy||pa2Busy||reviewedOdsBusy||workingOdsBusy||blankOdsBusy);
   const busyLabel=pdfBusy?"Gerando o PDF…":verticalLoading?"Convertendo altitudes…":topconReviewBusy?"Revisando o perímetro…":pa2Busy?"Calculando o vértice V…":(reviewedOdsBusy||workingOdsBusy||blankOdsBusy)?"Gerando a planilha ODS…":pb1Busy?"Processando PB1…":sigefParcelBusy?"Consultando parcelas SIGEF…":"Aguarde a conclusão da operação.";
   useEffect(()=>{const message=actionError||pdfError||topconError||verticalError||pa2Error||reviewedOdsError||workingOdsError||blankOdsError||actionFeedback||pb1Notice||sigmaImportFeedback||savedPieceNotice; if(message)setFloatingFeedback({message,error:Boolean(actionError||pdfError||topconError||verticalError||pa2Error||reviewedOdsError||workingOdsError||blankOdsError)});},[actionError,pdfError,topconError,verticalError,pa2Error,reviewedOdsError,workingOdsError,blankOdsError,actionFeedback,pb1Notice,sigmaImportFeedback,savedPieceNotice]);
+  // Hooks precisam vir antes do retorno antecipado (senão a tela fica branca ao abrir a peça).
+  // Plano de ajustes: confere a geometria com TODOS os ajustes juntos (um ajuste pode abrir outra sobreposição).
+  const planKeyNow = () => JSON.stringify(adjPlan) + "|" + (overlapReview?.signature ?? "");
+  const planCheckCurrent = () => !!planCheck && planCheck.key === planKeyNow();
+  const planBody = () => ({ parcels: parcelsForOds(), uf: municipalityUF.toLowerCase(),
+    replaced_parcel_ids: overlapReview?.replaced ?? [], plan: adjPlan });
+  const runPlanCheck = async () => {
+    if (planIsEmpty(adjPlan) || !overlapReview) { setPlanCheck(null); return; }
+    const key = planKeyNow();
+    setPlanBusy(true); setPlanError("");
+    try {
+      const res = await fetch(`${getApiUrl()}/technical-pieces/sigef/adjustment-plan/check`, {
+        method: "POST", credentials: "include", headers: { "Content-Type": "application/json" }, body: JSON.stringify(planBody()) });
+      const body = await res.json().catch(() => null);
+      if (!res.ok) throw new Error(typeof body?.detail === "string" ? body.detail : "Não foi possível conferir o plano de ajustes.");
+      setPlanCheck({ key, ready: body.ready, items: body.items, pending: body.pending, summary: body.summary });
+    } catch (e) { setPlanCheck(null); setPlanError(e instanceof Error ? e.message : "Falha ao conferir o plano."); }
+    finally { setPlanBusy(false); }
+  };
+  const planAutoKey = overlapReview ? planKeyNow() : "";
+  useEffect(() => {
+    if (!planAutoKey || planIsEmpty(adjPlan)) return;
+    const t = window.setTimeout(() => { void runPlanCheck(); }, 900);
+    return () => window.clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [planAutoKey]);
   if (!open) return null;
 
   const field = (label: string, key: keyof PecasData, placeholder = "") => {
@@ -4028,31 +4054,6 @@ export function PecasTecnicasWorkspace({
     }
   };
 
-  // Plano de ajustes: confere a geometria com TODOS os ajustes juntos (um ajuste pode abrir outra sobreposição).
-  const planKeyNow = () => JSON.stringify(adjPlan) + "|" + (overlapReview?.signature ?? "");
-  const planCheckCurrent = () => !!planCheck && planCheck.key === planKeyNow();
-  const planBody = () => ({ parcels: parcelsForOds(), uf: municipalityUF.toLowerCase(),
-    replaced_parcel_ids: overlapReview?.replaced ?? [], plan: adjPlan });
-  const runPlanCheck = async () => {
-    if (planIsEmpty(adjPlan) || !overlapReview) { setPlanCheck(null); return; }
-    const key = planKeyNow();
-    setPlanBusy(true); setPlanError("");
-    try {
-      const res = await fetch(`${getApiUrl()}/technical-pieces/sigef/adjustment-plan/check`, {
-        method: "POST", credentials: "include", headers: { "Content-Type": "application/json" }, body: JSON.stringify(planBody()) });
-      const body = await res.json().catch(() => null);
-      if (!res.ok) throw new Error(typeof body?.detail === "string" ? body.detail : "Não foi possível conferir o plano de ajustes.");
-      setPlanCheck({ key, ready: body.ready, items: body.items, pending: body.pending, summary: body.summary });
-    } catch (e) { setPlanCheck(null); setPlanError(e instanceof Error ? e.message : "Falha ao conferir o plano."); }
-    finally { setPlanBusy(false); }
-  };
-  const planAutoKey = overlapReview ? planKeyNow() : "";
-  useEffect(() => {
-    if (!planAutoKey || planIsEmpty(adjPlan)) return;
-    const t = window.setTimeout(() => { void runPlanCheck(); }, 900);
-    return () => window.clearTimeout(t);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [planAutoKey]);
   const generatePlanOds = async () => {
     const key = planKeyNow();
     setPlanBusy(true); setPlanSim(null);

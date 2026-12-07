@@ -166,3 +166,11 @@ test("V criado a partir de marco não herda HN oficial", async () => {
   const map = await readFile(new URL("../components/geo-map.tsx", import.meta.url), "utf8");
   assert.match(map, /derived_physical_official !== true/);
 });
+
+test("nenhum hook do workspace fica depois do retorno antecipado (tela branca ao abrir a peça)", async () => {
+  const ui = await read("components/pecas-tecnicas-workspace.tsx");
+  const start = ui.indexOf("export function PecasTecnicasWorkspace(");
+  const early = ui.indexOf("  if (!open) return null;", start);
+  assert.ok(start > 0 && early > start);
+  assert.doesNotMatch(ui.slice(early), /\buse(State|Effect|Ref|Memo|Callback|LayoutEffect)\(/);
+});
