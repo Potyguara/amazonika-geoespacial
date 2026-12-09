@@ -13,13 +13,15 @@ def _preview_point(p, s=0.02, su=0.03):
             "sigma_source": "Relatório GNSS"}
 
 
-def _snapshot(offset=5.0, chain_side="LEFT", edit=None):
+def _snapshot(offset=5.0, chain_side="LEFT", edit=None, offsets=None):
     pts = [P("P1", 0, 0, h=10), P("P2", 100, 0, h=11), P("P3", 100, 100, h=12), P("P4", 180, 140, h=13)]
     preview = [_preview_point(p) for p in pts]
     inputs = [{"name": p["name"], "latitude": p["latitude"], "longitude": p["longitude"],
                "easting_m": None, "northing_m": None, "sigma_e_m": 0.02, "sigma_n_m": 0.02,
                "ellipsoidal_height_m": p["ellipsoidal_height_m"], "sigma_h_m": 0.03} for p in pts]
-    result = offset_polyline(inputs, method="PA1", offset_m=offset, side=chain_side, offset_sigma_m=0.05,
+    kw = (dict(offsets_m=offsets, offset_sigmas_m=[0.05 if d else None for d in offsets]) if offsets
+          else dict(offset_m=offset, offset_sigma_m=0.05))
+    result = offset_polyline(inputs, method="PA1", side=chain_side, **kw,
                              utm_zone=22, hemisphere="N", sirgas2000_confirmed=True)
     calc_base = {**result, "chain_points": [p["name"] for p in pts], "generated_at": "2026-12-04T12:00:00Z"}
     calc_base.pop("vertices")
@@ -59,6 +61,14 @@ class PaReportTest(unittest.TestCase):
         detail = chain["result"]["_detail"]
         self.assertEqual(len(detail["labels"]), len(detail["sigmas"]))
         self.assertEqual(detail["labels"][-1], "d (afastamento)")
+
+    def test_zero_offset_point_in_report(self):
+        snap = _snapshot(offsets=[5.0, 0.0, 6.0, 5.0])
+        chain = collect_chains(snap)[0]
+        self.assertIsNone(chain["error"])
+        self.assertTrue(chain["result"]["vertices"][1]["is_support_point"])
+        pdf = build_pa_report("Fazenda Teste", "abc", snap)
+        self.assertTrue(pdf.startswith(b"%PDF"))
 
     def test_pdf_is_generated(self):
         pdf = build_pa_report("Fazenda Teste", "abc", _snapshot())

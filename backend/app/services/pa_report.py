@@ -453,7 +453,12 @@ def build_pa_report(title: str, piece_id: str, snapshot: dict) -> bytes:
             internal = 0 < k < n_pts - 1
             rows: list[tuple[str, str]] = [("head", f"Cálculo (SGL, d = {_n(d_used, 4)} m)")]
             e0, n0 = local[k][0], local[k][1]
-            if internal:
+            own_point = per_point and d_used == 0
+            if own_point:
+                rows = [("head", f"Afastamento 0: o vértice é o próprio ponto {_short(P)}"),
+                        ("mono", f"e_V = e({_short(P)}) = {_m(x, 4)} · n_V = n({_short(P)}) = {_m(y, 4)}")]
+                checks = []
+            elif internal:
                 n1, n2 = normals[k - 1], normals[k]
                 dot = n1[0] * n2[0] + n1[1] * n2[1]
                 pair = lambda a, b: f"{_m(a, 6)}{'−' if b < 0 else '+'}{_n(abs(b), 6)}"  # noqa: E731
@@ -473,16 +478,18 @@ def build_pa_report(title: str, piece_id: str, snapshot: dict) -> bytes:
                     ("mono", f"n_V = {_m(n0, 4)} + {_n(d_used, 4)} × {_m(nv[1], 6)} = {_m(y, 4)}"),
                 ]
                 checks = [(seg, nv)]
-            rows.append(("head2", "Conferência das distâncias às retas de apoio"))
+            if checks:
+                rows.append(("head2", "Conferência das distâncias às retas de apoio"))
             for seg, nv in checks:
                 dist = (x - e0) * nv[0] + (y - n0) * nv[1]
                 rows.append(("text", f"• dist. à reta {seg} = {_n(dist, 4)} m (resíduo {_m(dist - d_used, 4)})"))
-            used = [refs[j] for j in ref_idx]
+            used = [refs[k]] if own_point else [refs[j] for j in ref_idx]
             hv = vert["height_m"]
             sh = vert.get("sigma_h_m")
             rows.append(("text", f"h_V = {_m(hv)} m"
                          + (f" · σh = {_n(sh)} m" if sh is not None else "")
-                         + f" (média de {', '.join(_short(r['name']) for r in used)})"))
+                         + (f" (do próprio ponto {_short(P)})" if own_point
+                            else f" (média de {', '.join(_short(r['name']) for r in used)})")))
             rows.append(("text", f"φ = {_dms(vert['latitude'], 'N', 'S')} · λ = {_dms(vert['longitude'], 'E', 'W')}"))
             hn = _num(stored.get("derived_physical_altitude_m")) if stored else None
             if vert.get("easting_m") is not None:

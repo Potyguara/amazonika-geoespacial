@@ -140,7 +140,7 @@ type PaChainVertex = {
   easting_m: number; northing_m: number; longitude: number | null; latitude: number | null;
   height_m: number | null; height_source: string | null; reference_points?: string[];
   sigma_e_m: number | null; sigma_n_m: number | null; sigma_horizontal_m: number | null; sigma_h_m: number | null;
-  turn_angle_deg: number; miter_factor: number;
+  turn_angle_deg: number; miter_factor: number; is_support_point?: boolean;
 };
 type PaChainResult = {
   method: string; operation: "OFFSET_POLYLINE"; offset_m: number; side: string; offset_sigma_m: number | null;
@@ -2982,10 +2982,13 @@ export function PecasTecnicasWorkspace({
       let offsetsList: Array<number | null> | null = null, sigmasList: Array<number | null> | null = null;
       if (perPoint) {
         offsetsList = chain.points.map((name, i) => anchoredAt(i) ? null : num(chain.offsets?.[name] ?? ""));
-        const bad = chain.points.filter((name, i) => !anchoredAt(i) && !(Number.isFinite(offsetsList![i] as number) && (offsetsList![i] as number) > 0));
-        if (bad.length) throw new Error("Informe o afastamento medido (maior que zero) em: " + bad.join(", ") + ".");
-        sigmasList = chain.points.map((name, i) => anchoredAt(i) ? null : source === "DOC" ? 0 : num(chain.offsetSigmas?.[name] ?? ""));
-        const noSigma = chain.points.filter((name, i) => !anchoredAt(i) && !(Number.isFinite(sigmasList![i] as number) && (sigmasList![i] as number) > 0));
+        // 0 = o próprio ponto P é o vértice da divisa (decisão do Plinio, 09/12/2026).
+        const bad = chain.points.filter((name, i) => !anchoredAt(i) && !(Number.isFinite(offsetsList![i] as number) && (offsetsList![i] as number) >= 0));
+        if (bad.length) throw new Error("Informe o afastamento medido (0 = o próprio ponto é o vértice) em: " + bad.join(", ") + ".");
+        if (!offsetsList.some((d) => (d ?? 0) > 0)) throw new Error("Todos os afastamentos são zero: não há paralela a calcular.");
+        const ownPoint = (i: number) => !anchoredAt(i) && offsetsList![i] === 0;
+        sigmasList = chain.points.map((name, i) => anchoredAt(i) || ownPoint(i) ? null : source === "DOC" ? 0 : num(chain.offsetSigmas?.[name] ?? ""));
+        const noSigma = chain.points.filter((name, i) => !anchoredAt(i) && !ownPoint(i) && !(Number.isFinite(sigmasList![i] as number) && (sigmasList![i] as number) > 0));
         if (source === "MEDIDO" && noSigma.length) throw new Error("Informe o σ da medição (maior que zero) em: " + noSigma.join(", ") + ".");
       } else {
         if (!fromMark && (offset == null || !Number.isFinite(offset) || offset <= 0)) throw new Error("Informe o afastamento da paralela em metros.");
@@ -3048,6 +3051,11 @@ export function PecasTecnicasWorkspace({
     const anchorStart = Boolean(result.anchor_start), anchorEnd = Boolean(result.anchor_end);
     const innerIdx = idx.slice(anchorStart ? 1 : 0, anchorEnd ? idx.length - 1 : idx.length);
     const anchorAt = boundary.findIndex((p) => p.name === pa2InsertAfter);
+    const ownPoints = result.vertices.filter((v) => v.is_support_point).map((v) => v.support_point);
+    if (ownPoints.length && !replace) {
+      updatePaChain(chain.id, { error: "Os pontos " + ownPoints.join(", ") + " entram como vértices (afastamento 0): a cadeia precisa estar em sequência no perímetro e com a opção de substituir os pontos marcada." }, true);
+      return;
+    }
     if (!replace && anchorAt < 0) {
       updatePaChain(chain.id, { error: chain.replace
         ? "Os pontos da cadeia não estão em sequência no perímetro. Escolha abaixo após qual vértice inserir os V."
@@ -3069,6 +3077,8 @@ export function PecasTecnicasWorkspace({
     const template = (support: string) => boundary.find((p) => p.name === support) ?? boundary[Math.max(anchorAt, 0)];
     const vertices: TopconBoundaryPoint[] = result.vertices.map((v) => {
       const base = template(v.support_point);
+      // Afastamento 0: o próprio P rastreado continua no perímetro, com seus dados de campo.
+      if (v.is_support_point && base?.name === v.support_point) return base;
       const name = nextName();
       return {
         ...base, name, derived_physical_official: false,
@@ -3101,15 +3111,19 @@ export function PecasTecnicasWorkspace({
     } else {
       next = [...boundary.slice(0, anchorAt + 1), ...vertices, ...boundary.slice(anchorAt + 1)];
     }
+    // Os P de afastamento 0 entram em insertedNames (alinhados à sequência dos vértices) e em removed
+    // (para o desfazer devolver a ordem original); não contam como substituídos.
     const removedPoints = replace ? boundary.filter((_, i) => innerIdx.includes(i)) : [];
+    const newVertices = vertices.filter((v) => !ownPoints.includes(v.name));
     setTopconBoundary(next);
     resetInvalidations();
     updatePaChain(chain.id, { insertedNames: vertices.map((v) => v.name), removed: removedPoints, error: "" }, true);
     setPa2Error("");
-    setSavedPieceNotice(vertices.length + " vértice(s) V inseridos " + (replace
+    setSavedPieceNotice(newVertices.length + " vértice(s) V inseridos " + (replace
       ? "no lugar dos pontos " + removedPoints.map((p) => p.name).join(", ")
         + (anchorStart || anchorEnd ? "; " + [result.anchor_start, result.anchor_end].filter(Boolean).join(" e ") + " seguem como cantos fixos" : "")
       : "após " + pa2InsertAfter)
+      + (ownPoints.length ? "; " + ownPoints.join(", ") + " seguem como vértices (afastamento 0)" : "")
       + ". Confira identificação, h e sigmas na tabela antes de exportar.");
   };
   const addProvisionalPa2 = () => {
@@ -3229,7 +3243,10 @@ export function PecasTecnicasWorkspace({
   const replacedByVRecord: Record<string, string[]> = {};
   for (const chain of paChains) {
     if (!chain.insertedNames.length) continue;
-    for (const removed of chain.removed ?? []) replacedByVRecord[removed.name] = chain.insertedNames;
+    for (const removed of chain.removed ?? []) {
+      if (chain.insertedNames.includes(removed.name)) continue; // P de afastamento 0: continua como vértice
+      replacedByVRecord[removed.name] = chain.insertedNames;
+    }
   }
   const replacedByV = { has: (name: string) => name in replacedByVRecord, size: Object.keys(replacedByVRecord).length,
     keys: () => Object.keys(replacedByVRecord) };
@@ -6892,6 +6909,7 @@ export function PecasTecnicasWorkspace({
                                           offsetSigmas: Object.fromEntries(rows.map((n) => [n, chain.offsetSigmas?.[first] ?? ""])) })}>
                                         Usar o valor de {first} em todos os pontos</button>}
                                       <small>Cada V fica à distância medida no seu ponto, perpendicular aos segmentos que chegam a ele.
+                                        Afastamento 0 = o próprio ponto P é o vértice da divisa (não precisa de σ).
                                         Com valores diferentes a linha não é paralela: justifique o código de posicionamento no relatório.</small>
                                     </div>;
                                   })()}
@@ -6913,7 +6931,7 @@ export function PecasTecnicasWorkspace({
                                     <thead><tr><th>#</th><th>Apoio</th><th>E (m)</th><th>N (m)</th><th>σE</th><th>σN</th><th>σHz</th><th>h (m)</th><th>σh</th><th>Deflexão</th></tr></thead>
                                     <tbody>{r.vertices.map((v) => {
                                       const f = (x: number | null, d = 3) => x == null ? "—" : x.toLocaleString("pt-BR", { minimumFractionDigits: d, maximumFractionDigits: d });
-                                      return <tr key={v.sequence}><td>{v.sequence}</td><td>{v.support_point}</td>
+                                      return <tr key={v.sequence}><td>{v.sequence}</td><td>{v.support_point}{v.is_support_point ? " (o próprio ponto)" : ""}</td>
                                         <td>{f(v.easting_m)}</td><td>{f(v.northing_m)}</td><td>{f(v.sigma_e_m)}</td><td>{f(v.sigma_n_m)}</td>
                                         <td style={{color:v.sigma_horizontal_m!=null&&v.sigma_horizontal_m>0.5?"#b42318":undefined}}>{f(v.sigma_horizontal_m)}</td>
                                         <td title={"Média de " + (v.reference_points ?? []).join(", ")}>{f(v.height_m)}</td><td>{f(v.sigma_h_m)}</td><td>{f(v.turn_angle_deg, 1)}°</td></tr>;
