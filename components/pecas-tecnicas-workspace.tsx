@@ -855,7 +855,85 @@ class SketchBoundary extends Component<{ children: ReactNode }, { error: string 
 }
 const fmtLen = (m: number) => m < 1 ? `${Math.round(m * 100)} cm` : `${m.toLocaleString("pt-BR")} m`;
 
-export function OverlapSketch({ item, parcels, odsVertices = [], imagery = [], plan = EMPTY_PLAN, onPlan, onAddToPlan, paVertex, onPullBackV, onAdoptInPiece }: {
+export type CertifiedVertex = { code: string; longitude: number; latitude: number; ellipsoidal_height_m: number | null;
+  sigma_lon_m: number | null; sigma_lat_m: number | null; sigma_h_m: number | null; sigef_method: string | null };
+export type FollowCertifiedResult = {
+  adopt: Array<{ vertex: string; neighbor: CertifiedVertex; distance_m: number }>;
+  insert: Array<{ after: string; vertices: CertifiedVertex[] }>;
+  remove: string[]; skipped: string[]; certified_count: number; valid: boolean;
+  overlap_before_m2: number | null; overlap_after_m2: number | null; area_before_m2: number; area_after_m2: number | null;
+  missing_sigma: string[];
+};
+// Seguir a divisa certificada (decisão do Plinio, 10/12/2026; MTGIR 2.3.1): cola a lista de vértices
+// da parcela certificada (SIGEF) e o sistema adota os vértices dela no trecho comum, na própria peça.
+function FollowCertifiedPanel({ item, ring, onApply }: {
+  item: { other_geometry?: GeoJsonArea | null };
+  ring: Array<Record<string, unknown>>;
+  onApply: (r: FollowCertifiedResult) => string;
+}) {
+  const [text, setText] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [result, setResult] = useState<FollowCertifiedResult | null>(null);
+  const [msg, setMsg] = useState("");
+  const nf = (x: number | null | undefined, d = 2) => x == null ? "—" : x.toLocaleString("pt-BR", { maximumFractionDigits: d });
+  const run = async () => {
+    setBusy(true); setError(""); setResult(null); setMsg("");
+    try {
+      const res = await fetch(`${getApiUrl()}/technical-pieces/sigef/follow-certified`, {
+        method: "POST", credentials: "include", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ vertices: ring, certified_text: text, other_geometry: item.other_geometry ?? null }) });
+      const body = await res.json().catch(() => null);
+      if (!res.ok) throw new Error(typeof body?.detail === "string" ? body.detail : "Não foi possível calcular (HTTP " + res.status + ").");
+      setResult(body);
+    } catch (e) { setError(e instanceof Error ? e.message : "Falha no cálculo."); }
+    finally { setBusy(false); }
+  };
+  const nIns = result ? result.insert.reduce((a, i) => a + i.vertices.length, 0) : 0;
+  return <div className="pecas-card" style={{ display: "grid", gap: 6, border: "1px solid #7a3fb055" }}>
+    <strong>Seguir a divisa certificada</strong>
+    <small>No limite comum com parcela certificada, havendo concordância em campo, adotam-se os vértices dela (código, coordenadas,
+      precisões e método do SIGEF), sem novo rastreio (MTGIR 2.3.1, responsabilidade solidária). Abra a parcela no SIGEF, copie a
+      tabela de vértices (ou o CSV dela) e cole aqui.</small>
+    <textarea rows={5} value={text} onChange={e => { setText(e.target.value); setResult(null); setMsg(""); }}
+      placeholder={"Código  Longitude  σ  Latitude  σ  Altitude  σ  Método\nABCD-M-0001  -51°12'34,567\"  0,012  -0°03'21,123\"  0,015  12,34  0,03  PG6"}
+      style={{ fontFamily: "monospace", fontSize: 12 }} />
+    <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+      <button type="button" className="pecas-secondary" disabled={busy || !text.trim()} onClick={() => void run()}>
+        {busy ? "Calculando…" : "Calcular"}</button>
+      <label className="pecas-secondary" style={{ cursor: "pointer" }}>Abrir arquivo (.csv, .txt)
+        <input type="file" accept=".csv,.txt,text/plain,text/csv" style={{ display: "none" }} onChange={async e => {
+          const f = e.target.files?.[0]; e.target.value = ""; if (!f) return;
+          if (f.size > 400_000) { setError("Arquivo grande demais."); return; }
+          setText(await f.text()); setResult(null); setMsg(""); }} /></label>
+    </div>
+    {error && <small role="alert" style={{ color: "#8d4437" }}>{error}</small>}
+    {result && <>
+      <small>{result.certified_count} vértice(s) certificados lidos. {result.adopt.length} vértice(s) desta parcela viram do vizinho
+        {nIns ? `, ${nIns} vértice(s) do vizinho entram na divisa` : ""}{result.remove.length ? `, ${result.remove.length} saem (${result.remove.join(", ")})` : ""}.
+        {" "}Sobreposição com a certificada: {nf(result.overlap_before_m2)} → {nf(result.overlap_after_m2)} m². Área: {nf(result.area_before_m2)} → {nf(result.area_after_m2)} m².</small>
+      <div className="pecas-table-wrap"><table className="pecas-table">
+        <thead><tr><th>Nosso vértice</th><th>Passa a ser</th><th>Distância</th></tr></thead>
+        <tbody>
+          {result.adopt.map(a => <tr key={a.vertex}><td>{a.vertex}</td><td>{a.neighbor.code}</td><td>{nf(a.distance_m, 3)} m</td></tr>)}
+          {result.insert.flatMap(i => i.vertices.map(v => <tr key={"i" + v.code}><td>—</td><td>{v.code} (entra depois de {i.after})</td><td></td></tr>))}
+          {result.remove.map(c => <tr key={"r" + c}><td>{c}</td><td>sai (fica sobre a divisa certificada)</td><td></td></tr>)}
+        </tbody></table></div>
+      {result.skipped.length > 0 && <small>Trechos mantidos (a nossa linha se afasta da divisa certificada): {result.skipped.join(", ")}.</small>}
+      {result.missing_sigma.length > 0 && <small style={{ color: "#8a5a00" }}>Sem precisão (σ) na lista: {result.missing_sigma.slice(0, 6).join(", ")}
+        {result.missing_sigma.length > 6 ? "…" : ""}. Copie a tabela completa do SIGEF, com os σ.</small>}
+      {!result.valid && <small role="alert" style={{ color: "#8d4437" }}>O desenho resultante ficou inválido (cruzamento): confira a lista.</small>}
+      <div><button type="button" className="pecas-primary" disabled={!result.valid || (!result.adopt.length && !nIns && !result.remove.length)}
+        onClick={() => {
+          if (!window.confirm("Aplicar na peça? Os vértices listados passam a ser os da parcela certificada (código, coordenadas, σ e método do SIGEF). "
+            + "O credenciado confere a concordância em campo; não há novo rastreio.")) return;
+          setMsg(onApply(result)); setResult(null); }}>Aplicar na peça</button></div>
+    </>}
+    {msg && <small role="status" style={{ color: msg.startsWith("Não") ? "#8d4437" : "#1d6b4f", fontWeight: 600 }}>{msg}</small>}
+  </div>;
+}
+
+export function OverlapSketch({ item, parcels, odsVertices = [], imagery = [], plan = EMPTY_PLAN, onPlan, onAddToPlan, paVertex, onPullBackV, onAdoptInPiece, onFollowCertified }: {
   item: { overlap_geometry?: GeoJsonArea | null; other_geometry?: GeoJsonArea | null; vertex_hints?: VertexHint[];
     overlap_m2?: number; extent?: string; other_certified?: boolean; message?: string; gleba_outside?: boolean };
   parcels: Array<Array<{ code: string; lon: number; lat: number }>>;
@@ -871,6 +949,7 @@ export function OverlapSketch({ item, parcels, odsVertices = [], imagery = [], p
   paVertex?: (code: string) => { support: string; d: number; supportLL: [number, number]; vertexLL: [number, number] } | null;
   onPullBackV?: (code: string, newOffset: number) => Promise<string>;
   onAdoptInPiece?: (r: OverlapCorrection, adopted: Record<string, string>) => string;
+  onFollowCertified?: (original: Array<Record<string, unknown>>, r: FollowCertifiedResult) => string;
 }) {
   const [whole, setWhole] = useState(false);
   const [pullMsg, setPullMsg] = useState("");
@@ -1327,6 +1406,8 @@ export function OverlapSketch({ item, parcels, odsVertices = [], imagery = [], p
         if (!on && pending && !window.confirm("Há vértices mexidos que não foram confirmados. Sair do ajuste no desenho mesmo assim?")) return false;
         setManualMode(on); if (on) setWhole(false); return true; }}
       onManualReset={() => { setManual(() => ({})); setConfirmed({}); }} initialManual={hasPlan} />}
+    {onFollowCertified && item.other_certified && item.other_geometry && target.length >= 3
+      && <FollowCertifiedPanel item={item} ring={planVertices} onApply={r => onFollowCertified(original, r)} />}
   </div>;
 }
 
@@ -3214,6 +3295,100 @@ export function PecasTecnicasWorkspace({
       + " (" + v.displacement_m.toLocaleString("pt-BR", { maximumFractionDigits: 3 }) + " m)").join(", ")
       + ". Rode a análise de sobreposições de novo.";
   };
+  // "Seguir a divisa certificada": aplica na peça o resultado do servidor. Vértices nossos viram os do
+  // vizinho (código, coordenadas, σ, método e h do SIGEF), vértices do vizinho entram na divisa e os nossos
+  // que ficam sobre ela saem. O plano de ajustes perde o que foi resolvido; o histórico fica em adopted_from_certified.
+  const followCertifiedInPiece = (original: Array<Record<string, unknown>>, r: FollowCertifiedResult): string => {
+    const idOf = (v: Record<string, unknown>) => String(v.sigef_vertex_code ?? v.name ?? "");
+    const findB = (id: string) => topconBoundary.find((b) => (b.sigef_vertex_code || b.name) === id);
+    const ids = original.map(idOf);
+    const missing = ids.filter((id) => !findB(id));
+    if (missing.length) return "Não foi possível aplicar: vértice fora da peça (" + missing.slice(0, 3).join(", ") + ").";
+    const adoptMap = Object.fromEntries(r.adopt.map((a) => [a.vertex, a]));
+    const insertMap = Object.fromEntries(r.insert.map((i) => [i.after, i.vertices]));
+    const removeSet = new Set(r.remove);
+    const at = new Date().toISOString();
+    const used = new Set(topconBoundary.filter((b) => !ids.includes(b.sigef_vertex_code || b.name)).map((b) => b.sigef_vertex_code));
+    const clash = [...r.adopt.map((a) => a.neighbor.code), ...r.insert.flatMap((i) => i.vertices.map((v) => v.code))].filter((c) => used.has(c));
+    if (clash.length) return "Não foi possível aplicar: " + clash[0] + " já é usado por outro vértice da peça.";
+    const certFields = (c: CertifiedVertex, base: TopconBoundaryPoint) => {
+      const utm = lonLatToSirgasUtm(c.longitude, c.latitude);
+      const sameZone = topconPreview?.project.utm_zone == null || topconPreview.project.utm_zone === utm.zone;
+      const sl = c.sigma_lon_m, sa = c.sigma_lat_m;
+      return { sigef_vertex_code: c.code, longitude: c.longitude, latitude: c.latitude,
+        easting_m: sameZone ? utm.easting_m : base.easting_m, northing_m: sameZone ? utm.northing_m : base.northing_m,
+        ellipsoidal_height_m: c.ellipsoidal_height_m ?? base.ellipsoidal_height_m,
+        sigma_lon_m: sl, sigma_lat_m: sa, sigma_h_m: c.sigma_h_m, sigma_e_m: sl, sigma_n_m: sa, sigma_u_m: c.sigma_h_m,
+        sigma_hz_m: sl != null && sa != null ? Math.hypot(sl, sa) : null, sigma_reference_confirmed: sl != null && sa != null,
+        sigef_method: c.sigef_method ?? base.sigef_method, height_reference_confirmed: c.ellipsoidal_height_m != null || base.height_reference_confirmed,
+        derived_physical_altitude_m: null, derived_physical_model: null, derived_physical_official: false };
+    };
+    const out: TopconBoundaryPoint[] = [];
+    const keptInserts: Array<{ after: string; p: [number, number] }> = [];
+    let lastAdopted: TopconBoundaryPoint | null = null;
+    const noteRemoved = (code: string, lon: unknown, lat: unknown) => {
+      if (!lastAdopted) return;
+      const info = (lastAdopted as unknown as { adopted_from_certified: { replaced?: unknown[] } }).adopted_from_certified;
+      info.replaced = [...(info.replaced ?? []), { code, longitude: lon, latitude: lat }];
+    };
+    const pushNew = (c: CertifiedVertex, template: TopconBoundaryPoint) => {
+      const p = { ...template, ...certFields(c, template), name: c.code, derived_calculation: null,
+        adopted_from_certified: { neighbor_code: c.code, original_code: null, inserted: true, at } } as unknown as TopconBoundaryPoint;
+      out.push(p); lastAdopted = p;
+    };
+    for (const id of ids) {
+      const b = findB(id)!;
+      if (removeSet.has(id)) noteRemoved(id, b.longitude, b.latitude);
+      else if (adoptMap[id]) {
+        const a = adoptMap[id];
+        const p = { ...b, ...certFields(a.neighbor, b), derived_calculation: null,
+          adopted_from_certified: { neighbor_code: a.neighbor.code, original_code: b.sigef_vertex_code,
+            original: { latitude: b.latitude, longitude: b.longitude, easting_m: b.easting_m, northing_m: b.northing_m },
+            displacement_m: a.distance_m, at } } as unknown as TopconBoundaryPoint;
+        out.push(p); lastAdopted = p;
+      } else out.push(b);
+      const template = out[out.length - 1] ?? b;
+      for (const c of insertMap[id] ?? []) pushNew(c, template);
+      (adjPlan.inserts[id] ?? []).forEach((pt, k) => {
+        const nid = "NOVO:" + id + ":" + k;
+        const pos = adjPlan.moves[nid] ?? pt;
+        const tpl = out[out.length - 1] ?? b;
+        if (removeSet.has(nid)) noteRemoved(nid, pos[0], pos[1]);
+        else if (adoptMap[nid]) pushNew(adoptMap[nid].neighbor, tpl);
+        else keptInserts.push({ after: (out[out.length - 1]?.sigef_vertex_code || out[out.length - 1]?.name) ?? id, p: pos });
+        for (const c of insertMap[nid] ?? []) pushNew(c, out[out.length - 1] ?? tpl);
+      });
+    }
+    if (out.length < 3) return "Não foi possível aplicar: a parcela ficaria com menos de três vértices.";
+    // Mantém o início e o sentido que a peça já tinha (a lista da ODS começa no vértice mais ao norte).
+    const oldIdx = topconBoundary.map((b, i) => ids.includes(b.sigef_vertex_code || b.name) ? i : -1).filter((i) => i >= 0);
+    const oldIds = oldIdx.map((i) => topconBoundary[i].sigef_vertex_code || topconBoundary[i].name);
+    let seq = out;
+    if (oldIds.length >= 2) {
+      const p1 = ids.indexOf(oldIds[0]), p2 = ids.indexOf(oldIds[1]);
+      if ((p2 - p1 + ids.length) % ids.length === ids.length - 1) seq = [...seq].reverse();
+    }
+    const first = topconBoundary[oldIdx[0]];
+    const start = seq.findIndex((p) => p.name === first?.name);
+    if (start > 0) seq = [...seq.slice(start), ...seq.slice(0, start)];
+    setTopconBoundary((old) => {
+      const keep = old.filter((b) => !ids.includes(b.sigef_vertex_code || b.name));
+      const at0 = Math.min(oldIdx[0] ?? keep.length, keep.length);
+      return [...keep.slice(0, at0), ...seq, ...keep.slice(at0)];
+    });
+    setAdjPlan((old) => {
+      const gone = new Set([...r.adopt.map((a) => a.vertex), ...r.remove]);
+      const moves = Object.fromEntries(Object.entries(old.moves).filter(([c]) => !gone.has(c) && !(c.startsWith("NOVO:") && ids.some((id) => c.startsWith("NOVO:" + id + ":")))));
+      const inserts: Record<string, Array<[number, number]>> = Object.fromEntries(Object.entries(old.inserts).filter(([c]) => !ids.includes(c)));
+      for (const k of keptInserts) inserts[k.after] = [...(inserts[k.after] ?? []), k.p];
+      const adopted_codes = Object.fromEntries(Object.entries(old.adopted_codes).filter(([c]) => !gone.has(c)));
+      return { moves, inserts, removed: old.removed.filter((c) => !gone.has(c)), adopted_codes };
+    });
+    resetInvalidations();
+    const nIns = r.insert.reduce((a, i) => a + i.vertices.length, 0);
+    return `Aplicado na peça: ${r.adopt.length} vértice(s) adotado(s)` + (nIns ? `, ${nIns} vértice(s) do vizinho incluído(s)` : "")
+      + (r.remove.length ? `, ${r.remove.length} retirado(s)` : "") + ". Rode a análise de sobreposições de novo.";
+  };
   const pullBackPaVertex = async (code: string, newOffset: number): Promise<string> => {
     const info = paVertexInfo(code);
     const b = topconBoundary.find((p) => p.sigef_vertex_code === code || p.name === code);
@@ -4454,7 +4629,7 @@ export function PecasTecnicasWorkspace({
                         {sketchItem===idx&&i.overlap_geometry&&<SketchBoundary><OverlapSketch item={i} plan={adjPlan}
                           onPlan={moves=>setAdjPlan(old=>JSON.stringify(old.moves)===JSON.stringify(moves)?old:{...old,moves})}
                           onAddToPlan={(r,original,adopted)=>setAdjPlan(old=>mergeCorrection(old,original,r,adopted))}
-                          paVertex={paVertexInfo} onPullBackV={pullBackPaVertex} onAdoptInPiece={adoptCertifiedInPiece} parcels={(()=>{try{return parcelsForOds().map(pc=>pc.vertices.map(v=>({code:String(v.sigef_vertex_code||""),lon:Number(v.longitude),lat:Number(v.latitude)})));}catch{return [];}})()}
+                          paVertex={paVertexInfo} onPullBackV={pullBackPaVertex} onAdoptInPiece={adoptCertifiedInPiece} onFollowCertified={followCertifiedInPiece} parcels={(()=>{try{return parcelsForOds().map(pc=>pc.vertices.map(v=>({code:String(v.sigef_vertex_code||""),lon:Number(v.longitude),lat:Number(v.latitude)})));}catch{return [];}})()}
                           odsVertices={(()=>{try{return parcelsForOds().map(pc=>pc.vertices.map(v=>({sigef_vertex_code:v.sigef_vertex_code,name:v.name,longitude:v.longitude,latitude:v.latitude,boundary_type:v.boundary_type,sigef_method:v.sigef_method,parcel_number:pc.number})));}catch{return [];}})()}
                           imagery={[
                             ...(/^CBERS4A_WPM_PCA_RGB321_2026(?:1016|0815|0715)_214_113$/.test(ps4SceneId)?[{id:"cbers",label:"CBERS-4A WPM "+ps4SceneId.split("_")[4],url:getApiUrl()+"/inpe-cbers/tiles/"+ps4SceneId+"/{z}/{x}/{y}.png",maxZoom:18}]:[]),

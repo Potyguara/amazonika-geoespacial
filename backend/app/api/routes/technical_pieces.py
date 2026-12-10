@@ -385,6 +385,24 @@ def overlap_correction_route(
         raise HTTPException(422, str(exc)) from exc
 
 
+class FollowCertifiedInput(BaseModel):
+    vertices: list[dict] = Field(default_factory=list, min_length=3, max_length=5000)
+    certified_text: str = Field(default="", max_length=500_000)
+    other_geometry: dict | None = None
+    max_gap_m: float = Field(default=30.0, gt=0, le=200)
+
+
+@router.post("/sigef/follow-certified")
+def follow_certified_route(payload: FollowCertifiedInput, user: User = Depends(get_current_user)):
+    """Seguir a divisa certificada: adota os vértices do vizinho (MTGIR 2.3.1). Não altera a peça."""
+    from app.services.follow_certified import follow_certified, parse_certified_vertices
+    try:
+        certified = parse_certified_vertices(payload.certified_text)
+        return follow_certified(payload.vertices, certified, payload.other_geometry, payload.max_gap_m)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
 class VerticalConversionInput(BaseModel):
     points: list[dict] = Field(default_factory=list, max_length=5000)
     model: str = "hgeoHNOR2020"

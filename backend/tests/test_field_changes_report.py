@@ -56,6 +56,23 @@ class FieldChangesReportTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             build_field_report("t", "x", {}, {"items": [], "rings": [], "zone": "22N"}, None)
 
+    def test_follow_certified_changes(self):
+        parcels = [{"number": "1", "vertices": [
+            _v("CPBR-M-0001", -51.0, 0.0), _v("CPBR-M-0002", -50.999, 0.0),
+            _v("ABCD-M-0005", -50.999, 0.001, adopted_from_certified={
+                "neighbor_code": "ABCD-M-0005", "original_code": None, "inserted": True,
+                "replaced": [{"code": "CPBR-M-0010", "longitude": -50.9991, "latitude": 0.0008},
+                             {"code": "NOVO:CPBR-M-0002:0", "longitude": -50.9991, "latitude": 0.0009}]}),
+        ]}]
+        ch = collect_changes(parcels, None)
+        kinds = sorted((it["kind"], it["code"]) for it in ch["items"])
+        self.assertEqual(kinds, [("CERT_INCLUIDO", "ABCD-M-0005"), ("RETIRADO", "CPBR-M-0010")])
+        inc = next(it for it in ch["items"] if it["kind"] == "CERT_INCLUIDO")
+        self.assertIn("Não precisa ser rastreado", field_action(inc))
+        ret = next(it for it in ch["items"] if it["kind"] == "RETIRADO")
+        self.assertIn("parcela certificada", field_action(ret))
+        self.assertTrue(build_field_report("t", "x", {}, ch, None).startswith(b"%PDF"))
+
 
 if __name__ == "__main__":
     unittest.main()

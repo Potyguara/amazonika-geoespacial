@@ -27,15 +27,17 @@ from app.services.adjustment_plan import apply_plan
 KIND_LABEL = {
     "ADOTADO_PECA": "Adotado de parcela certificada",
     "ADOTADO_PLANO": "Adotar vértice do vizinho",
+    "CERT_INCLUIDO": "Vértice certificado incluído",
     "MOVIDO": "Relocar",
     "NOVO": "Implantar marco novo",
     "RETIRADO": "Retirado da parcela",
     "V_AFASTADO": "V da paralela afastado",
 }
-KIND_ORDER = ["NOVO", "MOVIDO", "ADOTADO_PECA", "ADOTADO_PLANO", "V_AFASTADO", "RETIRADO"]
+KIND_ORDER = ["NOVO", "MOVIDO", "ADOTADO_PECA", "CERT_INCLUIDO", "ADOTADO_PLANO", "V_AFASTADO", "RETIRADO"]
 KIND_COLOR = {
     "NOVO": colors.HexColor("#0b6e2e"), "MOVIDO": colors.HexColor("#0b5cad"),
     "ADOTADO_PECA": colors.HexColor("#7a3fb0"), "ADOTADO_PLANO": colors.HexColor("#7a3fb0"),
+    "CERT_INCLUIDO": colors.HexColor("#7a3fb0"),
     "V_AFASTADO": colors.HexColor("#b26a00"), "RETIRADO": colors.HexColor("#9a2a22"),
 }
 
@@ -132,11 +134,17 @@ def collect_changes(parcels: list[dict], plan: dict | None, support_points: dict
         for v in parcel.get("vertices") or []:
             code = _code(v)
             adopted = v.get("adopted_from_certified")
-            if isinstance(adopted, dict):
+            if isinstance(adopted, dict) and adopted.get("inserted"):
+                add("CERT_INCLUIDO", code, number, None, _ll(v), neighbor_code=str(adopted.get("neighbor_code") or code),
+                    height_m=_f(v.get("ellipsoidal_height_m")))
+            elif isinstance(adopted, dict):
                 add("ADOTADO_PECA", code, number, _ll(adopted.get("original")), _ll(v),
                     original_code=str(adopted.get("original_code") or ""),
                     neighbor_code=str(adopted.get("neighbor_code") or code),
                     tolerance_m=_f(adopted.get("tolerance_m")), height_m=_f(v.get("ellipsoidal_height_m")))
+            for old in (adopted or {}).get("replaced") or [] if isinstance(adopted, dict) else []:
+                if isinstance(old, dict) and not str(old.get("code") or "").startswith("NOVO:"):
+                    add("RETIRADO", str(old.get("code") or "?"), number, _ll(old), None, certified_line=True)
             calc = v.get("derived_calculation")
             if isinstance(calc, dict) and calc.get("operation") == "OFFSET_POLYLINE":
                 support = str(((calc.get("vertex") or {}).get("support_point")) or "")
@@ -203,6 +211,11 @@ def field_action(item: dict) -> str:
         txt = (f"V virtual (não é ocupado). Conferir a distância de {item.get('support')} até a divisa: "
                f"{_n(item.get('offset_to'))} m")
         return txt + (f" (antes {_n(item.get('offset_from'))} m)." if item.get("offset_from") is not None else ".")
+    if k == "CERT_INCLUIDO":
+        return (f"Vértice {item.get('neighbor_code')} da parcela certificada vizinha, incluído para seguir a divisa dela: "
+                "localizar o marco e conferir a concordância (MTGIR 2.3.1). Não precisa ser rastreado.")
+    if item.get("certified_line"):
+        return "Saiu da parcela: a divisa passa a seguir os vértices da parcela certificada. Não precisa ser ocupado."
     return "Deixa de ser vértice da parcela: não precisa ser ocupado."
 
 
@@ -215,7 +228,7 @@ def build_csv(changes: dict) -> bytes:
     for it in changes["items"]:
         a = it.get("after")
         if a:
-            name = it.get("neighbor_code") if it["kind"] in ("ADOTADO_PECA", "ADOTADO_PLANO") else it["code"]
+            name = it.get("neighbor_code") if it["kind"] in ("ADOTADO_PECA", "ADOTADO_PLANO", "CERT_INCLUIDO") else it["code"]
             w.writerow([name, f"{a['northing_m']:.3f}", f"{a['easting_m']:.3f}",
                         "" if it.get("height_m") is None else f"{it['height_m']:.3f}", it["kind"],
                         f"{a['latitude']:.9f}", f"{a['longitude']:.9f}", field_action(it)])
@@ -261,7 +274,7 @@ def _sketch(changes: dict, width: float, height: float = 95 * mm) -> Drawing | N
         label_at = a or b
         if label_at:
             x, y = xy(label_at)
-            label = it.get("neighbor_code") if it["kind"] in ("ADOTADO_PECA", "ADOTADO_PLANO") else it["code"]
+            label = it.get("neighbor_code") if it["kind"] in ("ADOTADO_PECA", "ADOTADO_PLANO", "CERT_INCLUIDO") else it["code"]
             d.add(String(x + 3, y + 3, str(label), fontSize=5.5, fillColor=col))
     return d
 
@@ -310,8 +323,9 @@ def build_field_report(title: str, piece_id: str, snapshot: dict, changes: dict,
     for it in items:
         a, b = it.get("after"), it.get("before")
         name = it["code"]
-        if it["kind"] in ("ADOTADO_PECA", "ADOTADO_PLANO"):
-            name = f"{it.get('neighbor_code')} (era {it.get('original_code') or it['code']})"
+        if it["kind"] in ("ADOTADO_PECA", "ADOTADO_PLANO", "CERT_INCLUIDO"):
+            name = (f"{it.get('neighbor_code')} (era {it.get('original_code') or it['code']})"
+                    if it["kind"] != "CERT_INCLUIDO" else str(it.get("neighbor_code")))
         rows.append([name, KIND_LABEL[it["kind"]],
                      _n(a["easting_m"]) if a else "—", _n(a["northing_m"]) if a else "—",
                      _n(it.get("displacement_m")), it.get("azimuth") or "—",
@@ -323,7 +337,7 @@ def build_field_report(title: str, piece_id: str, snapshot: dict, changes: dict,
     doc.section("O que fazer em cada vértice")
     for it in items:
         a, b = it.get("after"), it.get("before")
-        title_ = it.get("neighbor_code") if it["kind"] in ("ADOTADO_PECA", "ADOTADO_PLANO") else it["code"]
+        title_ = it.get("neighbor_code") if it["kind"] in ("ADOTADO_PECA", "ADOTADO_PLANO", "CERT_INCLUIDO") else it["code"]
         doc.subsection(f"{title_} — {KIND_LABEL[it['kind']]}")
         kv = [("Em campo", field_action(it)), ("Parcela", it.get("parcel") or "—")]
         if a:
