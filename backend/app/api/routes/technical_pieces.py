@@ -1585,6 +1585,21 @@ def pa_report_pdf(piece_id: UUID, db: Session = Depends(get_db), user: User = De
     })
 
 
+@router.get("/{piece_id}/pt/report.pdf")
+def pt_report_pdf(piece_id: UUID, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    """Memória de cálculo dos vértices P por irradiação (PT5) ou interseção linear (PT6)."""
+    from app.services.pt_report import build_pt_report
+    piece = _owned(piece_id, db, user)
+    try:
+        data = build_pt_report(piece.title, str(piece.id), piece.snapshot or {})
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    return Response(content=data, media_type="application/pdf", headers={
+        "Content-Disposition": 'attachment; filename="MEMORIA_CALCULO_PT5_PT6.pdf"',
+        "Cache-Control": "private, no-store",
+    })
+
+
 class FieldReportInput(BaseModel):
     parcels: list[dict] = Field(default_factory=list, min_length=1, max_length=50)
     plan: AdjustmentPlanInput | None = None

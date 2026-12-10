@@ -4011,6 +4011,20 @@ export function PecasTecnicasWorkspace({
     }catch(e){setActionError(e instanceof Error?e.message:"Falha no relatório de cálculo PA1.");}
     finally{setActionBusy(false);}
   };
+  // Memória de cálculo PT5/PT6 (irradiação / interseção linear), mesmo layout da PA1.
+  const hasPtVertices=topconBoundary.some(p=>["RADIATION","LINEAR_INTERSECTION"].includes(String((p.derived_calculation as {operation?:string}|null|undefined)?.operation??"")));
+  const downloadPtReport=async()=>{
+    setActionBusy(true);setActionError("");
+    try{
+      const id=await onSavePiece(editableMemorial.trim(),draftForSave());
+      const res=await trackedFetch(getApiUrl()+"/technical-pieces/"+id+"/pt/report.pdf",{credentials:"include",cache:"no-store"},"Gerando a memória de cálculo PT5/PT6");
+      if(!res.ok){const body=await res.json().catch(()=>null);throw new Error(typeof body?.detail==="string"?body.detail:"Memória de cálculo PT5/PT6 indisponível.");}
+      const blob=await res.blob();
+      downloadBlob(blob,`MEMORIA-CALCULO-PT5-PT6-${fileSlug(data.title)}.pdf`);
+      setSavedPieceNotice("Memória de cálculo PT5/PT6 gerada.");
+    }catch(e){setActionError(e instanceof Error?e.message:"Falha na memória de cálculo PT5/PT6.");}
+    finally{setActionBusy(false);}
+  };
   // Relatório de campo (pedido do Plinio, 10/12/2026): todos os vértices alterados na sobreposição.
   const hasFieldChanges=!planIsEmpty(adjPlan)||topconBoundary.some(b=>{
     const calc=b.derived_calculation as {offset_adjustments?:unknown[]}|null|undefined;
@@ -6222,6 +6236,9 @@ export function PecasTecnicasWorkspace({
               </button>
               {hasPaChainVertices && <button type="button" disabled={actionBusy} onClick={() => void downloadPaReport()}>
                 <FileText size={17} /> Relatório de cálculo PA1 (PDF)
+              </button>}
+              {hasPtVertices && <button type="button" disabled={actionBusy} onClick={() => void downloadPtReport()}>
+                <FileText size={17} /> Memória de cálculo PT5/PT6 (PDF)
               </button>}
               {pb1Draft.length > 0 && <button type="button" disabled={actionBusy} onClick={() => void downloadPb1Report()}>
                 <FileText size={17} /> Relatório técnico PB1 (PDF)
