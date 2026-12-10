@@ -94,3 +94,41 @@ class FollowCertifiedTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ContourTest(unittest.TestCase):
+    def _run(self, cert_xy, ours_xy, codes, **kw):
+        certs = [{"code": f"ABCD-M-{k:04d}", **dict(zip(("longitude", "latitude"), ll(x, y))), "ellipsoidal_height_m": 5.0,
+                  "sigma_lon_m": 0.01, "sigma_lat_m": 0.01, "sigma_h_m": 0.02, "sigef_method": "PG1"}
+                 for k, (x, y) in enumerate(cert_xy, 1)]
+        geom = mapping(Polygon([ll(x, y) for x, y in cert_xy]))
+        return follow_certified(ring(ours_xy, codes), certs, geom, mode="CONTOUR", **kw)
+
+    def test_cuts_corner_takes_corner_vertex(self):
+        r = self._run([(0, 0), (100, 0), (100, 100), (0, 100)],
+                      [(-200, 120), (-20, 120), (30, -20), (-200, -20)],
+                      ["A-M-0001", "A-M-0002", "A-M-0003", "A-M-0004"])
+        self.assertGreater(r["overlap_before_m2"], 500)
+        self.assertLess(r["overlap_after_m2"], 0.01)
+        # Entra pelo lado oeste perto do canto (0,100) e sai pelo sul perto de (0,0): contorna o lado oeste.
+        self.assertEqual([v["code"] for i in r["insert"] for v in i["vertices"]], ["ABCD-M-0004", "ABCD-M-0001"])
+        self.assertEqual(r["remove"], [])
+        more = self._run([(0, 0), (100, 0), (100, 100), (0, 100)],
+                         [(-200, 120), (-20, 120), (30, -20), (-200, -20)],
+                         ["A-M-0001", "A-M-0002", "A-M-0003", "A-M-0004"], extend_end=1)
+        self.assertEqual([v["code"] for i in more["insert"] for v in i["vertices"]], ["ABCD-M-0004", "ABCD-M-0001", "ABCD-M-0002"])
+
+    def test_contours_whole_side_and_removes_inner_points(self):
+        cert = [(0, 0), (100, 0), (100, 100), (0, 100), (-5, 70), (-5, 30)]
+        ours = [(-200, 120), (-10, 120), (3, 50), (-10, -20), (-200, -20)]
+        r = self._run(cert, ours, ["A-M-0001", "A-M-0002", "A-V-0003", "A-M-0004", "A-M-0005"])
+        self.assertEqual(r["remove"], ["A-V-0003"])
+        codes = [v["code"] for i in r["insert"] for v in i["vertices"]]
+        self.assertEqual(codes, ["ABCD-M-0005", "ABCD-M-0006"])
+        self.assertLess(r["overlap_after_m2"], 0.01)
+        self.assertTrue(r["valid"])
+
+    def test_no_crossing(self):
+        with self.assertRaises(ValueError):
+            self._run([(0, 0), (100, 0), (100, 100), (0, 100)],
+                      [(-200, 120), (-20, 120), (-20, -20), (-200, -20)], ["A-1", "A-2", "A-3", "A-4"])

@@ -109,8 +109,14 @@ def _code(v: dict) -> str:
 
 
 def follow_certified(ring: list[dict], certified: list[dict], other_geometry: dict | None,
-                     max_gap_m: float = 30.0) -> dict:
-    """Propõe seguir a divisa certificada. Não altera nada: o front aplica na peça depois do OK."""
+                     max_gap_m: float = 30.0, mode: str = "COINCIDENT", extend_start: int = 0,
+                     extend_end: int = 0) -> dict:
+    """Propõe seguir a divisa certificada. Não altera nada: o front aplica na peça depois do OK.
+
+    mode COINCIDENT: só onde vértices nossos caem na tolerância de vértices certificados.
+    mode CONTOUR: onde a nossa linha entra na parcela certificada, contorna toda a lateral
+    dela e assume os vértices certificados desse lado (pedido do Plinio, 10/12/2026).
+    """
     if len(ring) < 3:
         raise ValueError("A parcela precisa de ao menos três vértices.")
     if len(certified) < 3:
@@ -137,6 +143,9 @@ def follow_certified(ring: list[dict], certified: list[dict], other_geometry: di
         cpoly = Polygon([c["xy"] for c in certs])
     n = len(certs)
     cline = LineString([c["xy"] for c in certs] + [certs[0]["xy"]])
+
+    if mode == "CONTOUR":
+        return _contour(ring, ours, certs, cpoly, n, extend_start, extend_end)
 
     # 1) Âncoras: vértice nosso a até a tolerância do tipo de limite de um vértice certificado.
     best: dict[int, tuple[float, int]] = {}
@@ -219,6 +228,159 @@ def follow_certified(ring: list[dict], certified: list[dict], other_geometry: di
         "valid": valid,
         "overlap_before_m2": None if overlap_before is None else round(overlap_before, 2),
         "overlap_after_m2": None if overlap_after is None else round(overlap_after, 2),
+        "area_before_m2": round(before.area, 2),
+        "area_after_m2": round(after.area, 2) if after is not None else None,
+        "missing_sigma": sorted({c["code"] for c in certs if c.get("sigma_lon_m") is None or c.get("sigma_lat_m") is None}),
+    }
+
+
+def _pub(c: dict) -> dict:
+    return {k: c.get(k) for k in ("code", "longitude", "latitude", "ellipsoidal_height_m",
+                                  "sigma_lon_m", "sigma_lat_m", "sigma_h_m", "sigef_method")}
+
+
+def _contour(ring: list[dict], ours: list, certs: list[dict], cpoly: Polygon, n: int,
+             extend_start: int = 0, extend_end: int = 0) -> dict:
+    """Contorna a lateral da parcela certificada em cada trecho onde a nossa linha entra nela."""
+    m = len(ours)
+    inner = cpoly.buffer(-0.01)
+    tol = [vertex_tolerance_m(v.get("boundary_type"), v.get("boundary_detail")) for v in ring]
+    bad = [inner.contains(Point(p)) or cpoly.exterior.distance(Point(p)) <= tol[i] for i, p in enumerate(ours)]
+    if all(bad):
+        raise ValueError("Todos os vértices desta parcela estão sobre a parcela certificada.")
+
+    def affected(i: int) -> bool:
+        seg = LineString([ours[i], ours[(i + 1) % m]])
+        return bad[i] or bad[(i + 1) % m] or seg.intersection(inner).length > 0.01
+
+    if not any(affected(i) for i in range(m)):
+        raise ValueError("A nossa linha não entra na parcela certificada: não há lateral a contornar.")
+    # Trechos: sequências de lados afetados, começando e terminando em vértice nosso fora dela.
+    start = next(i for i in range(m) if not affected(i))
+    runs: list[tuple[int, int]] = []
+    i = (start + 1) % m
+    steps = 0
+    while steps < m:
+        if affected(i):
+            ia = i
+            while affected(i) and steps < m:
+                i = (i + 1) % m
+                steps += 1
+            runs.append((ia, i))
+        else:
+            i = (i + 1) % m
+            steps += 1
+    inserts: dict[int, list[int]] = {}
+    removes: set[int] = set()
+    boundary = cpoly.exterior
+    cert_pos = [boundary.project(Point(c["xy"])) for c in certs]
+
+    def edge_of(pt: Point) -> tuple[int, int]:
+        d = boundary.project(pt)
+        for k in range(n):
+            a, b = cert_pos[k], cert_pos[(k + 1) % n] if k + 1 < n else boundary.length
+            if a <= d <= b:
+                return k, (k + 1) % n
+        return n - 1, 0
+
+    def build(extra_ins: dict, extra_rem: set) -> list:
+        out = []
+        for i in range(m):
+            if i in removes or i in extra_rem:
+                continue
+            out.append(ours[i])
+            out.extend(certs[j]["xy"] for j in inserts.get(i, extra_ins.get(i, [])))
+        return out
+
+    for ia, ib in runs:
+        mid = [(ia + s) % m for s in range(1, (ib - ia) % m)]
+        path = LineString([ours[ia], *[ours[k] for k in mid], ours[ib]])
+        hits = path.intersection(boundary)
+        pts = [g for g in getattr(hits, "geoms", [hits]) if not g.is_empty]
+        pts = [p for g in pts for p in ([g] if g.geom_type == "Point" else [Point(c) for c in g.coords])]
+        if not pts:
+            pts = [Point(boundary.interpolate(boundary.project(Point(ours[k])))) for k in mid] or [Point(ours[ia])]
+        entry = min(pts, key=lambda p: path.project(p))
+        exit_ = max(pts, key=lambda p: path.project(p))
+        best = None
+        for je in set(edge_of(entry)):
+            for jx in set(edge_of(exit_)):
+                for step in (1, -1):
+                    seq, j = [je], je
+                    while j != jx and len(seq) <= n:
+                        j = (j + step) % n
+                        seq.append(j)
+                    if len(seq) > n:
+                        continue
+                    cand = build({ia: seq}, set(mid))
+                    if len(cand) < 3:
+                        continue
+                    poly = Polygon(cand)
+                    if not poly.is_valid:
+                        continue
+                    # Sem sobreposição primeiro; depois as pontas mais perto de onde a nossa linha
+                    # cruza a divisa (contorna a lateral sem avançar sobre o vizinho do lado).
+                    near = Point(certs[je]["xy"]).distance(entry) + Point(certs[jx]["xy"]).distance(exit_)
+                    key = (round(poly.intersection(cpoly).area, 1), round(near, 2), len(seq))
+                    if best is None or key < best[0]:
+                        best = (key, seq, step)
+        if best is None:
+            continue
+        seq, step = best[1], best[2]
+        # Pedido do usuário: estender o contorno além das pontas, enquanto não criar sobreposição.
+        for _ in range(max(0, extend_start)):
+            j = (seq[0] - step) % n
+            if j in seq:
+                break
+            cand = build({ia: [j, *seq]}, set(mid))
+            if len(cand) < 3 or not Polygon(cand).is_valid or Polygon(cand).intersection(cpoly).area > best[0][0] + 0.01:
+                break
+            seq = [j, *seq]
+        for _ in range(max(0, extend_end)):
+            j = (seq[-1] + step) % n
+            if j in seq:
+                break
+            cand = build({ia: [*seq, j]}, set(mid))
+            if len(cand) < 3 or not Polygon(cand).is_valid or Polygon(cand).intersection(cpoly).area > best[0][0] + 0.01:
+                break
+            seq = [*seq, j]
+        removes.update(mid)
+        inserts[ia] = seq
+
+    # Ponta do trecho que já está no vértice certificado: adota em vez de repetir o ponto.
+    adopt: list[dict] = []
+    for ia, js in list(inserts.items()):
+        if js and math.dist(ours[ia], certs[js[0]]["xy"]) <= tol[ia]:
+            adopt.append({"vertex": _code(ring[ia]), "neighbor": _pub(certs[js[0]]),
+                          "distance_m": round(math.dist(ours[ia], certs[js[0]]["xy"]), 3)})
+            inserts[ia] = js[1:]
+    for ia, ib in runs:
+        js = inserts.get(ia)
+        if js and ib not in removes and math.dist(ours[ib], certs[js[-1]]["xy"]) <= tol[ib]:
+            adopt.append({"vertex": _code(ring[ib]), "neighbor": _pub(certs[js[-1]]),
+                          "distance_m": round(math.dist(ours[ib], certs[js[-1]]["xy"]), 3)})
+            inserts[ia] = js[:-1]
+    adopted_xy = {a["vertex"]: a for a in adopt}
+    new_xy = []
+    for i in range(m):
+        if i in removes:
+            continue
+        a = adopted_xy.get(_code(ring[i]))
+        new_xy.append(next(c["xy"] for c in certs if c["code"] == a["neighbor"]["code"]) if a else ours[i])
+        new_xy.extend(certs[j]["xy"] for j in inserts.get(i, []))
+    before = Polygon(ours)
+    after = Polygon(new_xy) if len(new_xy) >= 3 else None
+    valid = bool(after is not None and after.is_valid)
+    return {
+        "mode": "CONTOUR",
+        "adopt": adopt,
+        "insert": [{"after": _code(ring[i]), "vertices": [_pub(certs[j]) for j in js]} for i, js in inserts.items() if js],
+        "remove": [_code(ring[i]) for i in sorted(removes)],
+        "skipped": [],
+        "certified_count": n,
+        "valid": valid,
+        "overlap_before_m2": round(before.intersection(cpoly).area, 2) if before.is_valid else None,
+        "overlap_after_m2": round(after.intersection(cpoly).area, 2) if valid else None,
         "area_before_m2": round(before.area, 2),
         "area_after_m2": round(after.area, 2) if after is not None else None,
         "missing_sigma": sorted({c["code"] for c in certs if c.get("sigma_lon_m") is None or c.get("sigma_lat_m") is None}),
