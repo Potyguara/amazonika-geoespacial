@@ -168,3 +168,30 @@ export function tilesForView(west: number, south: number, east: number, north: n
   }
   return [];
 }
+
+/**
+ * Recuo de um V de paralela (PA1) ao longo da reta apoio→V até sair das áreas vizinhas.
+ * P = ponto de apoio, V = vértice calculado (metros locais). Devolve a nova distância apoio→V
+ * (t) que deixa V do lado de fora com a folga `gap` medida perpendicular à divisa cruzada,
+ * ou null se V não está dentro de nenhuma área ou se seria preciso passar do apoio.
+ */
+export function pullBackAlongRay(P: Pt, V: Pt, rings: Pt[][], gap: number): { t: number; length: number } | null {
+  const L = Math.hypot(V[0] - P[0], V[1] - P[1]);
+  if (L < 1e-6 || !rings.some((r) => pointInRing(V, r))) return null;
+  const ux = (V[0] - P[0]) / L, uy = (V[1] - P[1]) / L;
+  let best: { t: number; sin: number } | null = null;
+  for (const r of rings) {
+    for (let i = 0; i < r.length; i++) {
+      const c = r[i], d = r[(i + 1) % r.length];
+      const k = crossT(P, V, c, d);
+      if (k == null) continue;
+      const ex = d[0] - c[0], ey = d[1] - c[1], el = Math.hypot(ex, ey);
+      if (el < 1e-9) continue;
+      const sin = Math.abs(ux * ey - uy * ex) / el;
+      if (!best || k * L > best.t) best = { t: k * L, sin };
+    }
+  }
+  if (!best) return null; // P também está dentro: recuar até o apoio não resolve
+  const t = best.t - Math.max(0, gap) / Math.max(best.sin, 0.2);
+  return t > 0.01 ? { t, length: L } : null;
+}

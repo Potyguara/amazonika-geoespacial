@@ -170,6 +170,7 @@ export function Pa2WitnessMap({ points, selected, intersection, onPick,
           style: (feature) => new Style({
             stroke: new Stroke({ color: "#e11d48", width: 3 }),
             image: new CircleStyle({
+              declutterMode: "obstacle",
               radius: 7, fill: new Fill({ color: "#fff1f2" }),
               stroke: new Stroke({ color: "#be123c", width: 2 }),
             }),
@@ -197,7 +198,9 @@ export function Pa2WitnessMap({ points, selected, intersection, onPick,
                 color: overlay === "computed" ? "#be123c" : overlay === "chain" ? "#94a3b8" : isLine ? "#f97316" : "#0e7490",
                 width: 3, lineDash: overlay === "computed" ? [8, 5] : undefined,
               }),
+              // "obstacle": a bolinha aparece em qualquer zoom; só as etiquetas que se encostam somem.
               image: new CircleStyle({
+                declutterMode: "obstacle",
                 radius: isV ? 9 : chosen ? 8 : 6,
                 fill: new Fill({ color: isV ? "#f97316" : chosen ? "#0e7490" : "#ffffff" }),
                 stroke: new Stroke({ color: "#064e3b", width: 2 }),

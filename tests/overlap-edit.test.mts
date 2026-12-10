@@ -1,7 +1,7 @@
 // node --experimental-strip-types --test tests/overlap-edit.test.mts
 import assert from "node:assert/strict";
 import test from "node:test";
-import { intersectionArea, selfIntersects, offsetSide, segmentTouches, type Pt } from "../lib/overlap-edit.ts";
+import { intersectionArea, selfIntersects, offsetSide, segmentTouches, pullBackAlongRay, type Pt } from "../lib/overlap-edit.ts";
 
 const sq = (x0: number, y0: number, s: number): Pt[] => [[x0, y0], [x0 + s, y0], [x0 + s, y0 + s], [x0, y0 + s]];
 
@@ -40,4 +40,16 @@ test("encostar na divisa com folga e blocos da imagem", async () => {
   const t = tilesForView(-51.3745, 0.2162, -51.3740, 0.2166, 0.02, 20);
   assert.ok(t.length > 0 && t.length <= 80 && t.every(b => b.z === 20 && b.west < b.east && b.south < b.north));
   for (const b of t) assert.ok(b.east > -51.3745 && b.west < -51.3740);
+});
+
+test("V de paralela recua na reta apoio→V até sair da vizinha com folga", () => {
+  const viz: Pt[] = [[-10, 5], [10, 5], [10, 20], [-10, 20]];
+  const r = pullBackAlongRay([0, 0], [0, 10], [viz], 0.1)!;
+  assert.ok(Math.abs(r.t - 4.9) < 1e-9);
+  assert.equal(r.length, 10);
+  // reta oblíqua (45°): a folga perpendicular pede recuo maior ao longo da reta
+  const o = pullBackAlongRay([0, 0], [8, 8], [viz], 0.1)!;
+  assert.ok(Math.abs(o.t - (5 * Math.SQRT2 - 0.1 * Math.SQRT2)) < 1e-9);
+  assert.equal(pullBackAlongRay([0, 0], [0, 4], [viz], 0.1), null); // V fora: nada a fazer
+  assert.equal(pullBackAlongRay([0, 6], [0, 10], [viz], 0.1), null); // apoio dentro: não resolve
 });
