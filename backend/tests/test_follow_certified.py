@@ -163,3 +163,44 @@ class ContourFallbackTest(unittest.TestCase):
         self.assertEqual(r["mode"], "COINCIDENT")
         self.assertEqual(sorted(a["neighbor"]["code"] for a in r["adopt"]), ["ABCD-M-0001", "ABCD-M-0004", "ABCD-M-0005"])
         self.assertEqual(len(r["ring"]), 5)
+
+
+RAQ = [("WGFG-M-0001", 300, 300), ("WGFG-M-0009", 0, 300), ("WGFG-V-0021", 5, 150), ("WGFG-V-0020", 5, 120),
+       ("WGFG-V-0019", -10, 50), ("WGFG-V-0018", -35, -60), ("WGFG-M-0008", -30, -80), ("WGFG-M-0007", 40, -90)]
+
+
+class FollowFullSideTest(unittest.TestCase):
+    """Caso Fazenda Raquel: a nossa linha só encosta em 2 vértices e depois se afasta da lateral."""
+
+    def setUp(self):
+        self.certs = [{"code": c, **dict(zip(("longitude", "latitude"), ll(x, y))), "ellipsoidal_height_m": 1.0,
+                       "sigma_lon_m": 0.01, "sigma_lat_m": 0.01, "sigma_h_m": 0.02, "sigef_method": "PG1"} for c, x, y in RAQ]
+        self.geom = mapping(Polygon([ll(x, y) for _, x, y in RAQ]))
+        self.ours = ring([(0.1, 300.1), (5.05, 150.05), (-200, -100), (-300, 400), (0, 500)],
+                         ["NOVO:A:1", "NOVO:A:2", "CPBR-M-0010", "CPBR-M-0011", "CPBR-M-0012"])
+
+    def test_full_side_takes_whole_lateral(self):
+        r = follow_certified(self.ours, self.certs, self.geom, mode="FULL")
+        self.assertEqual(r["lateral"], ["WGFG-M-0009", "WGFG-V-0021", "WGFG-V-0020", "WGFG-V-0019", "WGFG-V-0018", "WGFG-M-0008"])
+        self.assertEqual({a["vertex"]: a["neighbor"]["code"] for a in r["adopt"]},
+                         {"NOVO:A:1": "WGFG-M-0009", "NOVO:A:2": "WGFG-V-0021"})
+        self.assertEqual([(i["after"], [v["code"] for v in i["vertices"]]) for i in r["insert"]],
+                         [("NOVO:A:2", ["WGFG-V-0020", "WGFG-V-0019", "WGFG-V-0018", "WGFG-M-0008"])])
+        self.assertEqual(r["remove"], [])
+        self.assertTrue(r["valid"])
+        self.assertLess(r["overlap_after_m2"], 0.1)
+        self.assertGreater(r["area_after_m2"], r["area_before_m2"])
+
+    def test_full_side_user_range(self):
+        r = follow_certified(self.ours, self.certs, self.geom, mode="FULL", full_from="WGFG-M-0009", full_to="WGFG-M-0007")
+        codes = [v["code"] for i in r["insert"] for v in i["vertices"]]
+        self.assertEqual(codes[-1], "WGFG-M-0007")
+        self.assertIn("WGFG-M-0008", codes)
+        self.assertLess(r["overlap_after_m2"], 0.1)
+
+    def test_crossing_mode_unchanged(self):
+        # "Só onde a linha cruza": não avança pela lateral até V-0018/M-0008.
+        r = follow_certified(self.ours, self.certs, self.geom, mode="CONTOUR")
+        codes = [v["code"] for i in r["insert"] for v in i["vertices"]] + [a["neighbor"]["code"] for a in r["adopt"]]
+        self.assertNotIn("WGFG-V-0018", codes)
+        self.assertNotIn("WGFG-M-0008", codes)

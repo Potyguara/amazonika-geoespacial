@@ -863,7 +863,8 @@ export type FollowCertifiedResult = {
   insert: Array<{ after: string; vertices: CertifiedVertex[] }>;
   remove: string[]; skipped: string[]; certified_count: number; valid: boolean;
   overlap_before_m2: number | null; overlap_after_m2: number | null; area_before_m2: number; area_after_m2: number | null;
-  missing_sigma: string[]; mode?: "CONTOUR" | "COINCIDENT"; ring?: Array<[number, number]>;
+  missing_sigma: string[]; mode?: "CONTOUR" | "COINCIDENT" | "FULL"; ring?: Array<[number, number]>;
+  full_from?: string; full_to?: string; lateral?: string[]; certified_order?: string[];
 };
 // Seguir a divisa certificada (decisão do Plinio, 10/12/2026; MTGIR 2.3.1): cola a lista de vértices
 // da parcela certificada (SIGEF) e o sistema adota os vértices dela no trecho comum, na própria peça.
@@ -879,20 +880,24 @@ function FollowCertifiedPanel({ item, ring, onApply, onPreview }: {
   const [result, setResult] = useState<FollowCertifiedResult | null>(null);
   const [msg, setMsg] = useState("");
   // Pergunta ao usuário (pedido do Plinio, 10/12/2026): contornar toda a lateral da certificada e assumir os vértices dela?
-  const [mode, setMode] = useState<"CONTOUR" | "COINCIDENT">("CONTOUR");
+  // Duas opções (Plinio, 10/12/2026): só onde a linha cruza/encosta, ou a lateral inteira do confrontante.
+  const [mode, setMode] = useState<"CONTOUR" | "FULL">("CONTOUR");
   const [extStart, setExtStart] = useState(0);
   const [extEnd, setExtEnd] = useState(0);
+  const [range, setRange] = useState<[string, string] | null>(null);
   const nf = (x: number | null | undefined, d = 2) => x == null ? "—" : x.toLocaleString("pt-BR", { maximumFractionDigits: d });
-  const run = async (ext: [number, number] = [extStart, extEnd]) => {
+  const run = async (ext: [number, number] = [extStart, extEnd], rng: [string, string] | null = range) => {
     setBusy(true); setError(""); setResult(null); setMsg(""); onPreview?.(null);
     try {
       const res = await fetch(`${getApiUrl()}/technical-pieces/sigef/follow-certified`, {
         method: "POST", credentials: "include", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ vertices: ring, certified_text: text, other_geometry: item.other_geometry ?? null,
-          mode, extend_start: mode === "CONTOUR" ? ext[0] : 0, extend_end: mode === "CONTOUR" ? ext[1] : 0 }) });
+          mode, extend_start: mode === "CONTOUR" ? ext[0] : 0, extend_end: mode === "CONTOUR" ? ext[1] : 0,
+          full_from: mode === "FULL" && rng ? rng[0] : null, full_to: mode === "FULL" && rng ? rng[1] : null }) });
       const body = await res.json().catch(() => null);
       if (!res.ok) throw new Error(typeof body?.detail === "string" ? body.detail : "Não foi possível calcular (HTTP " + res.status + ").");
       setResult(body); onPreview?.(Array.isArray(body?.ring) ? body.ring : null);
+      if (body?.mode === "FULL" && body.full_from && body.full_to) setRange([body.full_from, body.full_to]);
     } catch (e) { setError(e instanceof Error ? e.message : "Falha no cálculo."); }
     finally { setBusy(false); }
   };
@@ -903,19 +908,20 @@ function FollowCertifiedPanel({ item, ring, onApply, onPreview }: {
       precisões e método do SIGEF), sem novo rastreio (MTGIR 2.3.1, responsabilidade solidária). Abra a parcela no SIGEF, copie a
       tabela de vértices (ou o CSV dela) e cole aqui.</small>
     <fieldset style={{ border: "none", padding: 0, margin: 0, display: "grid", gap: 2 }}>
-      <legend style={{ fontWeight: 600, fontSize: 13 }}>Quer contornar toda a lateral da parcela certificada e assumir os vértices dela?</legend>
+      <legend style={{ fontWeight: 600, fontSize: 13 }}>Como seguir a parcela certificada?</legend>
       <label className="pecas-check" style={{ margin: 0 }}><input type="radio" checked={mode === "CONTOUR"}
-        onChange={() => { setMode("CONTOUR"); setResult(null); setMsg(""); }} />
-        Sim: onde a nossa linha entra na certificada, ela passa a contornar a lateral dela, pelos vértices certificados (os nossos que ficam dentro ou sobre ela saem)</label>
-      <label className="pecas-check" style={{ margin: 0 }}><input type="radio" checked={mode === "COINCIDENT"}
-        onChange={() => { setMode("COINCIDENT"); setResult(null); setMsg(""); }} />
-        Não: só trocar os nossos vértices que coincidem (dentro da tolerância) com vértices dela</label>
+        onChange={() => { setMode("CONTOUR"); setRange(null); setResult(null); setMsg(""); onPreview?.(null); }} />
+        Só onde a nossa linha cruza ou encosta: contorna a certificada pelos vértices dela apenas no trecho da sobreposição
+        (ou troca os nossos vértices que coincidem com os dela)</label>
+      <label className="pecas-check" style={{ margin: 0 }}><input type="radio" checked={mode === "FULL"}
+        onChange={() => { setMode("FULL"); setRange(null); setResult(null); setMsg(""); onPreview?.(null); }} />
+        Contornar a lateral inteira do confrontante certificado, assumindo todos os vértices dela (você pode ajustar o início e o fim)</label>
     </fieldset>
     <textarea rows={5} value={text} onChange={e => { setText(e.target.value); setResult(null); setMsg(""); }}
       placeholder={"Código  Longitude  σ  Latitude  σ  Altitude  σ  Método\nABCD-M-0001  -51°12'34,567\"  0,012  -0°03'21,123\"  0,015  12,34  0,03  PG6"}
       style={{ fontFamily: "monospace", fontSize: 12 }} />
     <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-      <button type="button" className="pecas-secondary" disabled={busy || !text.trim()} onClick={() => { setExtStart(0); setExtEnd(0); void run([0, 0]); }}>
+      <button type="button" className="pecas-secondary" disabled={busy || !text.trim()} onClick={() => { setExtStart(0); setExtEnd(0); setRange(null); void run([0, 0], null); }}>
         {busy ? "Calculando…" : "Calcular"}</button>
       <label className="pecas-secondary" style={{ cursor: "pointer" }}>Abrir arquivo (.csv, .txt)
         <input type="file" accept=".csv,.txt,text/plain,text/csv" style={{ display: "none" }} onChange={async e => {
@@ -935,9 +941,19 @@ function FollowCertifiedPanel({ item, ring, onApply, onPreview }: {
         <tbody>
           {result.adopt.map(a => <tr key={a.vertex}><td>{a.vertex}</td><td>{a.neighbor.code}</td><td>{nf(a.distance_m, 3)} m</td></tr>)}
           {result.insert.flatMap(i => i.vertices.map(v => <tr key={"i" + v.code}><td>—</td><td>{v.code} (entra depois de {i.after})</td><td></td></tr>))}
-          {result.remove.map(c => <tr key={"r" + c}><td>{c}</td><td>sai (fica sobre a divisa certificada)</td><td></td></tr>)}
+          {result.remove.map(c => <tr key={"r" + c}><td>{c}</td><td>{result.mode === "FULL" ? "sai (a divisa passa a ser a lateral certificada)" : "sai (fica sobre a divisa certificada)"}</td><td></td></tr>)}
         </tbody></table></div>
-      {mode === "CONTOUR" && <small style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+      {result.mode === "FULL" && result.certified_order && range && <small style={{ display: "grid", gap: 4 }}>
+        <span>Lateral assumida ({result.lateral?.length ?? 0} vértices): {result.lateral?.join(" → ")}</span>
+        <span style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+          Do vértice
+          <select value={range[0]} disabled={busy} onChange={e => { const r: [string, string] = [e.target.value, range[1]]; setRange(r); if (r[0] !== r[1]) void run(undefined, r); }}>
+            {result.certified_order.map(c => <option key={c} value={c}>{c}</option>)}</select>
+          até o vértice
+          <select value={range[1]} disabled={busy} onChange={e => { const r: [string, string] = [range[0], e.target.value]; setRange(r); if (r[0] !== r[1]) void run(undefined, r); }}>
+            {result.certified_order.map(c => <option key={c} value={c}>{c}</option>)}</select>
+          <span>(o sistema escolhe o sentido pela divisa que não cria sobreposição)</span></span></small>}
+      {mode === "CONTOUR" && result.mode === "CONTOUR" && <small style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
         Estender o contorno pela lateral certificada:
         <button type="button" className="pecas-secondary" style={{ padding: "1px 8px" }} disabled={busy}
           onClick={() => { const v = extStart + 1; setExtStart(v); void run([v, extEnd]); }}>+1 vértice no início</button>

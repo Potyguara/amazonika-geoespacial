@@ -390,9 +390,11 @@ class FollowCertifiedInput(BaseModel):
     certified_text: str = Field(default="", max_length=500_000)
     other_geometry: dict | None = None
     max_gap_m: float = Field(default=30.0, gt=0, le=200)
-    mode: Literal["COINCIDENT", "CONTOUR"] = "COINCIDENT"
+    mode: Literal["COINCIDENT", "CONTOUR", "FULL"] = "COINCIDENT"
     extend_start: int = Field(default=0, ge=0, le=50)
     extend_end: int = Field(default=0, ge=0, le=50)
+    full_from: str | None = Field(default=None, max_length=60)
+    full_to: str | None = Field(default=None, max_length=60)
 
 
 @router.post("/sigef/follow-certified")
@@ -402,7 +404,8 @@ def follow_certified_route(payload: FollowCertifiedInput, user: User = Depends(g
     try:
         certified = parse_certified_vertices(payload.certified_text)
         return follow_certified(payload.vertices, certified, payload.other_geometry, payload.max_gap_m,
-                                mode=payload.mode, extend_start=payload.extend_start, extend_end=payload.extend_end)
+                                mode=payload.mode, extend_start=payload.extend_start, extend_end=payload.extend_end,
+                                full_from=payload.full_from, full_to=payload.full_to)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
 
