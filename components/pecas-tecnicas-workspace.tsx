@@ -726,7 +726,8 @@ function OverlapCorrectionPanel({ item, vertices, planVertices, onResult, onAddT
   const run = async () => {
     setBusy(true); setError(""); setAdded(false); if (!isManual) { setResult(null); onResult(null); }
     try {
-      const m = isManual ? 0 : Number(margin.replace(",", "."));
+      // Adotar o vértice do vizinho é sem folga: a divisa passa a ser a dele.
+      const m = isManual || adopt ? 0 : Number(margin.replace(",", "."));
       if (!Number.isFinite(m) || m < 0 || m > 5) throw new Error("Informe o afastamento de segurança entre 0 e 5 m.");
       const res = await fetch(`${getApiUrl()}/technical-pieces/sigef/overlap-correction`, {
         method: "POST", credentials: "include", headers: { "Content-Type": "application/json" },
@@ -770,8 +771,8 @@ function OverlapCorrectionPanel({ item, vertices, planVertices, onResult, onAddT
           <option value="RECORTAR">Recortar pela divisa (inserir vértices novos)</option>
           <option value="MANUAL">Ajustar no desenho (arrastar os vértices)</option>
         </select></label>
-      {!isManual && <><label style={{ display: "grid", gap: 4 }}>Afastamento de segurança da divisa (m)
-        <input inputMode="decimal" value={margin} onChange={e => setMargin(e.target.value)} style={{ width: 110 }} /></label>
+      {!isManual && <>{!adopt && <label style={{ display: "grid", gap: 4 }}>Afastamento de segurança da divisa (m)
+        <input inputMode="decimal" value={margin} onChange={e => setMargin(e.target.value)} style={{ width: 110 }} /></label>}
       <button type="button" className="pecas-primary" disabled={busy || !item.other_geometry || vertices.length < 3} onClick={run}>
         {busy ? "Calculando..." : "Corrigir sobreposição"}</button></>}
       {isManual && <button type="button" className="pecas-secondary" disabled={!Object.keys(manual).length} onClick={() => onManualReset?.()}>
@@ -785,7 +786,7 @@ function OverlapCorrectionPanel({ item, vertices, planVertices, onResult, onAddT
       : option === "PROPRIOS"
       ? "Vértices próprios: os seus marcos saem da outra área (até a divisa dela, mais o afastamento de segurança). Se a divisa vizinha entrar entre dois marcos, o lado inteiro recua paralelo até não sobrar sobreposição. Nenhum vértice da vizinha é adotado."
       : item.other_certified
-        ? "A outra parcela é certificada: quando o vértice dela estiver dentro da tolerância, adote coordenadas e código dela com concordância em campo (MTGIR 2.3.1, responsabilidade solidária). Fora da tolerância, o sistema usa vértice próprio."
+        ? "A outra parcela é certificada: quando o vértice dela estiver dentro da tolerância, adote coordenadas e código dela com concordância em campo (MTGIR 2.3.1, responsabilidade solidária). Fora da tolerância, o sistema usa vértice próprio encostado na divisa. Se a sua linha corta a certificada, prefira o quadro “Seguir a divisa certificada”, acima."
         : "A outra parcela é apenas georreferenciada: adote o vértice dela se concordar em campo; havendo divergência, use vértice próprio (MTGIR 2.3.1). Fora da tolerância, o sistema usa vértice próprio."}
       {adopt && " Ao adotar, o vértice precisa levar o código do vizinho (o SIGEF informa qual na simulação); com o código da sua parcela o SIGEF recusa."}
       {mismatch && <strong style={{ color: "#8d4437" }}> Atenção: a outra parcela {item.other_certified ? "é" : "não é"} certificada.</strong>}</small>
@@ -862,14 +863,15 @@ export type FollowCertifiedResult = {
   insert: Array<{ after: string; vertices: CertifiedVertex[] }>;
   remove: string[]; skipped: string[]; certified_count: number; valid: boolean;
   overlap_before_m2: number | null; overlap_after_m2: number | null; area_before_m2: number; area_after_m2: number | null;
-  missing_sigma: string[];
+  missing_sigma: string[]; mode?: "CONTOUR" | "COINCIDENT"; ring?: Array<[number, number]>;
 };
 // Seguir a divisa certificada (decisão do Plinio, 10/12/2026; MTGIR 2.3.1): cola a lista de vértices
 // da parcela certificada (SIGEF) e o sistema adota os vértices dela no trecho comum, na própria peça.
-function FollowCertifiedPanel({ item, ring, onApply }: {
+function FollowCertifiedPanel({ item, ring, onApply, onPreview }: {
   item: { other_geometry?: GeoJsonArea | null };
   ring: Array<Record<string, unknown>>;
   onApply: (r: FollowCertifiedResult) => string;
+  onPreview?: (ring: Array<[number, number]> | null) => void;
 }) {
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
@@ -882,7 +884,7 @@ function FollowCertifiedPanel({ item, ring, onApply }: {
   const [extEnd, setExtEnd] = useState(0);
   const nf = (x: number | null | undefined, d = 2) => x == null ? "—" : x.toLocaleString("pt-BR", { maximumFractionDigits: d });
   const run = async (ext: [number, number] = [extStart, extEnd]) => {
-    setBusy(true); setError(""); setResult(null); setMsg("");
+    setBusy(true); setError(""); setResult(null); setMsg(""); onPreview?.(null);
     try {
       const res = await fetch(`${getApiUrl()}/technical-pieces/sigef/follow-certified`, {
         method: "POST", credentials: "include", headers: { "Content-Type": "application/json" },
@@ -890,7 +892,7 @@ function FollowCertifiedPanel({ item, ring, onApply }: {
           mode, extend_start: mode === "CONTOUR" ? ext[0] : 0, extend_end: mode === "CONTOUR" ? ext[1] : 0 }) });
       const body = await res.json().catch(() => null);
       if (!res.ok) throw new Error(typeof body?.detail === "string" ? body.detail : "Não foi possível calcular (HTTP " + res.status + ").");
-      setResult(body);
+      setResult(body); onPreview?.(Array.isArray(body?.ring) ? body.ring : null);
     } catch (e) { setError(e instanceof Error ? e.message : "Falha no cálculo."); }
     finally { setBusy(false); }
   };
@@ -923,6 +925,8 @@ function FollowCertifiedPanel({ item, ring, onApply }: {
     </div>
     {error && <small role="alert" style={{ color: "#8d4437" }}>{error}</small>}
     {result && <>
+      <small style={{ color: "#6a2fb0", fontWeight: 600 }}>Prévia no desenho acima: linha roxa tracejada.
+        {mode === "CONTOUR" && result.mode === "COINCIDENT" ? " A nossa linha não entra mais na certificada: só serão atualizados os vértices que coincidem com os dela." : ""}</small>
       <small>{result.certified_count} vértice(s) certificados lidos. {result.adopt.length} vértice(s) desta parcela viram do vizinho
         {nIns ? `, ${nIns} vértice(s) do vizinho entram na divisa` : ""}{result.remove.length ? `, ${result.remove.length} saem (${result.remove.join(", ")})` : ""}.
         {" "}Sobreposição com a certificada: {nf(result.overlap_before_m2)} → {nf(result.overlap_after_m2)} m². Área: {nf(result.area_before_m2)} → {nf(result.area_after_m2)} m².</small>
@@ -950,7 +954,8 @@ function FollowCertifiedPanel({ item, ring, onApply }: {
         onClick={() => {
           if (!window.confirm("Aplicar na peça? Os vértices listados passam a ser os da parcela certificada (código, coordenadas, σ e método do SIGEF). "
             + "O credenciado confere a concordância em campo; não há novo rastreio.")) return;
-          setMsg(onApply(result)); setResult(null); }}>Aplicar na peça</button></div>
+          setMsg(onApply(result)); setResult(null); }}>Aplicar na peça</button>
+        {" "}<button type="button" className="pecas-secondary" onClick={() => { setResult(null); onPreview?.(null); }}>Descartar</button></div>
     </>}
     {msg && <small role="status" style={{ color: msg.startsWith("Não") ? "#8d4437" : "#1d6b4f", fontWeight: 600 }}>{msg}</small>}
   </div>;
@@ -1040,6 +1045,8 @@ export function OverlapSketch({ item, parcels, odsVertices = [], imagery = [], p
     return () => { el.removeEventListener("wheel", onWheel); ro?.disconnect(); };
   }, []);
   const [correction, setCorrection] = useState<OverlapCorrection | null>(null);
+  // Prévia do "Seguir a divisa certificada": anel novo desenhado antes de aplicar.
+  const [followPreview, setFollowPreview] = useState<Array<[number, number]> | null>(null);
   const hasPlan = !planIsEmpty(plan);
   const [manualMode, setManualMode] = useState(hasPlan);
   const [manual, setManualRaw] = useState<Record<string, [number, number]>>(plan.moves);
@@ -1262,6 +1269,10 @@ export function OverlapSketch({ item, parcels, odsVertices = [], imagery = [], p
       {!manualMode && overlap.map((r, k) => <path key={"x" + k} d={path(r)} fill="#c0392b88" stroke="#a5281b" strokeWidth={1.5} />)}
       {manualMode && proposed.length >= 3 && other.map((_, k) => <path key={"lx" + k} d={path(proposed)} clipPath={`url(#ov-clip-${k})`} fill="#c0392b99" stroke="none" />)}
       {proposed.length >= 3 && <path d={path(proposed)} fill="none" stroke={manualMode ? "#0b5cad" : "#d9822b"} strokeWidth={2} strokeDasharray="6 4" />}
+      {followPreview && followPreview.length >= 3 && <>
+        <path d={path(followPreview)} fill="#b06bff22" stroke="#b06bff" strokeWidth={3} strokeDasharray="8 4" />
+        {followPreview.map(([lo, la], k) => <circle key={"fp" + k} cx={X(lo)} cy={Y(la)} r={3.5} fill="#b06bff" stroke="#fff" strokeWidth={1} />)}
+      </>}
       {manualMode && proposed.map((p, i) => { if (!editableSeg(i)) return null; const q = proposed[(i + 1) % proposed.length];
         return <line key={"sg" + i} x1={X(p[0])} y1={Y(p[1])} x2={X(q[0])} y2={Y(q[1])} stroke="#0b5cad" strokeOpacity={0.35} strokeWidth={12}
           style={{ cursor: "move" }} onPointerDown={e => { e.preventDefault(); e.stopPropagation(); (e.target as Element).setPointerCapture?.(e.pointerId);
@@ -1421,6 +1432,9 @@ export function OverlapSketch({ item, parcels, odsVertices = [], imagery = [], p
           <td>{h.tolerance_m.toLocaleString("pt-BR", { maximumFractionDigits: 2 })} m</td>
           <td style={{ whiteSpace: "normal", minWidth: 220 }}>{how}</td></tr>;
       })}</tbody></table></div>}
+    {onFollowCertified && item.other_certified && item.other_geometry && target.length >= 3
+      && <FollowCertifiedPanel item={item} ring={planVertices} onPreview={setFollowPreview}
+        onApply={r => { setFollowPreview(null); return onFollowCertified(original, r); }} />}
     {item.other_geometry && target.length >= 3 && <OverlapCorrectionPanel item={item} vertices={target} planVertices={planVertices} onResult={setCorrection}
       onAddToPlan={onAddToPlan ? (r, adopted) => onAddToPlan(r, original, adopted) : undefined}
       onAdoptInPiece={onAdoptInPiece}
@@ -1429,8 +1443,6 @@ export function OverlapSketch({ item, parcels, odsVertices = [], imagery = [], p
         if (!on && pending && !window.confirm("Há vértices mexidos que não foram confirmados. Sair do ajuste no desenho mesmo assim?")) return false;
         setManualMode(on); if (on) setWhole(false); return true; }}
       onManualReset={() => { setManual(() => ({})); setConfirmed({}); }} initialManual={hasPlan} />}
-    {onFollowCertified && item.other_certified && item.other_geometry && target.length >= 3
-      && <FollowCertifiedPanel item={item} ring={planVertices} onApply={r => onFollowCertified(original, r)} />}
   </div>;
 }
 
@@ -2493,6 +2505,21 @@ export function PecasTecnicasWorkspace({
     void calculateVertical();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [topconBoundary]);
+  // Depois do "Seguir a divisa certificada": remonta a parcela com os vértices novos e refaz a análise.
+  const followRefresh = useRef(false);
+  const followReview = useRef(false);
+  useEffect(() => {
+    if (!followRefresh.current) return;
+    followRefresh.current = false;
+    if (adoptTopconGeometry(true)) followReview.current = true;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [topconBoundary]);
+  useEffect(() => {
+    if (!followReview.current) return;
+    followReview.current = false;
+    void runOverlapReview();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [polygons]);
   const recoverLocalDraft = () => {
     if (!localRecovery) return;
     applyTopconDraft(localRecovery.draft);
@@ -3364,10 +3391,13 @@ export function PecasTecnicasWorkspace({
       if (removeSet.has(id)) noteRemoved(id, b.longitude, b.latitude);
       else if (adoptMap[id]) {
         const a = adoptMap[id];
+        // Já era do vizinho (ex.: colou de novo a lista para trazer os σ): mantém o histórico.
+        const prev = (b as unknown as { adopted_from_certified?: { neighbor_code?: string } }).adopted_from_certified;
         const p = { ...b, ...certFields(a.neighbor, b), derived_calculation: null,
-          adopted_from_certified: { neighbor_code: a.neighbor.code, original_code: b.sigef_vertex_code,
-            original: { latitude: b.latitude, longitude: b.longitude, easting_m: b.easting_m, northing_m: b.northing_m },
-            displacement_m: a.distance_m, at } } as unknown as TopconBoundaryPoint;
+          adopted_from_certified: prev && prev.neighbor_code === a.neighbor.code ? { ...prev, refreshed_at: at }
+            : { neighbor_code: a.neighbor.code, original_code: b.sigef_vertex_code,
+              original: { latitude: b.latitude, longitude: b.longitude, easting_m: b.easting_m, northing_m: b.northing_m },
+              displacement_m: a.distance_m, at } } as unknown as TopconBoundaryPoint;
         out.push(p); lastAdopted = p;
       } else out.push(b);
       const template = out[out.length - 1] ?? b;
@@ -3408,9 +3438,11 @@ export function PecasTecnicasWorkspace({
       return { moves, inserts, removed: old.removed.filter((c) => !gone.has(c)), adopted_codes };
     });
     resetInvalidations();
+    followRefresh.current = true;
     const nIns = r.insert.reduce((a, i) => a + i.vertices.length, 0);
     return `Aplicado na peça: ${r.adopt.length} vértice(s) adotado(s)` + (nIns ? `, ${nIns} vértice(s) do vizinho incluído(s)` : "")
-      + (r.remove.length ? `, ${r.remove.length} retirado(s)` : "") + ". Rode a análise de sobreposições de novo.";
+      + (r.remove.length ? `, ${r.remove.length} retirado(s)` : "")
+      + ". A parcela foi remontada e a análise de sobreposições está sendo refeita sozinha; não precisa clicar em “Corrigir sobreposição”.";
   };
   const pullBackPaVertex = async (code: string, newOffset: number): Promise<string> => {
     const info = paVertexInfo(code);

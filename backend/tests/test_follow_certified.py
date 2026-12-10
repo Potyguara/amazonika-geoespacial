@@ -132,3 +132,34 @@ class ContourTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self._run([(0, 0), (100, 0), (100, 100), (0, 100)],
                       [(-200, 120), (-20, 120), (-20, -20), (-200, -20)], ["A-1", "A-2", "A-3", "A-4"])
+
+
+class SigefCsvTest(unittest.TestCase):
+    def test_parse_sigef_csv_download(self):
+        text = (
+            "PARCELA;CODIGO;METODO_POSICIONAMENTO;TIPO_VERTICE;SIGMA_X;SIGMA_Y;SIGMA_Z;LADO;INDICE;X;Y;Z;GEOMETRIA_WKT;\n"
+            "d19d3018-034b-4231-bf81-4312e7186fbb;WGP6-M-0001;PG1;M;0,01;0,02;0,03;EXTERNO;1;503684,60;46666,18;6,1;"
+            "POINT (-50.9676017789787 0.422280012477);\n"
+            "d19d3018-034b-4231-bf81-4312e7186fbb;WGP6-M-0002;PG6;M;0,05;0,06;0,07;EXTERNO;2;503191,27;45762,20;-1,45;"
+            "POINT (-50.9713201186 0.4140285)\n"
+            "d19d3018-034b-4231-bf81-4312e7186fbb;WGP6-M-0099;PG1;M;0,01;0,01;0,01;INTERNO;3;1;1;1;POINT (-50.97 0.41)\n"
+        )
+        vs = parse_certified_vertices(text)
+        self.assertEqual([v["code"] for v in vs], ["WGP6-M-0001", "WGP6-M-0002"])
+        a = vs[0]
+        self.assertAlmostEqual(a["longitude"], -50.9676017789787)
+        self.assertAlmostEqual(a["latitude"], 0.422280012477)
+        self.assertEqual((a["sigma_lon_m"], a["sigma_lat_m"], a["sigma_h_m"], a["ellipsoidal_height_m"], a["sigef_method"]),
+                         (0.01, 0.02, 0.03, 6.1, "PG1"))
+        self.assertEqual(vs[1]["ellipsoidal_height_m"], -1.45)
+
+
+class ContourFallbackTest(unittest.TestCase):
+    def test_already_contoured_refreshes_coincident(self):
+        certs = cert_list()
+        ours = ring([(-100, 0), (0, 0), (-5, 50), (0, 100), (-100, 100)],
+                    ["CPBR-M-0001", "ABCD-M-0001", "ABCD-M-0005", "ABCD-M-0004", "CPBR-M-0004"])
+        r = follow_certified(ours, certs, cert_geom(), mode="CONTOUR")
+        self.assertEqual(r["mode"], "COINCIDENT")
+        self.assertEqual(sorted(a["neighbor"]["code"] for a in r["adopt"]), ["ABCD-M-0001", "ABCD-M-0004", "ABCD-M-0005"])
+        self.assertEqual(len(r["ring"]), 5)

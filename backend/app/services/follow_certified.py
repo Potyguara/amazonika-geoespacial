@@ -24,20 +24,88 @@ CODE_RE = re.compile(r"\b([A-Z0-9]{3,6}-[MPVO]-[A-Z0-9]{1,6})\b")
 DMS_RE = re.compile(r"([+-]?\d{1,3})\s*[°º]\s*(\d{1,2})\s*['′’]\s*(\d{1,2}(?:[.,]\d+)?)\s*(?:\"|″|''|”)?\s*([NSEWOL](?![a-z]))?")
 NUM_RE = re.compile(r"[+-]?\d+(?:[.,]\d+)?")
 METHOD_RE = re.compile(r"\b(P[AGTBS]\d)\b")
-LIST_TOLERANCE_M = 0.5  # vértice da lista tem de estar na divisa da parcela certificada da análise
+LIST_TOLERANCE_M = 0.5
+
+
+class NoCrossing(ValueError):
+    pass  # vértice da lista tem de estar na divisa da parcela certificada da análise
 
 
 def _num(text: str) -> float:
     return float(text.replace(",", "."))
 
 
+def _norm(h: str) -> str:
+    import unicodedata
+    h = unicodedata.normalize("NFKD", h).encode("ascii", "ignore").decode().upper().strip().strip('"')
+    return re.sub(r"[^A-Z0-9]+", "_", h).strip("_")
+
+
+HEADER_ALIASES = {
+    "code": ("CODIGO", "CODIGO_VERTICE", "VERTICE", "COD_VERTICE"),
+    "method": ("METODO_POSICIONAMENTO", "METODO", "METODO_POS"),
+    "sx": ("SIGMA_X", "SIGMA_LONG", "SIGMA_LONGITUDE", "SIGMA_LON"),
+    "sy": ("SIGMA_Y", "SIGMA_LAT", "SIGMA_LATITUDE"),
+    "sz": ("SIGMA_Z", "SIGMA_ALTITUDE", "SIGMA_H", "SIGMA_ALT"),
+    "x": ("X", "LONGITUDE", "LONG", "LON"),
+    "y": ("Y", "LATITUDE", "LAT"),
+    "z": ("Z", "ALTITUDE", "H", "ALT"),
+    "wkt": ("GEOMETRIA_WKT", "WKT", "GEOMETRIA", "GEOM"),
+    "side": ("LADO",),
+}
+WKT_POINT_RE = re.compile(r"POINT\s*Z?\s*\(\s*([+-]?\d+(?:\.\d+)?)\s+([+-]?\d+(?:\.\d+)?)(?:\s+([+-]?\d+(?:\.\d+)?))?")
+
+
+def _parse_csv(text: str) -> list[dict] | None:
+    """CSV de vértices baixado do SIGEF (cabeçalho PARCELA;CODIGO;METODO_POSICIONAMENTO;...;GEOMETRIA_WKT)."""
+    lines = [ln for ln in (text or "").splitlines() if ln.strip()]
+    for k, line in enumerate(lines):
+        delim = max((";", "\t", ","), key=line.count)
+        heads = [_norm(h) for h in line.split(delim)]
+        col = {key: next((heads.index(a) for a in aliases if a in heads), None) for key, aliases in HEADER_ALIASES.items()}
+        if col["code"] is None or (col["wkt"] is None and (col["x"] is None or col["y"] is None)):
+            continue
+        out, seen = [], set()
+        rows = lines[k + 1:]
+        for raw in rows:
+            cells = [c.strip().strip('"') for c in raw.split(delim)]
+            get = lambda key: cells[col[key]] if col[key] is not None and col[key] < len(cells) else ""  # noqa: E731
+            code = get("code").upper()
+            if not CODE_RE.fullmatch(code) or code in seen:
+                continue
+            if get("side") and get("side").upper().startswith("INT"):
+                continue  # vértice de limite interno (furo) não é da divisa externa
+            num = lambda v: _num(v) if re.fullmatch(r"[+-]?\d+(?:[.,]\d+)?", v or "") else None  # noqa: E731
+            lon = lat = None
+            m = WKT_POINT_RE.search(get("wkt").upper()) if col["wkt"] is not None else None
+            if m:
+                lon, lat = float(m.group(1)), float(m.group(2))
+            else:
+                x, y = num(get("x")), num(get("y"))
+                if x is not None and y is not None and abs(x) <= 180 and abs(y) <= 90:
+                    lon, lat = x, y
+            if lon is None or not (-75 <= lon <= -28 and -35 <= lat <= 6):
+                continue
+            z = num(get("z"))
+            seen.add(code)
+            method = get("method").upper()
+            out.append({"code": code, "longitude": lon, "latitude": lat, "ellipsoidal_height_m": z,
+                        "sigma_lon_m": num(get("sx")), "sigma_lat_m": num(get("sy")), "sigma_h_m": num(get("sz")),
+                        "sigef_method": method if METHOD_RE.fullmatch(method) else None})
+        return out
+    return None
+
+
 def parse_certified_vertices(text: str) -> list[dict]:
-    """Lê a lista de vértices colada do SIGEF (tabela da parcela, CSV ou planilha copiada).
+    """Lê a lista de vértices colada do SIGEF (CSV baixado, tabela da parcela ou planilha copiada).
 
     Cada linha com um código SIGEF vira um vértice. Coordenadas em graus-minutos-segundos
     (com S/W/O ou sinal) ou em graus decimais; a longitude é a de maior módulo (Brasil).
     Depois de cada coordenada vem o σ dela; depois das duas, altitude e σ da altitude.
     """
+    from_csv = _parse_csv(text)
+    if from_csv:
+        return from_csv
     out: list[dict] = []
     seen: set[str] = set()
     for raw in (text or "").splitlines():
@@ -100,8 +168,7 @@ def parse_certified_vertices(text: str) -> list[dict]:
 def _proj(lon: float, lat: float):
     zone = int((lon + 180) // 6) + 1
     epsg = (31960 if lat < 0 else 31954) + zone
-    fwd = Transformer.from_crs(4674, epsg, always_xy=True)
-    return fwd
+    return Transformer.from_crs(4674, epsg, always_xy=True), Transformer.from_crs(epsg, 4674, always_xy=True)
 
 
 def _code(v: dict) -> str:
@@ -121,7 +188,8 @@ def follow_certified(ring: list[dict], certified: list[dict], other_geometry: di
         raise ValueError("A parcela precisa de ao menos três vértices.")
     if len(certified) < 3:
         raise ValueError("Cole a lista de vértices da parcela certificada (código, longitude, latitude...).")
-    fwd = _proj(float(ring[0]["longitude"]), float(ring[0]["latitude"]))
+    fwd, inv = _proj(float(ring[0]["longitude"]), float(ring[0]["latitude"]))
+    to_ll = lambda pts: [[round(c, 10) for c in inv.transform(x, y)] for x, y in pts]  # noqa: E731
     xy = lambda lon, lat: fwd.transform(float(lon), float(lat))  # noqa: E731
     ours = [xy(v["longitude"], v["latitude"]) for v in ring]
     certs = [dict(c, xy=xy(c["longitude"], c["latitude"])) for c in certified]
@@ -145,7 +213,12 @@ def follow_certified(ring: list[dict], certified: list[dict], other_geometry: di
     cline = LineString([c["xy"] for c in certs] + [certs[0]["xy"]])
 
     if mode == "CONTOUR":
-        return _contour(ring, ours, certs, cpoly, n, extend_start, extend_end)
+        try:
+            out = _contour(ring, ours, certs, cpoly, n, extend_start, extend_end)
+            out["ring"] = to_ll(out.pop("_xy"))
+            return out
+        except NoCrossing:
+            pass  # já contornada (ou só encosta): segue trocando os vértices que coincidem
 
     # 1) Âncoras: vértice nosso a até a tolerância do tipo de limite de um vértice certificado.
     best: dict[int, tuple[float, int]] = {}
@@ -219,6 +292,8 @@ def follow_certified(ring: list[dict], certified: list[dict], other_geometry: di
     pub = lambda c: {k: c.get(k) for k in ("code", "longitude", "latitude", "ellipsoidal_height_m",  # noqa: E731
                                            "sigma_lon_m", "sigma_lat_m", "sigma_h_m", "sigef_method")}
     return {
+        "mode": "COINCIDENT",
+        "ring": to_ll(new_xy),
         "adopt": [{"vertex": _code(ring[i]), "neighbor": pub(certs[anchor_of[i][0]]),
                    "distance_m": round(anchor_of[i][1], 3)} for i in anchors if i not in removes],
         "insert": [{"after": _code(ring[i]), "vertices": [pub(certs[j]) for j in js]} for i, js in inserts.items()],
@@ -245,7 +320,8 @@ def _contour(ring: list[dict], ours: list, certs: list[dict], cpoly: Polygon, n:
     m = len(ours)
     inner = cpoly.buffer(-0.01)
     tol = [vertex_tolerance_m(v.get("boundary_type"), v.get("boundary_detail")) for v in ring]
-    bad = [inner.contains(Point(p)) or cpoly.exterior.distance(Point(p)) <= tol[i] for i, p in enumerate(ours)]
+    # Só o que está dentro da certificada (com folga de 1 cm) força o contorno; quem já está na divisa fica.
+    bad = [inner.contains(Point(p)) for p in ours]
     if all(bad):
         raise ValueError("Todos os vértices desta parcela estão sobre a parcela certificada.")
 
@@ -254,7 +330,7 @@ def _contour(ring: list[dict], ours: list, certs: list[dict], cpoly: Polygon, n:
         return bad[i] or bad[(i + 1) % m] or seg.intersection(inner).length > 0.01
 
     if not any(affected(i) for i in range(m)):
-        raise ValueError("A nossa linha não entra na parcela certificada: não há lateral a contornar.")
+        raise NoCrossing("A nossa linha não entra na parcela certificada: não há lateral a contornar.")
     # Trechos: sequências de lados afetados, começando e terminando em vértice nosso fora dela.
     start = next(i for i in range(m) if not affected(i))
     runs: list[tuple[int, int]] = []
@@ -372,6 +448,7 @@ def _contour(ring: list[dict], ours: list, certs: list[dict], cpoly: Polygon, n:
     after = Polygon(new_xy) if len(new_xy) >= 3 else None
     valid = bool(after is not None and after.is_valid)
     return {
+        "_xy": new_xy,
         "mode": "CONTOUR",
         "adopt": adopt,
         "insert": [{"after": _code(ring[i]), "vertices": [_pub(certs[j]) for j in js]} for i, js in inserts.items() if js],

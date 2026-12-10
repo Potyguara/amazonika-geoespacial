@@ -1070,7 +1070,10 @@ export function GeoMap({ onGeometryChange, layers, incraUf, resetNonce = 0, hide
     // Apenas geometrias de trabalho TOPCON são substituídas, nunca camadas SIGEF oficiais.
     // A sequência atual gera TODAS as parcelas da peça: qualquer parcela TOPCON antiga
     // (outro número, relatório anterior, id legado) sai, para não aparecerem duas áreas.
-    const prefixes = new Set(parcels.flatMap((p) => p.vertices.map((v) => codePrefix(v.sigef_vertex_code || ""))).filter(Boolean));
+    // Vértices adotados de parcela certificada vizinha levam o prefixo do vizinho: não contam aqui.
+    const prefixes = new Set(parcels.flatMap((p) => p.vertices
+      .filter((v) => !(v as { adopted_from_certified?: unknown }).adopted_from_certified)
+      .map((v) => codePrefix(v.sigef_vertex_code || ""))).filter(Boolean));
     for (const existing of polygonFeatures()) {
       if (isOldImportedArea(existing, prefixes)) sourceRef.current.removeFeature(existing);
     }
