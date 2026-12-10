@@ -141,9 +141,11 @@ type PaChainVertex = {
   height_m: number | null; height_source: string | null; reference_points?: string[];
   sigma_e_m: number | null; sigma_n_m: number | null; sigma_horizontal_m: number | null; sigma_h_m: number | null;
   turn_angle_deg: number; miter_factor: number; is_support_point?: boolean;
+  /** PT5/PT6: observações de campo do vértice (distância, direção, segundo ponto). */
+  observations?: Record<string, unknown>;
 };
 type PaChainResult = {
-  method: string; operation: "OFFSET_POLYLINE"; offset_m: number; side: string; offset_sigma_m: number | null;
+  method: string; operation: "OFFSET_POLYLINE" | "RADIATION" | "LINEAR_INTERSECTION"; offset_m: number; vertex_type?: string; side: string; offset_sigma_m: number | null;
   end_mode: string; support_points: string[]; sigma_model: string | null; vertices: PaChainVertex[]; warnings: string[];
   anchor_start?: string | null; anchor_end?: string | null;
   offset_from_mark?: { mark: string; line: string[]; offset_m: number; offset_sigma_m: number | null; side: string } | null;
@@ -158,6 +160,12 @@ type PaChain = {
   /** Afastamento tirado do marco M da ponta (START/END) em vez de digitado. */
   offsetFrom?: "" | "START" | "END";
   result: PaChainResult | null; error: string; insertedNames: string[];
+  /** Método da cadeia (Plinio, 10/12/2026): PA1 só com afastamento único; distâncias diferentes = PT5 ou PT6. */
+  fieldMethod?: "PA1" | "PT5" | "PT6";
+  /** PT5: como a direção foi observada; valor por ponto (graus) e σ da direção (graus). */
+  dirMode?: "PERPENDICULAR" | "ANGLE" | "AZIMUTH"; directions?: Record<string, string>; angleSigma?: string;
+  /** PT6: distância do vértice ao P vizinho e σ. */
+  seconds?: Record<string, string>; secondSigmas?: Record<string, string>;
   /** Pontos retirados do perímetro na inserção, para desfazer. */
   removed?: TopconBoundaryPoint[];
   /** Histórico de afastamentos alterados depois da inserção (ex.: V afastado da divisa vizinha). */
@@ -2598,7 +2606,7 @@ export function PecasTecnicasWorkspace({
   };
   const hasAdditionalVertices = ps1Points.length>0 || pb1Draft.length>0 || ps4Draft.length>0 ||
     topconBoundary.some(p=>Boolean(p.derived_calculation)) ||
-    polygons.some(p=>p.vertexDetails?.some(d=>["PS1","PB1","PS4","PA1","PA2","PT8"].includes(String(d.sigef_method??""))));
+    polygons.some(p=>p.vertexDetails?.some(d=>["PS1","PB1","PS4","PA1","PA2","PT8","PT5","PT6"].includes(String(d.sigef_method??""))));
   // Método escolhido pelo usuário antes de abrir o editor (nada de cair direto no PS4).
   const [pendingMethod,setPendingMethod]=useState<""|"PA1"|"PA2"|"PT8"|"PS4"|"PB1"|"PS1">("");
   const chooseMethod=(m:"PA1"|"PA2"|"PT8"|"PS4"|"PB1"|"PS1")=>{
@@ -3201,6 +3209,55 @@ export function PecasTecnicasWorkspace({
       const num = (v: string) => v.trim() === "" ? null : Number(v.replace(",", "."));
       const offset = num(chain.offset);
       if (chain.points.length < 2) throw new Error("Clique em pelo menos dois pontos P em sequência no mapa.");
+      const fm = chain.fieldMethod ?? "PA1";
+      if (fm === "PT5" || fm === "PT6") {
+        // PT5 Irradiação / PT6 Interseção linear (Plinio, 10/12/2026): um vértice tipo P por ponto da cadeia.
+        const lastI = chain.points.length - 1;
+        const corners = chain.points.map(isCornerMark);
+        if (corners.slice(1, -1).some(Boolean))
+          throw new Error("Um marco M só pode ficar na ponta da cadeia: ele é canto fixo do perímetro.");
+        const rows = chain.points.filter((_, i) => !((i === 0 || i === lastI) && corners[i]));
+        const val = (rec: Record<string, string> | undefined, n: string) => num(rec?.[n] ?? "");
+        const missingD = rows.filter((n) => { const d = val(chain.offsets, n); return d == null || !Number.isFinite(d) || d < 0; });
+        if (missingD.length) throw new Error("Informe a distância medida (0 = o próprio ponto é o vértice) em: " + missingD.join(", ") + ".");
+        const measured = rows.filter((n) => (val(chain.offsets, n) ?? 0) > 0);
+        const noSd = measured.filter((n) => !((val(chain.offsetSigmas, n) ?? 0) > 0));
+        if (noSd.length) throw new Error("Informe o σ da distância (maior que zero) em: " + noSd.join(", ") + ".");
+        if (fm === "PT5") {
+          const mode = chain.dirMode ?? "PERPENDICULAR";
+          if (!((num(chain.angleSigma ?? "") ?? 0) > 0)) throw new Error("Informe o σ da direção (graus), maior que zero.");
+          if (mode !== "PERPENDICULAR") {
+            const noDir = measured.filter((n) => { const a = val(chain.directions, n); return a == null || !(a >= 0 && a < 360); });
+            if (noDir.length) throw new Error("Informe o " + (mode === "AZIMUTH" ? "azimute" : "ângulo") + " observado (0 a 360°) em: " + noDir.join(", ") + ".");
+          }
+        } else {
+          const noSecond = measured.filter((n) => !((val(chain.seconds, n) ?? 0) > 0) || !((val(chain.secondSigmas, n) ?? 0) > 0));
+          if (noSecond.length) throw new Error("Informe a distância ao P vizinho e o σ dela em: " + noSecond.join(", ") + ".");
+        }
+        const points = chain.points.map((name) => {
+          const p = topconPreview.points.find((item) => item.name === name);
+          if (!p) throw new Error("Ponto " + name + " não encontrado no relatório importado.");
+          const boundary = topconBoundary.find((b) => b.name === name);
+          return { name: p.name, easting_m: p.easting_m, northing_m: p.northing_m, latitude: p.latitude, longitude: p.longitude,
+            sigma_e_m: p.sigma_e_m, sigma_n_m: p.sigma_n_m,
+            ellipsoidal_height_m: boundary?.ellipsoidal_height_m ?? p.ellipsoidal_height_reported_m ?? null,
+            sigma_h_m: boundary?.sigma_h_m ?? p.sigma_u_m ?? null };
+        });
+        const per = (rec: Record<string, string> | undefined) => chain.points.map((n, i) => (i === 0 || i === lastI) && corners[i] ? null : val(rec, n));
+        const artificial = rows.some((n) => String(topconBoundary.find((b) => b.name === n)?.boundary_type ?? "").toUpperCase().startsWith("LA"));
+        const response = await fetch(`${getApiUrl()}/technical-pieces/topcon/field-chain`, {
+          method: "POST", credentials: "include", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ method: fm, points, side: chain.side, distances_m: per(chain.offsets), distance_sigmas_m: per(chain.offsetSigmas),
+            direction_mode: chain.dirMode ?? "PERPENDICULAR", directions_deg: per(chain.directions), angle_sigma_deg: num(chain.angleSigma ?? ""),
+            second_distances_m: per(chain.seconds), second_sigmas_m: per(chain.secondSigmas),
+            anchor_start: corners[0], anchor_end: corners[lastI], boundary_limit: artificial ? "ARTIFICIAL" : "NATURAL",
+            utm_zone: topconPreview.project.utm_zone, hemisphere: topconPreview.project.hemisphere, sirgas2000_confirmed: pa2ConfirmedCrs }),
+        });
+        const payload = await response.json().catch(() => null);
+        if (!response.ok) throw new Error(typeof payload?.detail === "string" ? payload.detail : "Não foi possível calcular os vértices (" + fm + ").");
+        updatePaChain(chain.id, { result: payload as PaChainResult }, true);
+        return payload as PaChainResult;
+      }
       const fromMark = chain.offsetFrom || "";
       const perPoint = !fromMark && Boolean(chain.offsetPerPoint);
       const source = chain.offsetSource ?? (chain.offsetSigma.trim() === "0" ? "DOC" : chain.offsetSigma.trim() ? "MEDIDO" : "");
@@ -3214,6 +3271,9 @@ export function PecasTecnicasWorkspace({
         const bad = chain.points.filter((name, i) => !anchoredAt(i) && !(Number.isFinite(offsetsList![i] as number) && (offsetsList![i] as number) >= 0));
         if (bad.length) throw new Error("Informe o afastamento medido (0 = o próprio ponto é o vértice) em: " + bad.join(", ") + ".");
         if (!offsetsList.some((d) => (d ?? 0) > 0)) throw new Error("Todos os afastamentos são zero: não há paralela a calcular.");
+        if (!chain.insertedNames.length && new Set(offsetsList.filter((d) => (d ?? 0) > 0).map((d) => (d as number).toFixed(3))).size > 1)
+          throw new Error("Com distâncias diferentes em cada ponto a linha não é paralela (MTGIR 3.3.1: PA1 tem afastamento único). "
+            + "Escolha o método PT5 Irradiação (distância + direção observada) ou PT6 Interseção linear (distâncias a dois P) nesta cadeia.");
         const ownPoint = (i: number) => !anchoredAt(i) && offsetsList![i] === 0;
         sigmasList = chain.points.map((name, i) => anchoredAt(i) || ownPoint(i) ? null : source === "DOC" ? 0 : num(chain.offsetSigmas?.[name] ?? ""));
         const noSigma = chain.points.filter((name, i) => !anchoredAt(i) && !ownPoint(i) && !(Number.isFinite(sigmasList![i] as number) && (sigmasList![i] as number) > 0));
@@ -3512,10 +3572,14 @@ export function PecasTecnicasWorkspace({
     const prefix = (rtProfile?.incra_code ?? "").trim().toUpperCase().replace(/[^A-Z0-9]/g, "");
     const used = new Set([...topconPreview.points.map((p) => p.name), ...boundary.map((p) => p.name),
       ...boundary.map((p) => p.sigef_vertex_code)]);
-    let counter = 1;
+    // PT5/PT6 geram vértice tipo P (MTGIR Tabela 7); PA1/PA2, tipo V.
+    const vType = result.vertex_type === "P" ? "P" : "V";
+    const vMethod = result.method === "PT5" || result.method === "PT6" ? result.method : constructionMethod;
+    const codeRe = new RegExp("^" + (prefix || "") + (prefix ? "-" : "") + vType + "-?(\\d+)$");
+    let counter = 1 + Math.max(0, ...[...used].map((u) => Number(codeRe.exec(String(u ?? ""))?.[1] ?? 0)).filter(Number.isFinite));
     const nextName = () => {
       for (;;) {
-        const candidate = prefix ? `${prefix}-V-${String(counter).padStart(4, "0")}` : `V${String(counter).padStart(3, "0")}`;
+        const candidate = prefix ? `${prefix}-${vType}-${String(counter).padStart(4, "0")}` : `${vType}${String(counter).padStart(3, "0")}`;
         counter++;
         if (!used.has(candidate)) { used.add(candidate); return candidate; }
       }
@@ -3542,7 +3606,7 @@ export function PecasTecnicasWorkspace({
         // h do V = média de h já confirmados em SIRGAS2000 dos apoios: herda a confirmação.
         height_reference_confirmed: (v.reference_points ?? []).length > 0 && (v.reference_points ?? []).every((r) =>
           Boolean(verticalConfirmed[r] || boundary.find((p) => p.name === r)?.height_reference_confirmed)),
-        sigef_vertex_code: prefix ? name : "", sigef_method: constructionMethod,
+        sigef_vertex_code: prefix ? name : "", sigef_method: vMethod,
         boundary_type: base?.boundary_type ?? "", confrontant: base?.confrontant ?? "",
         confrontant_cns: base?.confrontant_cns ?? "", confrontant_registration: base?.confrontant_registration ?? "",
         point_role: "BOUNDARY",
@@ -7328,7 +7392,63 @@ export function PecasTecnicasWorkspace({
                                   <button type="button" className="pecas-secondary" onClick={() => deletePaChain(chain)}>
                                     {chain.insertedNames.length ? "Excluir paralela e desfazer inserção" : "Excluir paralela"}</button>
                                 </div>
-                                {(() => {
+                                <label className="pecas-field"><span>Método de determinação dos vértices da divisa</span>
+                                  <select value={chain.fieldMethod ?? "PA1"} disabled={chain.insertedNames.length > 0}
+                                    onChange={(e) => { const v = e.target.value as "PA1" | "PT5" | "PT6";
+                                      updatePaChain(chain.id, v === "PA1" ? { fieldMethod: v } : { fieldMethod: v, offsetFrom: "", offsetPerPoint: true, offsetSource: "MEDIDO",
+                                        offsets: Object.fromEntries(chain.points.map((n) => [n, chain.offsets?.[n] ?? chain.offset])) }); }}>
+                                    <option value="PA1">PA1 — Paralela: mesmo afastamento em todos os pontos (vértice V)</option>
+                                    <option value="PT5">PT5 — Irradiação: distância + direção medidas em cada ponto (vértice P)</option>
+                                    <option value="PT6">PT6 — Interseção linear: distâncias a dois pontos P (vértice P)</option>
+                                  </select>
+                                  <small>MTGIR 2ª ed.: a paralela (3.3.1) tem afastamento único. Com distância diferente em cada ponto, use
+                                    a irradiação (3.2.6) ou a interseção linear (3.2.7); pela Tabela 7 o vértice da margem passa a ser tipo P.</small></label>
+                                {(chain.fieldMethod === "PT5" || chain.fieldMethod === "PT6") && (() => {
+                                  const pt5 = chain.fieldMethod === "PT5";
+                                  const mode = chain.dirMode ?? "PERPENDICULAR";
+                                  const last = chain.points.length - 1;
+                                  const rows = chain.points.map((n, i) => ({ n, i })).filter(({ n, i }) => !((i === 0 || i === last) && isCornerMark(n)));
+                                  const nb = (i: number) => chain.points[i === last ? i - 1 : i + 1] ?? "—";
+                                  const set = (key: "offsets" | "offsetSigmas" | "directions" | "seconds" | "secondSigmas", n: string, v: string) =>
+                                    updatePaChain(chain.id, { [key]: { ...(chain[key] ?? {}), [n]: v } } as Partial<PaChain>);
+                                  const cell = (key: "offsets" | "offsetSigmas" | "directions" | "seconds" | "secondSigmas", n: string, label: string) =>
+                                    <td><input type="number" step="any" aria-label={label + " em " + n} value={chain[key]?.[n] ?? ""}
+                                      onChange={(e) => set(key, n, e.target.value)} style={{ width: 90 }} /></td>;
+                                  return <div style={{display:"grid",gap:8}}>
+                                    <label className="pecas-field"><span>Lado da divisa (no sentido dos cliques)</span>
+                                      <select value={chain.side} onChange={(e) => updatePaChain(chain.id, { side: e.target.value as PaChain["side"] })}>
+                                        <option value="LEFT">Esquerda</option><option value="RIGHT">Direita</option></select></label>
+                                    {pt5 && <label className="pecas-field"><span>Como a direção foi observada em campo?</span>
+                                      <select value={mode} onChange={(e) => updatePaChain(chain.id, { dirMode: e.target.value as PaChain["dirMode"] })}>
+                                        <option value="PERPENDICULAR">90° em relação ao P vizinho (prisma ortogonal ou esquadro)</option>
+                                        <option value="ANGLE">Ângulo horário medido a partir do P vizinho (ré)</option>
+                                        <option value="AZIMUTH">Azimute medido em cada ponto (bússola, trena laser com bússola)</option>
+                                      </select></label>}
+                                    {pt5 && <label className="pecas-field"><span>σ da direção (graus) — obrigatório</span>
+                                      <input type="number" min="0" step="any" value={chain.angleSigma ?? ""} placeholder="ex.: 0,5"
+                                        onChange={(e) => updatePaChain(chain.id, { angleSigma: e.target.value })} />
+                                      <small>Referência para conferir: estação total ≈ 0,002°; prisma ortogonal/esquadro ≈ 0,1° a 0,5°; bússola ≈ 1° ou mais.
+                                        A 100 m, 1° de erro desloca o ponto ≈ 1,75 m (limite natural: 3,00 m).</small></label>}
+                                    <div className="pecas-table-wrap"><table className="pecas-table">
+                                      <thead><tr><th>Ponto (estação)</th><th>Distância até a margem (m)</th><th>σ (m)</th>
+                                        {pt5 && mode !== "PERPENDICULAR" && <th>{mode === "AZIMUTH" ? "Azimute (°)" : "Ângulo a partir da ré (°)"}</th>}
+                                        {pt5 && mode !== "AZIMUTH" && <th>Ré</th>}
+                                        {!pt5 && <><th>P vizinho</th><th>Distância da margem ao P vizinho (m)</th><th>σ (m)</th></>}</tr></thead>
+                                      <tbody>{rows.map(({ n, i }) => <tr key={n}><td>{n}</td>
+                                        {cell("offsets", n, "Distância")}{cell("offsetSigmas", n, "σ da distância")}
+                                        {pt5 && mode !== "PERPENDICULAR" && cell("directions", n, mode === "AZIMUTH" ? "Azimute" : "Ângulo")}
+                                        {pt5 && mode !== "AZIMUTH" && <td>{nb(i)}</td>}
+                                        {!pt5 && <><td>{nb(i)}</td>{cell("seconds", n, "Distância ao P vizinho")}{cell("secondSigmas", n, "σ da distância ao P vizinho")}</>}
+                                      </tr>)}</tbody></table></div>
+                                    <small>Distância 0 = o próprio ponto P é o vértice. {pt5
+                                      ? "A ré é o P seguinte da cadeia (no último ponto, o anterior). Anote em campo a direção de cada ponto: só a distância não basta para a irradiação."
+                                      : "Cada vértice da margem é a interseção das duas distâncias medidas (ao ponto e ao P vizinho); altitude = média dos dois pontos (MTGIR 3.2.7)."}</small>
+                                    <OffsetSigmaHelper distance={rows[0] ? (chain.offsets?.[rows[0].n] ?? "") : ""}
+                                      onApply={(v) => updatePaChain(chain.id, { offsetSigmas: Object.fromEntries(rows.map(({ n }) => [n, v])),
+                                        ...(pt5 ? {} : { secondSigmas: Object.fromEntries(rows.map(({ n }) => [n, v])) }) })} />
+                                  </div>;
+                                })()}
+                                {(chain.fieldMethod ?? "PA1") === "PA1" && (() => {
                                   const first = chain.points[0], last = chain.points[chain.points.length - 1];
                                   const canStart = chain.points.length >= 3 && isCornerMark(first);
                                   const canEnd = chain.points.length >= 3 && isCornerMark(last);
@@ -7344,7 +7464,7 @@ export function PecasTecnicasWorkspace({
                                   {r.offset_from_mark.offset_m.toLocaleString("pt-BR", { maximumFractionDigits: 3 })} m à {r.offset_from_mark.side === "LEFT" ? "esquerda" : "direita"}
                                   {r.offset_from_mark.offset_sigma_m != null ? " · σ " + r.offset_from_mark.offset_sigma_m.toLocaleString("pt-BR", { maximumFractionDigits: 3 }) + " m" : ""}
                                   {" "}(distância perpendicular ao alinhamento {r.offset_from_mark.line.join("–")})</p>}
-                                <div style={{display:"grid",gridTemplateColumns:"minmax(0,1fr)",gap:10}}>
+                                {(chain.fieldMethod ?? "PA1") === "PA1" && <div style={{display:"grid",gridTemplateColumns:"minmax(0,1fr)",gap:10}}>
                                   {!chain.offsetFrom && <>
                                   <label className="pecas-check" style={{gridColumn:"1/-1"}}>
                                     <input type="checkbox" checked={!chain.offsetPerPoint}
@@ -7406,11 +7526,12 @@ export function PecasTecnicasWorkspace({
                                       <option value="PERPENDICULAR">V perpendicular ao primeiro e ao último ponto</option>
                                       <option value="NONE">Sem V nas pontas (ligar a outra reta)</option>
                                     </select></label>
-                                </div>
+                                </div>}
                                 <button type="button" className="pecas-primary"
                                   disabled={paChainBusy === chain.id || chain.points.length < 2 || (!chain.offsetFrom && !chain.offsetPerPoint && !chain.offset.trim())}
                                   onClick={() => void calculatePaChain(chain)}>
-                                  {paChainBusy === chain.id ? "Calculando..." : "Calcular V da paralela (" + constructionMethod + ")"}
+                                  {paChainBusy === chain.id ? "Calculando..." : chain.fieldMethod === "PT5" ? "Calcular os vértices P (PT5 Irradiação)"
+                                    : chain.fieldMethod === "PT6" ? "Calcular os vértices P (PT6 Interseção linear)" : "Calcular V da paralela (" + constructionMethod + ")"}
                                 </button>
                                 {chain.points.length < 2 && <p className="pecas-note" style={{margin:0}}>
                                   {active ? "Clique no mapa, em sequência, nos pontos desta paralela (pelo menos dois; inclua os P que serão o próprio vértice, com afastamento 0)."
@@ -7430,7 +7551,7 @@ export function PecasTecnicasWorkspace({
                                   {r.warnings.map((w, i) => <p key={i} className="pecas-note" style={{margin:0}}>{w}</p>)}
                                   <label className="pecas-check">
                                     <input type="checkbox" checked={chain.replace} onChange={(e) => updatePaChain(chain.id, { replace: e.target.checked }, true)} />
-                                    Substituir no perímetro os pontos {chain.points.filter((n) => n !== r.anchor_start && n !== r.anchor_end).join(", ")} pelos V calculados
+                                    Substituir no perímetro os pontos {chain.points.filter((n) => n !== r.anchor_start && n !== r.anchor_end).join(", ")} pelos {r.vertex_type === "P" ? "vértices calculados" : "V calculados"}
                                   </label>
                                   {!chain.replace && <label className="pecas-field">
                                     <span>Inserir os V após qual vértice de limite?</span>
@@ -7451,7 +7572,7 @@ export function PecasTecnicasWorkspace({
                                       Desfazer inserção (volta os pontos originais)</button>
                                   </> : <button type="button" className="pecas-secondary" disabled={!pa2ConfirmedCrs}
                                     onClick={() => insertPaChain(chain)}>
-                                    {"Inserir " + r.vertices.length + " V no perímetro"}
+                                    {"Inserir " + r.vertices.length + (r.vertex_type === "P" ? " vértices P (" + r.method + ")" : " V") + " no perímetro"}
                                   </button>}
                                 </div>}
                               </fieldset>;

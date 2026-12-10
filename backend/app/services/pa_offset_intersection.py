@@ -736,8 +736,8 @@ def offset_polyline(
             + " (coordenadas, altitude e σ do próprio ponto); os trechos vizinhos ligam esse ponto aos V calculados.")]
           if per_point and any(ds[i] == 0 and not ((i == 0 and anchor_start) or (i == n - 1 and anchor_end)) for i in range(n)) else []),
         *(["Afastamentos diferentes entre os pontos: a linha resultante não é paralela (MTGIR 3.3.1 define PA1 com "
-           "afastamento constante entre as linhas). O enquadramento do código de posicionamento é decisão do RT e "
-           "deve ser justificado no relatório técnico."]
+           "afastamento constante entre as linhas). Com distâncias diferentes use PT5 Irradiação (distância + direção "
+           "observada, MTGIR 3.2.6) ou PT6 Interseção linear (distâncias a dois P, MTGIR 3.2.7), que geram vértice tipo P."]
           if per_point and len({round(v, 3) for v in ds if v > 0}) > 1 else []),
         "Altitude elipsoidal de cada V = média das altitudes dos vértices de referência dos segmentos que o definem (MTGIR 3.3). Se houver medição ou modelo de terreno, prefira esse valor.",
         "O enquadramento como PA1 ou PA2 é declaração do responsável técnico e deve constar do relatório técnico.",

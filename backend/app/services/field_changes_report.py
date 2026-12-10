@@ -146,7 +146,7 @@ def collect_changes(parcels: list[dict], plan: dict | None, support_points: dict
                 if isinstance(old, dict) and not str(old.get("code") or "").startswith("NOVO:"):
                     add("RETIRADO", str(old.get("code") or "?"), number, _ll(old), None, certified_line=True)
             calc = v.get("derived_calculation")
-            if isinstance(calc, dict) and calc.get("operation") == "OFFSET_POLYLINE":
+            if isinstance(calc, dict) and calc.get("operation") in ("OFFSET_POLYLINE", "RADIATION", "LINEAR_INTERSECTION"):
                 support = str(((calc.get("vertex") or {}).get("support_point")) or "")
                 adjs = [a for a in calc.get("offset_adjustments") or []
                         if isinstance(a, dict) and str(a.get("point") or "") == support

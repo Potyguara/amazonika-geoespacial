@@ -287,6 +287,35 @@ def calculate_offset_polyline(
         raise HTTPException(422, str(exc)) from exc
 
 
+class FieldChainInput(BaseModel):
+    method: Literal["PT5", "PT6"]
+    points: list[dict] = Field(min_length=2, max_length=200)
+    side: str | None = None
+    distances_m: list[float | str | None] = Field(default_factory=list, max_length=200)
+    distance_sigmas_m: list[float | str | None] | None = Field(default=None, max_length=200)
+    direction_mode: Literal["PERPENDICULAR", "ANGLE", "AZIMUTH"] = "PERPENDICULAR"
+    directions_deg: list[float | str | None] | None = Field(default=None, max_length=200)
+    angle_sigma_deg: float | None = None
+    second_distances_m: list[float | str | None] | None = Field(default=None, max_length=200)
+    second_sigmas_m: list[float | str | None] | None = Field(default=None, max_length=200)
+    anchor_start: bool = False
+    anchor_end: bool = False
+    boundary_limit: Literal["ARTIFICIAL", "NATURAL", "INACCESSIBLE"] = "NATURAL"
+    utm_zone: int | None = None
+    hemisphere: str | None = None
+    sirgas2000_confirmed: bool = False
+
+
+@router.post("/topcon/field-chain")
+def calculate_field_chain(payload: FieldChainInput, user: User = Depends(get_current_user)):
+    """Vértices P da divisa a partir dos pontos rastreados: PT5 Irradiação ou PT6 Interseção linear."""
+    from app.services.field_irradiation import chain_field_vertices
+    try:
+        return chain_field_vertices(**payload.model_dump())
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
 class SigefParcelReviewInput(BaseModel):
     identification: dict = Field(default_factory=dict)
     parcels: list[dict] = Field(default_factory=list, max_length=50)
