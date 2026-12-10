@@ -1531,6 +1531,38 @@ def pa_report_pdf(piece_id: UUID, db: Session = Depends(get_db), user: User = De
     })
 
 
+class FieldReportInput(BaseModel):
+    parcels: list[dict] = Field(default_factory=list, min_length=1, max_length=50)
+    plan: AdjustmentPlanInput | None = None
+    support_points: dict[str, dict] = Field(default_factory=dict, max_length=2000)
+    plan_ready: bool | None = None
+    format: Literal["pdf", "csv"] = "pdf"
+
+
+@router.post("/{piece_id}/field-report")
+def field_changes_report(piece_id: UUID, payload: FieldReportInput, db: Session = Depends(get_db),
+                         user: User = Depends(get_current_user)):
+    """Relatório de campo com todos os vértices alterados (criados, movidos, adotados, afastados, retirados)."""
+    from app.services.field_changes_report import build_csv, build_field_report, collect_changes
+    piece = _owned(piece_id, db, user)
+    try:
+        changes = collect_changes(payload.parcels, payload.plan.model_dump() if payload.plan else None,
+                                  payload.support_points)
+        if not changes["items"]:
+            raise ValueError("Nenhum vértice foi alterado nesta peça.")
+        if payload.format == "csv":
+            data, media, name = build_csv(changes), "text/csv; charset=utf-8", "PONTOS_CAMPO.csv"
+        else:
+            data = build_field_report(piece.title, str(piece.id), piece.snapshot or {}, changes, payload.plan_ready)
+            media, name = "application/pdf", "RELATORIO_CAMPO_VERTICES_ALTERADOS.pdf"
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    return Response(content=data, media_type=media, headers={
+        "Content-Disposition": f'attachment; filename="{name}"', "Cache-Control": "private, no-store",
+        "X-Field-Changes": str(len(changes["items"])), "Access-Control-Expose-Headers": "X-Field-Changes",
+    })
+
+
 @router.get("/{piece_id}/pb1/technical-preview")
 def get_pb1_technical_preview(piece_id: UUID, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     piece = _owned(piece_id, db, user)

@@ -161,7 +161,8 @@ type PaChain = {
   /** Pontos retirados do perímetro na inserção, para desfazer. */
   removed?: TopconBoundaryPoint[];
   /** Histórico de afastamentos alterados depois da inserção (ex.: V afastado da divisa vizinha). */
-  offsetAdjustments?: Array<{ point: string; from: number | null; to: number; at: string; reason: string }>;
+  offsetAdjustments?: Array<{ point: string; from: number | null; to: number; at: string; reason: string;
+    vertex?: string; v_from?: { longitude: number; latitude: number } }>;
 };
 const newPaChain = (n: number): PaChain => ({ id: "C" + n + "-" + Date.now().toString(36), points: [], offset: "", side: "LEFT",
   offsetSigma: "", endMode: "PERPENDICULAR", replace: true, result: null, error: "", insertedNames: [] });
@@ -3225,7 +3226,8 @@ export function PecasTecnicasWorkspace({
       : Object.fromEntries(chain.points.map((n) => [n, chain.offsetSigma]));
     offsets[info.support] = fmt(newOffset);
     const adjustments = [...(chain.offsetAdjustments ?? []), { point: info.support, from: info.d, to: Number(fmt(newOffset)),
-      at: new Date().toISOString(), reason: "V " + code + " afastado da divisa vizinha (análise de sobreposição)" }];
+      at: new Date().toISOString(), reason: "V " + code + " afastado da divisa vizinha (análise de sobreposição)",
+      vertex: code, v_from: { longitude: info.vertexLL[0], latitude: info.vertexLL[1] } }];
     const patched: PaChain = { ...chain, offsetPerPoint: true, offsets, offsetSigmas: sigmas, offsetAdjustments: adjustments };
     const result = await calculatePaChain(patched);
     if (!result) return "Não foi possível recalcular a paralela: veja o erro em Construção de vértices.";
@@ -3699,6 +3701,38 @@ export function PecasTecnicasWorkspace({
     }catch(e){setActionError(e instanceof Error?e.message:"Falha no relatório de cálculo PA1.");}
     finally{setActionBusy(false);}
   };
+  // Relatório de campo (pedido do Plinio, 10/12/2026): todos os vértices alterados na sobreposição.
+  const hasFieldChanges=!planIsEmpty(adjPlan)||topconBoundary.some(b=>{
+    const calc=b.derived_calculation as {offset_adjustments?:unknown[]}|null|undefined;
+    return !!(b as {adopted_from_certified?:unknown}).adopted_from_certified||(Array.isArray(calc?.offset_adjustments)&&calc!.offset_adjustments.length>0);
+  });
+  const [fieldReportMsg,setFieldReportMsg]=useState<{ok:boolean;text:string}|null>(null);
+  const downloadFieldReport=async(format:"pdf"|"csv")=>{
+    setActionBusy(true);setActionError("");setFieldReportMsg(null);
+    try{
+      const parcels=parcelsForOds();
+      const id=await onSavePiece(editableMemorial.trim(),draftForSave());
+      const support_points=Object.fromEntries((topconPreview?.points??[])
+        .filter(q=>Number.isFinite(q.latitude as number)&&Number.isFinite(q.longitude as number))
+        .map(q=>[q.name,{latitude:q.latitude,longitude:q.longitude}]));
+      const res=await trackedFetch(getApiUrl()+"/technical-pieces/"+id+"/field-report",{method:"POST",credentials:"include",cache:"no-store",
+        headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({parcels,plan:planIsEmpty(adjPlan)?null:adjPlan,support_points,format,
+          plan_ready:planIsEmpty(adjPlan)?null:(planCheckCurrent()?planCheck!.ready:null)})},"Gerando o relatório de campo");
+      if(!res.ok){const body=await res.json().catch(()=>null);throw new Error(typeof body?.detail==="string"?body.detail:"Relatório de campo indisponível.");}
+      const n=res.headers.get("X-Field-Changes");
+      downloadBlob(await res.blob(),format==="csv"?`PONTOS-CAMPO-${fileSlug(data.title)}.csv`:`RELATORIO-CAMPO-${fileSlug(data.title)}.pdf`);
+      setFieldReportMsg({ok:true,text:(format==="csv"?"Pontos para o coletor baixados":"Relatório de campo baixado")+(n?` (${n} vértice(s) alterado(s)).`:".")});
+    }catch(e){setFieldReportMsg({ok:false,text:e instanceof Error?e.message:"Falha no relatório de campo."});}
+    finally{setActionBusy(false);}
+  };
+  const fieldReportButtons=()=>hasFieldChanges&&<div style={{display:"flex",flexWrap:"wrap",gap:8,alignItems:"center"}}>
+    <button type="button" disabled={actionBusy} onClick={()=>void downloadFieldReport("pdf")}>
+      <FileText size={17}/> Relatório de campo: vértices alterados (PDF)</button>
+    <button type="button" disabled={actionBusy} onClick={()=>void downloadFieldReport("csv")}>
+      <Download size={17}/> Pontos para o coletor (CSV)</button>
+    {fieldReportMsg&&<small role={fieldReportMsg.ok?"status":"alert"} style={{color:fieldReportMsg.ok?"#1d6b4f":"#8d4437",fontWeight:600}}>{fieldReportMsg.text}</small>}
+  </div>;
   const adoptPb1WorkingParcel=async(finish=false,processed:typeof pb1Partial=pb1Partial)=>{
     setTopconError("");setWorkflowNotice("");
     try{
@@ -4433,6 +4467,7 @@ export function PecasTecnicasWorkspace({
                     </details>;
                   })}
                   <SketchBoundary>{planSection}</SketchBoundary>
+                  {fieldReportButtons()}
                   <details><summary style={{cursor:"pointer"}}>Bases consultadas</summary>
                     <div className="pecas-table-wrap"><table className="pecas-table"><thead><tr><th>Base</th><th>Situação</th><th>Data</th><th>Feições próximas</th></tr></thead>
                     <tbody>{overlapReview.layers.map((l,k)=><tr key={k}><td>{l.source}</td><td>{l.status}{l.message?` — ${l.message}`:""}</td><td>{l.reference_date??"—"}</td><td>{l.feature_count}</td></tr>)}</tbody></table></div>
@@ -5882,6 +5917,7 @@ export function PecasTecnicasWorkspace({
                 <FileText size={17} /> Relatório técnico PB1 (PDF)
               </button>}
             </div>
+            {fieldReportButtons()}
             {workingOdsError && <p role="alert" className="pecas-warning">{workingOdsError}</p>}
             {blankOdsError && <p role="alert" className="pecas-warning">{blankOdsError}</p>}
             <p className="pecas-note">O modelo em branco pode ser baixado a qualquer momento.

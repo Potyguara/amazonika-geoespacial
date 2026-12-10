@@ -28,8 +28,12 @@ def _next_codes(parcels: list[dict], template: str, count: int) -> list[str]:
     m = CODE_RE.match(template.upper())
     prefix = m.group("prefix") if m else "NOVO"
     width = len(m.group("num")) if m else 4
-    used = [int(x.group("num")) for p in parcels for v in p.get("vertices") or []
-            if (x := CODE_RE.match(_code(v).upper())) and x.group("prefix") == prefix and x.group("kind") == "M"]
+    # Códigos antigos de vértices que viraram o do vizinho certificado também ficam reservados
+    # (o credenciado pode ter o marco físico com esse nome em campo).
+    codes = [c for p in parcels for v in p.get("vertices") or []
+             for c in (_code(v), str((v.get("adopted_from_certified") or {}).get("original_code") or ""))]
+    used = [int(x.group("num")) for c in codes
+            if (x := CODE_RE.match(c.upper())) and x.group("prefix") == prefix and x.group("kind") == "M"]
     start = max(used, default=0) + 1
     return [f"{prefix}-M-{str(start + k).zfill(width)}" for k in range(count)]
 
