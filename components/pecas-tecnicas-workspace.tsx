@@ -6925,6 +6925,9 @@ export function PecasTecnicasWorkspace({
                                   onClick={() => void calculatePaChain(chain)}>
                                   {paChainBusy === chain.id ? "Calculando..." : "Calcular V da paralela (" + constructionMethod + ")"}
                                 </button>
+                                {chain.points.length < 2 && <p className="pecas-note" style={{margin:0}}>
+                                  {active ? "Clique no mapa, em sequência, nos pontos desta paralela (pelo menos dois; inclua os P que serão o próprio vértice, com afastamento 0)."
+                                    : "Esta paralela tem menos de dois pontos. Clique em \"Selecionar no mapa\" e continue clicando os pontos nela; não crie uma paralela nova para cada ponto."}</p>}
                                 {chain.error && <p role="alert" className="pecas-warning">{chain.error}</p>}
                                 {r && <div role="status" style={{display:"grid",gap:6}}>
                                   <div style={{overflowX:"auto"}}><table className="pecas-table">
