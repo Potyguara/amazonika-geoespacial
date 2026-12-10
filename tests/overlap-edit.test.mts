@@ -1,7 +1,7 @@
 // node --experimental-strip-types --test tests/overlap-edit.test.mts
 import assert from "node:assert/strict";
 import test from "node:test";
-import { intersectionArea, selfIntersects, offsetSide, segmentTouches, pullBackAlongRay, type Pt } from "../lib/overlap-edit.ts";
+import { intersectionArea, selfIntersects, offsetSide, segmentTouches, pullBackAlongRay, pullBackVertex, type Pt } from "../lib/overlap-edit.ts";
 
 const sq = (x0: number, y0: number, s: number): Pt[] => [[x0, y0], [x0 + s, y0], [x0 + s, y0 + s], [x0, y0 + s]];
 
@@ -52,4 +52,13 @@ test("V de paralela recua na reta apoio→V até sair da vizinha com folga", () 
   assert.ok(Math.abs(o.t - (5 * Math.SQRT2 - 0.1 * Math.SQRT2)) < 1e-9);
   assert.equal(pullBackAlongRay([0, 0], [0, 4], [viz], 0.1), null); // V fora: nada a fazer
   assert.equal(pullBackAlongRay([0, 6], [0, 10], [viz], 0.1), null); // apoio dentro: não resolve
+});
+
+test("V fora da área, mas com o lado para o próximo vértice cruzando a divisa", () => {
+  // faixa vizinha x ∈ [4, 6], y ≤ 9; apoio P = (0, 20), V = (0, 10) fora; o lado V→(10, 8) corta a faixa.
+  const faixa: Pt[] = [[4, -10], [6, -10], [6, 9], [4, 9]];
+  const r = pullBackVertex([0, 20], [0, 10], null, [10, 8], [faixa], 0)!;
+  // o lado passa a tocar o canto (6, 9) quando Vy = 10,5 → t = 20 − 10,5 = 9,5
+  assert.ok(Math.abs(r.t - 9.5) < 0.05, String(r.t));
+  assert.equal(pullBackVertex([0, 20], [0, 10], null, [10, 12], [faixa], 0), null); // não cruza: nada a fazer
 });

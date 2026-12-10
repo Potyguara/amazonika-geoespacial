@@ -195,3 +195,27 @@ export function pullBackAlongRay(P: Pt, V: Pt, rings: Pt[][], gap: number): { t:
   const t = best.t - Math.max(0, gap) / Math.max(best.sin, 0.2);
   return t > 0.01 ? { t, length: L } : null;
 }
+
+/**
+ * Recuo de um V de paralela também quando o V está fora mas um dos dois lados ligados a ele
+ * (prev→V, V→next) cruza a área vizinha. Procura a maior distância apoio→V (≤ atual) em que
+ * V fica fora com a folga `gap` e nenhum dos dois lados toca as áreas. null se não precisa
+ * ou se nem recuando até o apoio resolve.
+ */
+export function pullBackVertex(P: Pt, V: Pt, prev: Pt | null, next: Pt | null, rings: Pt[][], gap: number): { t: number; length: number } | null {
+  const L = Math.hypot(V[0] - P[0], V[1] - P[1]);
+  if (L < 1e-6) return null;
+  const at = (t: number): Pt => [P[0] + (V[0] - P[0]) * t / L, P[1] + (V[1] - P[1]) * t / L];
+  const touches = (a: Pt, b: Pt) => rings.some((r) => segmentTouches([a, b], 0, r));
+  const ok = (t: number) => { const q = at(t);
+    return !rings.some((r) => pointInRing(q, r)) && rings.every((r) => distToRing(q, r) >= gap - 1e-9)
+      && !(prev && touches(prev, q)) && !(next && touches(q, next)); };
+  if (ok(L)) return null;
+  const steps = 400;
+  let lo = -1;
+  for (let k = steps - 1; k >= 1; k--) { const t = L * k / steps; if (ok(t)) { lo = t; break; } }
+  if (lo < 0) return null;
+  let hi = lo + L / steps;
+  for (let k = 0; k < 40; k++) { const mid = (lo + hi) / 2; if (ok(mid)) lo = mid; else hi = mid; }
+  return lo > 0.01 ? { t: lo, length: L } : null;
+}

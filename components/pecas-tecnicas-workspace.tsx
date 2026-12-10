@@ -16,7 +16,7 @@ import { getApiUrl } from "@/lib/api";
 import { buildPs4Closure } from "@/lib/ps4-closure";
 import { lonLatToSirgasUtm } from "@/lib/utm-sirgas-preview";
 import { autoMatch, hasSigmas, remeasurableMarks, shiftBetween } from "@/lib/remeasure-marks";
-import { distToRing, intersectionArea, offsetSide, pointInRing, pullBackAlongRay, segmentTouches, selfIntersects, snapOutside, tilesForView } from "@/lib/overlap-edit";
+import { distToRing, intersectionArea, offsetSide, pointInRing, pullBackAlongRay, pullBackVertex, segmentTouches, selfIntersects, snapOutside, tilesForView } from "@/lib/overlap-edit";
 import { estimatePs4NormalAltitudes } from "@/lib/ps4-normal-altitude-preview";
 import { evaluatePs4Controls, type Ps4Quality, type Ps4Control } from "@/lib/ps4-quality";
 import { autoPolygon } from "@/lib/auto-polygon";
@@ -1196,15 +1196,17 @@ export function OverlapSketch({ item, parcels, odsVertices = [], imagery = [], p
       const g = num(gap);
       const rows = target.map(codeOf).filter((c, i, all) => all.indexOf(c) === i && lockedV(c)).map(c => {
         const info = paVertex(c); if (!info) return null;
-        const r = pullBackAlongRay(toM(info.supportLL), toM(info.vertexLL), otherM, Number.isFinite(g) ? g : 0.1);
+        const i = target.findIndex(t => codeOf(t) === c), n = target.length;
+        const r = pullBackVertex(toM(info.supportLL), toM(info.vertexLL), n > 2 ? toM(baseLL[(i - 1 + n) % n]) : null,
+          n > 2 ? toM(baseLL[(i + 1) % n]) : null, otherM, Number.isFinite(g) ? g : 0.1);
         if (!r) return null;
         const d = info.d * r.t / r.length; // |apoio→V| é proporcional ao afastamento (fator de esquadria fixo)
         return { c, info, d };
       }).filter((x): x is NonNullable<typeof x> => Boolean(x));
       if (!rows.length && !pullMsg) return null;
       return <div className="pecas-card" style={{ display: "grid", gap: 6, fontSize: 13 }}>
-        <strong>V da paralela (PA1) dentro da área vizinha</strong>
-        <small>Recalcula só o afastamento do ponto de apoio desse V, para ele ficar fora da divisa com a folga indicada.
+        <strong>V da paralela (PA1) dentro da área vizinha ou com lado cruzando a divisa</strong>
+        <small>Recalcula só o afastamento do ponto de apoio desse V, para ele e os dois lados ligados a ele ficarem fora da divisa, com a folga indicada.
           Os outros V, os nomes e os códigos não mudam. Folga <input style={{ width: 60 }} value={gap} onChange={e => setGap(e.target.value)} /> m</small>
         {rows.map(({ c, info, d }) => <div key={c} style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
           <span>{c}: afastamento em {info.support} {info.d.toLocaleString("pt-BR", { maximumFractionDigits: 3 })} → {d.toLocaleString("pt-BR", { maximumFractionDigits: 3 })} m</span>
