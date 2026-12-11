@@ -1346,9 +1346,10 @@ export function OverlapSketch({ item, parcels, odsVertices = [], imagery = [], p
         <text x={0} y={-5} fontSize={11}>{fmtLen(bar)}</text></g>
       <text x={W - 12} y={18} fontSize={11} textAnchor="end" stroke="#fff" strokeWidth={3} paintOrder="stroke">↑ N · largura {widthM < 10 ? widthM.toLocaleString("pt-BR", { maximumFractionDigits: 2 }) : Math.round(widthM)} m · roda do mouse: zoom · arraste o fundo: mover</text>
     </svg>
-    {/* Afastar a paralela só diante de parcela confrontante (SIGEF/SNCI). Quilombola, TI, UC, embargo, CAR etc.
-        não são divisa: não movem vértice (Fazenda Raquel, 11/12/2026: RTID AMBÉ puxou V da margem do córrego). */}
-    {paVertex && onPullBackV && ["SIGEF_CERTIFIED", "SNCI_CERTIFIED"].includes(String(item.category ?? "")) && (() => {
+    {/* Afastar a paralela diante de parcela confrontante (SIGEF/SNCI) ou de área protegida (quilombola, TI, UC):
+        o Plinio não lança peça dentro de quilombo (11/12/2026). Embargo, CAR, ANM etc. não movem vértice.
+        Sempre afastamento único na paralela inteira (MTGIR 3.3.1). */}
+    {paVertex && onPullBackV && ["SIGEF_CERTIFIED", "SNCI_CERTIFIED", "PROTECTED"].includes(String(item.category ?? "")) && (() => {
       const g = num(gap);
       // PA1 = afastamento único: uma linha por paralela, com o maior afastamento igual em todos os pontos
       // que tira a sobreposição (todos os V andam juntos). Paralela com distâncias diferentes volta a ser única.
