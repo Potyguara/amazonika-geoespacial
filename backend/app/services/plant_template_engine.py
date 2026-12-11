@@ -252,9 +252,20 @@ def _table(pdf, box, rows, palette, *, columns=1, font_size=6.2):
     # Distribuição equilibrada: blocos não ficam com 20 linhas vazias
     # quando a quantidade de vértices não é múltipla do número de colunas.
     balanced_rows = max(1, math.ceil(len(shown) / columns))
-    cell_width = box.w / columns
+    # Metades separadas por um vão e um filete: cada metade é lida de cima
+    # para baixo e a linha final de uma metade mais curta não parece vazia.
+    gutter = 14.0 if columns > 1 else 0.0
+    cell_width = (box.w - gutter * (columns - 1)) / columns
     for col in range(columns):
-        x = box.x + col * cell_width
+        x = box.x + col * (cell_width + gutter)
+        if col > 0:
+            pdf.setFillColor(colors.white)
+            pdf.rect(x - gutter, box.y + 1, gutter, inner_top - box.y - 1, fill=1, stroke=0)
+            pdf.setStrokeColor(_color(dark))
+            pdf.setLineWidth(1.2)
+            mid = x - gutter / 2
+            pdf.line(mid, box.y + 4, mid, inner_top)
+            pdf.setLineWidth(1)
         xcoords = [x + sum(fractions[:i]) * cell_width for i in range(len(fractions))]
         pdf.setFillColor(_color(pale))
         pdf.rect(x, inner_top - row_h, cell_width, row_h, fill=1, stroke=0)
@@ -292,6 +303,21 @@ def _table(pdf, box, rows, palette, *, columns=1, font_size=6.2):
                         "Escolha papel maior ou outro modelo."
                     )
                 _text(pdf, value, xcoords[i] + 2, yy + 3, fit_font, row_font, dark)
+        # Fecho de cada metade logo abaixo da última linha dela.
+        last = min(balanced_rows, max(0, len(shown) - col * balanced_rows))
+        if last:
+            pdf.setStrokeColor(_color(dark))
+            pdf.setLineWidth(.6)
+            yb = inner_top - row_h * (last + 1)
+            pdf.line(x, yb, x + cell_width, yb)
+            pdf.setLineWidth(1)
+            # Última metade mais curta: a sobra vira a linha de fechamento,
+            # para não parecer um ponto faltando.
+            if (col == columns - 1 and columns > 1 and last < balanced_rows
+                    and len(shown) == len(rows) and shown):
+                _text(pdf, f"Fecha no vértice inicial {shown[0][0]} "
+                      "(último lado: linha acima)", x + 4, yb - row_h + 3,
+                      min(font_size, 6.2), regular, dark)
     return len(shown)
 
 
