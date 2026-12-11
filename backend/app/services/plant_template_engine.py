@@ -241,6 +241,18 @@ def _table(pdf, box, rows, palette, *, columns=1, font_size=6.2):
     pdf.rect(box.x, box.top - 24, box.w, 24, fill=1, stroke=0)
     _text(pdf, "QUADRO DE COORDENADAS E SEGMENTOS", box.x + 9,
           box.top - 16, 8.0, bold, "#FFFFFF")
+    # HN "—" com h preenchida: vértice adotado de parcela certificada (h do
+    # SIGEF do confrontante), sem conversão do IBGE. Nota no cabeçalho.
+    if (any(len(r) > 6 and str(r[6]).strip() == "—" and str(r[5]).strip() not in ("", "—") for r in rows)
+            and any(len(r) > 6 and str(r[6]).strip() not in ("", "—") for r in rows)):
+        note = ("HN (—): vértice adotado de parcela certificada; h conforme o SIGEF do "
+                "confrontante; altitude normal não consta da certificação de origem.")
+        size = 6.4
+        while size > 4.8 and pdfmetrics.stringWidth(note, regular, size) > box.w * 0.55:
+            size -= .2
+        pdf.setFillColor(colors.white)
+        pdf.setFont(regular, size)
+        pdf.drawRightString(box.x + box.w - 9, box.top - 15.5, note)
     header = ("VÉRTICE", "LONGITUDE", "LATITUDE", "ESTE (m)", "NORTE (m)",
               "h (m)", "HN (m)", "AZIMUTE", "DIST. (m)")
     fractions = (.125, .145, .145, .13, .13, .075, .075, .10, .075)

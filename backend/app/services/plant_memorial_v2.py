@@ -26,6 +26,24 @@ DISCLAIMER = (
     "por imagem possuem origens e precisões distintas. A emissão não equivale "
     "à certificação pelo SIGEF/INCRA."
 )
+HN_MISSING_NOTE = (
+    "Vértices sem altitude normal (HN): adotados de parcela certificada, com "
+    "altitude geométrica (h) conforme o SIGEF do confrontante; a altitude normal "
+    "não consta da certificação de origem."
+)
+
+
+def hn_missing(parcels) -> bool:
+    """Algum vértice com h e sem HN, numa peça que traz HN nos demais."""
+    def has(v):
+        return v is not None
+    any_hn = any(has(v) for p in parcels for v in (p.normal_altitudes or []))
+    return any_hn and any(
+        i < len(p.altitudes) and has(p.altitudes[i])
+        and not (i < len(p.normal_altitudes) and has(p.normal_altitudes[i]))
+        for p in parcels for i in range(len(p.points)))
+
+
 PRECISION_NOTICE = (
     "A precisão depende da fonte da geometria; a emissão não corresponde "
     "a certificação fundiária."
@@ -284,6 +302,8 @@ def build_joint_memorial(
         lines.extend(["", "OBSERVAÇÃO:", DISCLAIMER])
     else:
         lines.append(method_note)
+    if hn_missing(parcels):
+        lines.append(HN_MISSING_NOTE)
     person = responsible or professional.get("full_name") or "Não informado"
     lines.extend(["", "________________________________________", person])
     credentials = [
