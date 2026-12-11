@@ -3258,6 +3258,88 @@ export function PecasTecnicasWorkspace({
     followRefresh.current = true;
     setRemeasureNotice("Construção, plano de ajustes e análise de sobreposição apagados. Refaça a construção de vértices e a análise.");
   };
+  // Sobreposição já na prévia da paralela (Plinio, 11/12/2026): antes de inserir os V, a parcela com os
+  // V calculados vai para a mesma análise do servidor; para área vizinha/protegida com desenho, sugere o
+  // maior afastamento único sem sobreposição (PA1).
+  type ChainOverlap = { busy: boolean; error: string; items: Array<{ severity: string; category: string; message: string; overlap_m2?: number }>;
+    suggestion: number | null; at: string };
+  const [chainOverlap, setChainOverlap] = useState<Record<string, ChainOverlap>>({});
+  const prospectiveRing = (chain: PaChain, r: PaChainResult): { ring: Array<[number, number]>; vIdx: number[]; number: string; name: string } | string => {
+    const vs = r.vertices.filter((v) => v.longitude != null && v.latitude != null);
+    if (vs.length !== r.vertices.length) return "Sem coordenadas geográficas nos V: confirme SIRGAS2000 e recalcule.";
+    const anchors = new Set([r.anchor_start, r.anchor_end].filter(Boolean) as string[]);
+    const first = topconBoundary.find((b) => chain.points.includes(b.name));
+    const number = first?.parcel_number ?? "1";
+    const base = topconBoundary.filter((b) => b.parcel_number === number);
+    const replaced = chain.points.filter((n) => !anchors.has(n));
+    let pos: number, list = base;
+    if (chain.replace) {
+      const idx = replaced.map((n) => base.findIndex((b) => b.name === n));
+      if (idx.some((i) => i < 0)) return "Os pontos da paralela não estão todos no perímetro.";
+      list = base.filter((b) => !replaced.includes(b.name));
+      pos = Math.min(...idx);
+      const forward = idx.length < 2 || idx[1] > idx[0];
+      const ordered = forward ? vs : [...vs].reverse();
+      const ring: Array<[number, number]> = list.map((b) => [Number(b.longitude), Number(b.latitude)]);
+      ring.splice(pos, 0, ...ordered.map((v) => [v.longitude as number, v.latitude as number] as [number, number]));
+      const vIdx = ordered.map((_, k) => pos + k);
+      return { ring, vIdx: forward ? vIdx : [...vIdx].reverse(), number, name: first?.parcel_name || data.title };
+    }
+    pos = base.findIndex((b) => b.name === pa2InsertAfter) + 1;
+    if (pos <= 0) return "Escolha após qual vértice inserir os V para checar a sobreposição.";
+    const ring: Array<[number, number]> = base.map((b) => [Number(b.longitude), Number(b.latitude)]);
+    ring.splice(pos, 0, ...vs.map((v) => [v.longitude as number, v.latitude as number] as [number, number]));
+    return { ring, vIdx: vs.map((_, k) => pos + k), number, name: first?.parcel_name || data.title };
+  };
+  const geoRings = (g: unknown): Array<Array<[number, number]>> => {
+    const geo = g as { type?: string; coordinates?: unknown } | null;
+    if (!geo?.coordinates) return [];
+    if (geo.type === "Polygon") return [(geo.coordinates as number[][][])[0].map((p) => [p[0], p[1]] as [number, number])];
+    if (geo.type === "MultiPolygon") return (geo.coordinates as number[][][][]).map((poly) => poly[0].map((p) => [p[0], p[1]] as [number, number]));
+    return [];
+  };
+  const checkChainOverlap = async (chain: PaChain, r: PaChainResult) => {
+    const pr = prospectiveRing(chain, r);
+    if (typeof pr === "string") { setChainOverlap((o) => ({ ...o, [chain.id]: { busy: false, error: pr, items: [], suggestion: null, at: "" } })); return; }
+    setChainOverlap((o) => ({ ...o, [chain.id]: { busy: true, error: "", items: [], suggestion: null, at: "" } }));
+    try {
+      const replaced = replacedParcelIds();
+      const ring = pr.ring;
+      const response = await fetch(`${getApiUrl()}/technical-pieces/sigef/overlap-review`, {
+        method: "POST", credentials: "include", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ uf: municipalityUF.toLowerCase(), replaced_parcel_ids: replaced,
+          replaced_justification: replacedJustification.trim(), replaced_kind: replacedKind, replaced_kinds: effectiveKinds(replaced),
+          parcels: [{ number: pr.number, name: pr.name, geometry: { type: "Polygon", coordinates: [[...ring, ring[0]]] }, vertices: [] }] }),
+      });
+      const payload = await response.json().catch(() => null);
+      if (!response.ok) throw new Error(typeof payload?.detail === "string" ? payload.detail : "A checagem de sobreposição não foi concluída.");
+      const all = (payload?.items ?? []) as Array<{ severity: string; category: string; message: string; overlap_m2?: number; other_geometry?: unknown }>;
+      const items = all.filter((i) => i.severity === "BLOQUEIA" || i.severity === "AVISO_GRAVE");
+      // Sugestão de afastamento único (só PA1 com o mesmo valor em todos os pontos).
+      let suggestion: number | null = null;
+      const d = Number(String(chain.offset).replace(",", "."));
+      const uniformPa1 = (chain.fieldMethod ?? "PA1") === "PA1" && !chain.offsetPerPoint && !chain.offsetFrom && d > 0;
+      const others = items.filter((i) => ["SIGEF_CERTIFIED", "SNCI_CERTIFIED", "PROTECTED"].includes(i.category)).flatMap((i) => geoRings(i.other_geometry));
+      if (uniformPa1 && others.length) {
+        const lat0 = ring[0][1] * Math.PI / 180, kx = 111320 * Math.cos(lat0), ky = 110574;
+        const toM = (p: [number, number]): [number, number] => [p[0] * kx, p[1] * ky];
+        const ringM = ring.map(toM);
+        const members = r.vertices.map((v, k) => {
+          const P = topconPreview?.points.find((q) => q.name === v.support_point);
+          if (!P || P.longitude == null || P.latitude == null) return null;
+          const Pm = toM([P.longitude, P.latitude]), Vm = ringM[pr.vIdx[k]];
+          return { i: pr.vIdx[k], P: Pm, u: v.is_support_point ? null : [(Vm[0] - Pm[0]) / d, (Vm[1] - Pm[1]) / d] as [number, number] };
+        });
+        if (members.every(Boolean)) {
+          const got = uniformChainOffset(ringM, members as Array<{ i: number; P: [number, number]; u: [number, number] | null }>, others.map((o) => o.map(toM)), 0.1, d);
+          suggestion = got != null && got < d - 0.0005 ? Math.floor(got * 1000) / 1000 : null;
+        }
+      }
+      setChainOverlap((o) => ({ ...o, [chain.id]: { busy: false, error: "", items, suggestion, at: new Date().toISOString() } }));
+    } catch (e) {
+      setChainOverlap((o) => ({ ...o, [chain.id]: { busy: false, error: e instanceof Error ? e.message : "Falha na checagem.", items: [], suggestion: null, at: "" } }));
+    }
+  };
   const undoPaChainInsertion = (chain: PaChain) => {
     setTopconBoundary(undoPaChain(chain)); resetInvalidations();
     updatePaChain(chain.id, { insertedNames: [], removed: [] }, true);
@@ -3410,6 +3492,7 @@ export function PecasTecnicasWorkspace({
       if (!response.ok) throw new Error(typeof payload?.detail === "string"
         ? payload.detail : "Não foi possível calcular a paralela.");
       updatePaChain(chain.id, { result: payload as PaChainResult }, true);
+      if (!chain.insertedNames.length) void checkChainOverlap(chain, payload as PaChainResult);
       return payload as PaChainResult;
     } catch (error) {
       updatePaChain(chain.id, { error: error instanceof Error ? error.message : "Falha no cálculo da paralela." }, true);
@@ -7701,6 +7784,24 @@ export function PecasTecnicasWorkspace({
                                       </option>)}
                                     </select>
                                   </label>}
+                                  {chain.insertedNames.length === 0 && (() => { const co = chainOverlap[chain.id];
+                                    return <div className="pecas-card" style={{display:"grid",gap:6,fontSize:13}}>
+                                      <strong>Sobreposições com estes {r.vertex_type === "P" ? "vértices" : "V"} (antes de inserir)</strong>
+                                      {!co && <small>Ainda não checado.</small>}
+                                      {co?.busy && <small role="status">Checando nas bases (SIGEF, SNCI, glebas, áreas protegidas)…</small>}
+                                      {co?.error && <small className="pecas-warning">{co.error}</small>}
+                                      {co && !co.busy && !co.error && co.items.length === 0 && <small style={{color:"#1d6b4f"}}>Nenhuma sobreposição que impeça ou exija atenção.</small>}
+                                      {co?.items.map((i, k) => <small key={k} style={{color: i.severity === "BLOQUEIA" ? "#a32020" : "#8a5a00"}}>
+                                        {i.severity === "BLOQUEIA" ? "Impede: " : "Aviso grave: "}{i.message}</small>)}
+                                      {co?.suggestion != null && <div style={{display:"flex",flexWrap:"wrap",gap:8,alignItems:"center"}}>
+                                        <span>Maior afastamento único sem sobreposição: <strong>{co.suggestion.toLocaleString("pt-BR", { maximumFractionDigits: 3 })} m</strong> (folga de 10 cm).</span>
+                                        <button type="button" className="pecas-primary" style={{padding:"2px 10px"}} disabled={Boolean(paChainBusy)}
+                                          onClick={() => { const next = { ...chain, offset: co.suggestion!.toFixed(3) };
+                                            updatePaChain(chain.id, { offset: next.offset }, true); void calculatePaChain(next); }}>
+                                          Usar em todos os P e recalcular</button></div>}
+                                      <button type="button" className="pecas-secondary" style={{justifySelf:"start",padding:"2px 10px"}}
+                                        disabled={Boolean(co?.busy)} onClick={() => void checkChainOverlap(chain, r)}>Checar sobreposições de novo</button>
+                                    </div>; })()}
                                   {chain.insertedNames.length > 0 ? <>
                                     <p style={{margin:0}}><strong>Inseridos:</strong> {chain.insertedNames.join(", ")}</p>
                                     {paInsertedDiffers(chain) && <button type="button" className="pecas-primary"
