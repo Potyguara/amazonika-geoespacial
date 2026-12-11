@@ -390,14 +390,22 @@ const boundaryLabel=(code?:string,detail?:string)=>boundarySelection(code,detail
 
 function groupTopconParcels(points: TopconBoundaryPoint[], fallback: string) {
   const groups = new globalThis.Map<string, { number: string; name: string; vertices: TopconBoundaryPoint[] }>();
+  // A denominação é da parcela, não do vértice: vértices inseridos depois (V de paralela, adotados do
+  // vizinho, remedidos) podem vir com outro nome ou vazio. Vale a denominação mais frequente do número.
+  const names = new globalThis.Map<string, globalThis.Map<string, number>>();
+  for (const point of points) {
+    const number = point.parcel_number.trim();
+    const name = (point.parcel_name ?? "").trim();
+    if (!number || !name) continue;
+    const m = names.get(number) ?? new globalThis.Map<string, number>();
+    m.set(name, (m.get(name) ?? 0) + 1); names.set(number, m);
+  }
   for (const point of points) {
     const number = point.parcel_number.trim();
     if (!number) throw new Error(`Ponto ${point.name}: informe o número da parcela.`);
-    const name = point.parcel_name.trim() || fallback.trim() || `Parcela ${number}`;
+    const counts = [...(names.get(number) ?? new globalThis.Map<string, number>()).entries()].sort((a, b) => b[1] - a[1]);
+    const name = counts[0]?.[0] || fallback.trim() || `Parcela ${number}`;
     const parcel = groups.get(number);
-    if (parcel && parcel.name !== name) {
-      throw new Error(`Parcela ${number}: denominações divergentes entre os vértices.`);
-    }
     if (parcel) parcel.vertices.push(point);
     else groups.set(number, { number, name, vertices: [point] });
   }
@@ -2653,6 +2661,7 @@ export function PecasTecnicasWorkspace({
     setConstructionSide(m==="PT8"?"FORWARD":"LEFT");
   };
   const openAdditionalVertices = () => {
+    setActionError("");
     setConstructionSkipped(false);setConstructionRequested(true);
     const existing:""|"PB1"|"PS4"|"PS1"=pb1Draft.length?"PB1":ps4Draft.length?"PS4":ps1Points.length?"PS1":"";
     const method=pendingMethod||existing||(hasAdditionalVertices?constructionMethod:"");
@@ -3187,39 +3196,62 @@ export function PecasTecnicasWorkspace({
       ellipsoidal_height_reported_m: np.ellipsoidal_height_reported_m ?? null,
       sigma_n_m: np.sigma_n_m, sigma_e_m: np.sigma_e_m, sigma_hz_m: np.sigma_hz_m, sigma_u_m: np.sigma_u_m,
       sigma_source: np.sigma_source ?? null, sigma_vector_estimate: null });
-    // Mantém nome, código SIGEF, confrontante e tipo de limite; troca só a medição.
-    setTopconBoundary((cur) => cur.map((b) => updates[b.name] ? { ...b, ...fresh(updates[b.name]),
-      ellipsoidal_height_m: updates[b.name].ellipsoidal_height_reported_m ?? null,
-      sigma_lat_m: updates[b.name].sigma_n_m, sigma_lon_m: updates[b.name].sigma_e_m, sigma_h_m: updates[b.name].sigma_u_m,
+    const refreshed = (r: TopconBoundaryPoint): TopconBoundaryPoint => updates[r.name] ? { ...r, ...fresh(updates[r.name]),
+      ellipsoidal_height_m: updates[r.name].ellipsoidal_height_reported_m ?? null,
+      sigma_lat_m: updates[r.name].sigma_n_m, sigma_lon_m: updates[r.name].sigma_e_m, sigma_h_m: updates[r.name].sigma_u_m,
       sigma_reference_confirmed: false, height_reference_confirmed: false,
-      derived_physical_altitude_m: null, derived_physical_model: null, derived_physical_official: false } : b));
+      derived_physical_altitude_m: null, derived_physical_model: null, derived_physical_official: false } : r;
+    // Nova importação = recomeça tudo o que foi construído sobre as posições antigas (pedido do Plinio, 11/12/2026):
+    // desfaz as paralelas (PA1/PT5/PT6, os P de apoio voltam ao perímetro), tira os V de outros métodos
+    // (PA2, PT8...), apaga rascunhos PS4/PB1/PS1, o plano de ajustes e as análises de sobreposição.
+    // Vértices adotados de parcela certificada (SIGEF) continuam: a coordenada deles é a do SIGEF.
+    const hasBuilt = paChains.length > 0 || ps4Draft.length > 0 || pb1Draft.length > 0 || ps1Points.length > 0
+      || topconBoundary.some((b) => b.derived_calculation) || Boolean(overlapReview)
+      || Object.keys(adjPlan.moves).length > 0 || Object.keys(adjPlan.inserts ?? {}).length > 0;
+    if (hasBuilt && !window.confirm("Atualizar os marcos remedidos vai apagar a construção de vértices (paralelas, PT5/PT6, PA2, PT8, PS4, PB1), "
+      + "o plano de ajustes e a análise de sobreposição antiga. Os vértices adotados de parcela certificada ficam. Continuar?")) return;
+    let boundary = topconBoundary;
+    for (const chain of [...paChains].reverse())
+      boundary = undoPaChain({ ...chain, removed: (chain.removed ?? []).map(refreshed) }, boundary);
+    const droppedV = boundary.filter((b) => b.derived_calculation && !(b as { adopted_from_certified?: unknown }).adopted_from_certified).map((b) => b.sigef_vertex_code || b.name);
+    boundary = boundary.filter((b) => !b.derived_calculation || (b as { adopted_from_certified?: unknown }).adopted_from_certified).map(refreshed);
+    const hadChains = paChains.length;
+    setTopconBoundary(boundary);
     setTopconPreview((old) => old && ({ ...old, points: old.points.map((p) => updates[p.name] ? { ...p, ...fresh(updates[p.name]) } : p) }));
     // Fator do IBGE é por ponto: os remedidos precisam de novo fator.
     setVerticalFactors((old) => Object.fromEntries(Object.entries(old).filter(([k]) => !updates[k])));
     setVerticalFactorUncertainty((old) => Object.fromEntries(Object.entries(old).filter(([k]) => !updates[k])));
     setVerticalConfirmed((old) => Object.fromEntries(Object.entries(old).filter(([k]) => !updates[k])));
     setVerticalCalculated(null);
-    // Paralelas apoiadas nesses marcos precisam ser recalculadas.
-    const touched = paChains.filter((c) => c.points.some((n) => updates[n]) || (c.removed ?? []).some((r) => updates[r.name])).map((c) => c.id);
-    const refreshed = (r: TopconBoundaryPoint): TopconBoundaryPoint => updates[r.name] ? { ...r, ...fresh(updates[r.name]),
-      ellipsoidal_height_m: updates[r.name].ellipsoidal_height_reported_m ?? null,
-      sigma_lat_m: updates[r.name].sigma_n_m, sigma_lon_m: updates[r.name].sigma_e_m, sigma_h_m: updates[r.name].sigma_u_m,
-      sigma_reference_confirmed: false, height_reference_confirmed: false } : r;
-    setPaChains((old) => old.map((c) => touched.includes(c.id) ? { ...c, result: null, removed: (c.removed ?? []).map(refreshed),
-      error: "Marco remedido (" + c.points.filter((n) => updates[n]).join(", ") + "): desfaça a inserção, recalcule e insira de novo." } : c));
+    setPaChains([]); setActiveChainId(""); setPa2Result(null); setPa2Witnesses([]); setMapHint(null); setPa2Mode(false);
+    setPs4Draft([]); setPb1Draft([]); setPs1Points([]); setPb1Partial(null);
+    setConstructionRequested(false); setConstructionSkipped(false); setActionError("");
     resetInvalidations(); setOverlapReview(null);
-    // O plano de ajustes propunha onde relocar esses marcos; agora vale a posição medida.
-    const doneCodes = new Set(entries.flatMap((e) => [e.code, e.mark]));
-    setAdjPlan((old) => ({ ...old, moves: Object.fromEntries(Object.entries(old.moves).filter(([k]) => !doneCodes.has(k))) }));
-    setPlanCheck(null); setPlanSim(null);
-    // Remonta a parcela no mapa com as posições novas (antes os vértices ficavam no lugar antigo).
+    setAdjPlan({ ...EMPTY_PLAN }); setPlanCheck(null); setPlanSim(null);
+    // Remonta a parcela no mapa com as posições novas e refaz a análise de sobreposição.
     followRefresh.current = true;
     setRemeasureLog((old) => [...old, ...entries]);
     setRemeasure(null);
     setRemeasureNotice(`${entries.length} marco(s) atualizado(s): ${entries.map((e) => e.code).join(", ")}. `
-      + "Refaça: " + (touched.length ? "as paralelas que usam esses marcos (passo 3), " : "")
-      + "o fator do IBGE desses pontos (passo 4)"
-      + ", a análise de sobreposição e a ODS. O restante da peça foi mantido.");
+      + "Construção, plano de ajustes e análises antigas foram limpos"
+      + (hadChains ? " (" + hadChains + " paralela(s) desfeita(s)" + (droppedV.length ? ", " + droppedV.length + " V removido(s)" : "") + ")" : droppedV.length ? " (" + droppedV.length + " V removido(s))" : "")
+      + ". Refaça o fator do IBGE dos pontos remedidos, a construção de vértices e a ODS.");
+  };
+  // Recomeçar construção e sobreposição sem nova importação (ex.: peça já remedida com a versão antiga).
+  const clearBuiltWork = () => {
+    if (!window.confirm("Apagar a construção de vértices (paralelas, PT5/PT6, PA2, PT8, PS4, PB1), o plano de ajustes e a análise "
+      + "de sobreposição? Os pontos medidos e os vértices adotados de parcela certificada ficam. Continuar?")) return;
+    let boundary = topconBoundary;
+    for (const chain of [...paChains].reverse()) boundary = undoPaChain(chain, boundary);
+    boundary = boundary.filter((b) => !b.derived_calculation || (b as { adopted_from_certified?: unknown }).adopted_from_certified);
+    setTopconBoundary(boundary);
+    setPaChains([]); setActiveChainId(""); setPa2Result(null); setPa2Witnesses([]); setMapHint(null); setPa2Mode(false);
+    setPs4Draft([]); setPb1Draft([]); setPs1Points([]); setPb1Partial(null);
+    setConstructionRequested(false); setConstructionSkipped(false); setActionError("");
+    resetInvalidations(); setOverlapReview(null);
+    setAdjPlan({ ...EMPTY_PLAN }); setPlanCheck(null); setPlanSim(null);
+    followRefresh.current = true;
+    setRemeasureNotice("Construção, plano de ajustes e análise de sobreposição apagados. Refaça a construção de vértices e a análise.");
   };
   const undoPaChainInsertion = (chain: PaChain) => {
     setTopconBoundary(undoPaChain(chain)); resetInvalidations();
@@ -3232,6 +3264,11 @@ export function PecasTecnicasWorkspace({
     if (chain.id === activeChainId) setActiveChainId("");
   };
   const resetAllPaChains = () => {
+    const hasBuilt = paChains.length > 0 || ps4Draft.length > 0 || pb1Draft.length > 0 || ps1Points.length > 0
+      || topconBoundary.some((b) => b.derived_calculation) || Boolean(overlapReview)
+      || Object.keys(adjPlan.moves).length > 0 || Object.keys(adjPlan.inserts ?? {}).length > 0;
+    if (hasBuilt && !window.confirm("Atualizar os marcos remedidos vai apagar a construção de vértices (paralelas, PT5/PT6, PA2, PT8, PS4, PB1), "
+      + "o plano de ajustes e a análise de sobreposição antiga. Os vértices adotados de parcela certificada ficam. Continuar?")) return;
     let boundary = topconBoundary;
     for (const chain of [...paChains].reverse()) boundary = undoPaChain(chain, boundary);
     setTopconBoundary(boundary); resetInvalidations();
@@ -4984,6 +5021,8 @@ export function PecasTecnicasWorkspace({
                     <span>📂 Importar relatório TOPCON (HTML, XLSX ou PDF)</span>
                     <input type="file" accept=".html,.htm,.xlsx,.pdf" disabled={remeasureBusy} onChange={e=>{
                       const file=e.currentTarget.files?.[0];if(file)void loadRemeasure(file);e.currentTarget.value="";}}/></label>
+                  <button type="button" className="pecas-secondary" style={{justifySelf:"start"}} disabled={remeasureBusy}
+                    onClick={clearBuiltWork}>Recomeçar construção de vértices e sobreposição</button>
                   {remeasureBusy&&<p role="status" style={{margin:0}}>Lendo o relatório…</p>}
                   {remeasureError&&<p role="alert" className="pecas-warning" style={{margin:0}}>{remeasureError}</p>}
                   {remeasureNotice&&<p role="status" className="geo96-next-step" style={{margin:0}}>{remeasureNotice}</p>}
