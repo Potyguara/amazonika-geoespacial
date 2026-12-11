@@ -16,7 +16,7 @@ import { getApiUrl } from "@/lib/api";
 import { buildPs4Closure } from "@/lib/ps4-closure";
 import { lonLatToSirgasUtm } from "@/lib/utm-sirgas-preview";
 import { autoMatch, hasSigmas, remeasurableMarks, shiftBetween } from "@/lib/remeasure-marks";
-import { distToRing, intersectionArea, offsetSide, pointInRing, pullBackAlongRay, pullBackVertex, segmentTouches, selfIntersects, snapOutside, tilesForView } from "@/lib/overlap-edit";
+import { distToRing, intersectionArea, offsetSide, pointInRing, pullBackAlongRay, segmentTouches, selfIntersects, snapOutside, tilesForView, uniformChainOffset } from "@/lib/overlap-edit";
 import { estimatePs4NormalAltitudes } from "@/lib/ps4-normal-altitude-preview";
 import { evaluatePs4Controls, type Ps4Quality, type Ps4Control } from "@/lib/ps4-quality";
 import { autoPolygon } from "@/lib/auto-polygon";
@@ -998,7 +998,8 @@ export function OverlapSketch({ item, parcels, odsVertices = [], imagery = [], p
   // Correção automática incluída no plano (calculada sobre o anel original desta parcela).
   onAddToPlan?: (r: OverlapCorrection, original: Array<Record<string, unknown>>, adopted: Record<string, string>) => void;
   // V de paralela PA1: apoio, afastamento atual e posição (para "Afastar este V da divisa").
-  paVertex?: (code: string) => { support: string; d: number; supportLL: [number, number]; vertexLL: [number, number] } | null;
+  paVertex?: (code: string) => { support: string; d: number; supportLL: [number, number]; vertexLL: [number, number];
+    chainId: string; members: Array<{ code: string; d: number; supportLL: [number, number] }> } | null;
   onPullBackV?: (code: string, newOffset: number) => Promise<string>;
   onAdoptInPiece?: (r: OverlapCorrection, adopted: Record<string, string>) => string;
   onFollowCertified?: (original: Array<Record<string, unknown>>, r: FollowCertifiedResult) => string;
@@ -1347,23 +1348,40 @@ export function OverlapSketch({ item, parcels, odsVertices = [], imagery = [], p
     </svg>
     {paVertex && onPullBackV && (() => {
       const g = num(gap);
+      // PA1 = afastamento único: uma linha por paralela, com o maior afastamento igual em todos os pontos
+      // que tira a sobreposição (todos os V andam juntos). Paralela com distâncias diferentes volta a ser única.
+      const ringNow = baseLL.map(toM);
+      const seen = new Set<string>();
       const rows = target.map(codeOf).filter((c, i, all) => all.indexOf(c) === i && lockedV(c)).map(c => {
-        const info = paVertex(c); if (!info) return null;
-        const i = target.findIndex(t => codeOf(t) === c), n = target.length;
-        const r = pullBackVertex(toM(info.supportLL), toM(info.vertexLL), n > 2 ? toM(baseLL[(i - 1 + n) % n]) : null,
-          n > 2 ? toM(baseLL[(i + 1) % n]) : null, otherM, Number.isFinite(g) ? g : 0.1);
-        if (!r) return null;
-        const d = info.d * r.t / r.length; // |apoio→V| é proporcional ao afastamento (fator de esquadria fixo)
-        return { c, info, d };
+        const info = paVertex(c); if (!info || seen.has(info.chainId)) return null;
+        const members = info.members.map(m => { const i = target.findIndex(t => codeOf(t) === m.code); if (i < 0) return null;
+          const P = toM(m.supportLL), V = ringNow[i];
+          return { i, P, u: m.d > 0 ? [(V[0] - P[0]) / m.d, (V[1] - P[1]) / m.d] as [number, number] : null, d: m.d, code: m.code }; });
+        if (members.some(m => !m)) return null;
+        const ms = members as Array<{ i: number; P: [number, number]; u: [number, number] | null; d: number; code: string }>;
+        const ds = ms.filter(m => m.d > 0).map(m => m.d);
+        if (!ds.length) return null;
+        const dMax = Math.max(...ds), uniform = ds.every(x => Math.abs(x - dMax) < 0.0005);
+        const touching = ms.some(m => m.u && otherM.some(o => pointInRing(ringNow[m.i], o)))
+          || otherM.reduce((a, o) => a + intersectionArea(ringNow, o), 0) > 0.01;
+        if (uniform && !touching) return null;
+        const d = uniformChainOffset(ringNow, ms, otherM, Number.isFinite(g) ? g : 0.1, dMax);
+        if (d == null) return null;
+        if (uniform && Math.abs(d - dMax) < 0.0005) return null;
+        seen.add(info.chainId);
+        const named = ms.filter(m => m.u);
+        return { c, info, d, from: uniform ? dMax.toLocaleString("pt-BR", { maximumFractionDigits: 3 })
+          : [...new Set(ds.map(x => x.toLocaleString("pt-BR", { maximumFractionDigits: 3 })))].join(" / "),
+          span: named.length ? named[0].code + " … " + named[named.length - 1].code + " (" + named.length + " V)" : c };
       }).filter((x): x is NonNullable<typeof x> => Boolean(x));
       if (!rows.length && !pullMsg) return null;
       return <div className="pecas-card" style={{ display: "grid", gap: 6, fontSize: 13 }}>
         <strong>V da paralela (PA1) dentro da área vizinha ou com lado cruzando a divisa</strong>
         <small>A PA1 tem um afastamento único (MTGIR 3.3.1): o botão recalcula a paralela INTEIRA com o novo valor, e todos os V dela andam juntos.
           Se cada ponto precisa de uma distância diferente, não é PA1: meça a margem em campo e use PT5 Irradiação (ou PT6) em Construção de vértices.
-          Com mais de um V aqui, use o menor valor. Nomes e códigos não mudam. Folga <input style={{ width: 60 }} value={gap} onChange={e => setGap(e.target.value)} /> m</small>
-        {rows.map(({ c, info, d }) => <div key={c} style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
-          <span>{c}: afastamento da paralela {info.d.toLocaleString("pt-BR", { maximumFractionDigits: 3 })} → {d.toLocaleString("pt-BR", { maximumFractionDigits: 3 })} m (todos os pontos)</span>
+          O valor é o maior afastamento único que tira a sobreposição de toda a paralela. Nomes e códigos não mudam. Folga <input style={{ width: 60 }} value={gap} onChange={e => setGap(e.target.value)} /> m</small>
+        {rows.map(({ c, d, from, span }) => <div key={c} style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
+          <span>Paralela {span}: afastamento {from} → {d.toLocaleString("pt-BR", { maximumFractionDigits: 3 })} m em todos os pontos</span>
           <button type="button" className="pecas-primary" style={{ padding: "2px 10px" }} disabled={Boolean(pullBusy)}
             onClick={() => { setPullBusy(c); setPullMsg("");
               void onPullBackV(c, Math.floor(d * 1000) / 1000).then(m => setPullMsg(m)).finally(() => setPullBusy("")); }}>
@@ -3384,8 +3402,22 @@ export function PecasTecnicasWorkspace({
     const k = (calc.chain_points ?? []).indexOf(support);
     const d = Array.isArray(calc.offsets_m) && k >= 0 ? Number(calc.offsets_m[k]) : Number(calc.offset_m);
     if (!Number.isFinite(d) || d <= 0 || chain.offsetFrom) return null;
+    // Todos os vértices da paralela (para o afastamento único): código no anel, apoio e afastamento atual.
+    const members = chain.insertedNames.map((name) => {
+      const mb = topconBoundary.find((p) => p.name === name);
+      const mc = mb?.derived_calculation as { offsets_m?: number[] | null; offset_m?: number; chain_points?: string[];
+        vertex?: { support_point?: string; is_support_point?: boolean } } | null | undefined;
+      const sp = mc?.vertex?.support_point, Q = topconPreview?.points.find((q) => q.name === sp);
+      if (!mb || !sp || !Q || !Number.isFinite(Q.latitude as number) || !Number.isFinite(Q.longitude as number)) return null;
+      const kk = (mc?.chain_points ?? []).indexOf(sp);
+      const dk = mc?.vertex?.is_support_point ? 0 : Array.isArray(mc?.offsets_m) && kk >= 0 ? Number(mc!.offsets_m![kk]) : Number(mc?.offset_m);
+      return { code: String(mb.sigef_vertex_code || mb.name), d: Number.isFinite(dk) ? dk : 0,
+        supportLL: [Q.longitude as number, Q.latitude as number] as [number, number] };
+    });
+    if (members.some((m) => !m)) return null;
     return { support, d, supportLL: [P.longitude as number, P.latitude as number] as [number, number],
-      vertexLL: [Number(b.longitude), Number(b.latitude)] as [number, number] };
+      vertexLL: [Number(b.longitude), Number(b.latitude)] as [number, number],
+      chainId: chain.id, members: members as Array<{ code: string; d: number; supportLL: [number, number] }> };
   };
   // Vizinha certificada (decisão do Plinio, 10/12/2026): o vértice desta parcela passa a ser o do
   // vizinho na própria peça (coordenada e código SIGEF dele), sem remedição; o original fica no histórico.

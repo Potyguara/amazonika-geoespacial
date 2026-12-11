@@ -219,3 +219,29 @@ export function pullBackVertex(P: Pt, V: Pt, prev: Pt | null, next: Pt | null, r
   for (let k = 0; k < 40; k++) { const mid = (lo + hi) / 2; if (ok(mid)) lo = mid; else hi = mid; }
   return lo > 0.01 ? { t: lo, length: L } : null;
 }
+
+/**
+ * PA1 (MTGIR 3.3.1: afastamento único): maior afastamento d ≤ dMax, igual para a paralela inteira,
+ * em que o anel não sobrepõe as áreas vizinhas (área ≤ maxArea) e cada V que anda fica a pelo menos
+ * `gap` da divisa. Cada membro da paralela é o índice do V no anel, o ponto de apoio P e a direção
+ * unitária apoio→V por metro de afastamento (u = (V − P)/dₖ); u = null para afastamento 0 (o próprio P).
+ * Devolve null se nem com afastamento mínimo resolve.
+ */
+export function uniformChainOffset(ring: Pt[], members: Array<{ i: number; P: Pt; u: Pt | null }>, rings: Pt[][],
+  gap: number, dMax: number, maxArea = 0.01): number | null {
+  if (!members.length || !(dMax > 0)) return null;
+  const ok = (d: number) => {
+    const r = ring.slice();
+    for (const m of members) if (m.u) r[m.i] = [m.P[0] + m.u[0] * d, m.P[1] + m.u[1] * d];
+    if (rings.reduce((a, o) => a + intersectionArea(r, o), 0) > maxArea) return false;
+    return members.every((m) => !m.u || rings.every((o) => !pointInRing(r[m.i], o) && distToRing(r[m.i], o) >= gap - 1e-9));
+  };
+  if (ok(dMax)) return dMax;
+  const steps = 500;
+  let lo = -1;
+  for (let k = steps - 1; k >= 1; k--) { const d = dMax * k / steps; if (ok(d)) { lo = d; break; } }
+  if (lo < 0) return null;
+  let hi = lo + dMax / steps;
+  for (let k = 0; k < 40; k++) { const mid = (lo + hi) / 2; if (ok(mid)) lo = mid; else hi = mid; }
+  return lo > 0.01 ? lo : null;
+}
