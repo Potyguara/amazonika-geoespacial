@@ -140,7 +140,17 @@ def quilombo_pending_phase(layer, feature) -> str | None:
     if "QUILOMB" not in where:
         return None
     phase = _prop(feature, QUILOMBO_PHASE_KEYS)
-    if not phase or "TITUL" in phase or "DECRET" in phase:
+    if not phase:
+        return None
+    # Camada INCRA: fase RTID/PORTARIA/INCRA = em andamento; TITULADO, TITULO PARCIAL, DECRETO e CCDRU impedem.
+    # Datas de decreto/titulação preenchidas também impedem (st_titulad não é confiável). Título anulado = sem título.
+    for key in ("dt_decreto", "dt_titulac"):
+        value = _prop(feature, (key,))
+        if value and value not in ("-", "NULL", "NONE", "0"):
+            return None
+    if "ANULAD" in phase:
+        return phase
+    if "TITUL" in phase or "DECRET" in phase or "CCDRU" in phase or "CONCESS" in phase:
         return None
     return phase
 
