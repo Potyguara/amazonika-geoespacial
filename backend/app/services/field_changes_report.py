@@ -208,10 +208,17 @@ def field_action(item: dict) -> str:
         return (f"Localizar o marco {item.get('neighbor_code')} do vizinho, conferir a concordância e "
                 f"adotar o código dele no lugar de {item['code']}.")
     if k == "V_AFASTADO":
-        txt = (f"V virtual (não é ocupado). Conferir a distância de {item.get('support')} até a divisa: "
-               f"{_n(item.get('offset_to'))} m")
-        return txt + (f" (antes {_n(item.get('offset_from'))} m)." if item.get("offset_from") is not None else ".")
+        txt = (f"Afastamento proposto de {item.get('support')} até a divisa: {_n(item.get('offset_to'))} m"
+               + (f" (antes {_n(item.get('offset_from'))} m)" if item.get("offset_from") is not None else "")
+               + ". Em limite natural (margem), o vértice tem de estar na margem real: medir em campo, de "
+               f"{item.get('support')} até a margem, distância e direção (PT5 Irradiação) ou ocupar a margem com GNSS. "
+               "Se a margem estiver mais longe que o proposto, encurtar o afastamento não resolve: a sobreposição "
+               "com o vizinho continua e deve ser tratada com ele.")
+        return txt
     if k == "CERT_INCLUIDO":
+        if "-V-" in str(item.get("neighbor_code") or ""):
+            return (f"Vértice virtual {item.get('neighbor_code')} da parcela certificada vizinha (sem marco): só assumir "
+                    "código e coordenada para seguir a divisa dela. Nada a localizar nem rastrear em campo (MTGIR 2.3.1).")
         return (f"Vértice {item.get('neighbor_code')} da parcela certificada vizinha, incluído para seguir a divisa dela: "
                 "localizar o marco e conferir a concordância (MTGIR 2.3.1). Não precisa ser rastreado.")
     if item.get("certified_line"):
@@ -256,6 +263,7 @@ def _sketch(changes: dict, width: float, height: float = 95 * mm) -> Drawing | N
         return width / 2 + (p["easting_m"] - cx) * k, height / 2 + (p["northing_m"] - cy) * k
 
     d = Drawing(width, height)
+    placed: list[tuple[float, float, float, float]] = []
     for ring in changes["rings"]:
         coords = [c for p in ring if p for c in xy(p)]
         if len(coords) >= 6:
@@ -274,8 +282,18 @@ def _sketch(changes: dict, width: float, height: float = 95 * mm) -> Drawing | N
         label_at = a or b
         if label_at:
             x, y = xy(label_at)
-            label = it.get("neighbor_code") if it["kind"] in ("ADOTADO_PECA", "ADOTADO_PLANO", "CERT_INCLUIDO") else it["code"]
-            d.add(String(x + 3, y + 3, str(label), fontSize=5.5, fillColor=col))
+            label = str(it.get("neighbor_code") if it["kind"] in ("ADOTADO_PECA", "ADOTADO_PLANO", "CERT_INCLUIDO") else it["code"])
+            # Rótulos de vértices próximos não podem se sobrepor: desce o rótulo até achar espaço, com linha de chamada.
+            lw, lh = 5.5 * 0.55 * len(label), 6.5
+            lx, ly = x + 3, y + 3
+            for _ in range(40):
+                if not any(lx < bx + bw and bx < lx + lw and ly < by + bh and by < ly + lh for bx, by, bw, bh in placed):
+                    break
+                ly -= lh
+            placed.append((lx, ly, lw, lh))
+            if abs(ly - (y + 3)) > 0.1:
+                d.add(Line(x, y, lx, ly + 2, strokeColor=col, strokeWidth=0.3))
+            d.add(String(lx, ly, label, fontSize=5.5, fillColor=col))
     return d
 
 
@@ -357,8 +375,10 @@ def build_field_report(title: str, piece_id: str, snapshot: dict, changes: dict,
         doc.kv(kv)
     # Rodapé conforme o que de fato precisa de campo (Plinio, 11/12/2026: a frase genérica confundia).
     measure = [it["code"] for it in items if it["kind"] in ("NOVO", "MOVIDO")]
-    check = [str(it.get("neighbor_code") or it["code"]) for it in items
-             if it["kind"] in ("ADOTADO_PECA", "CERT_INCLUIDO", "ADOTADO_PLANO")]
+    cert = [str(it.get("neighbor_code") or it["code"]) for it in items
+            if it["kind"] in ("ADOTADO_PECA", "CERT_INCLUIDO", "ADOTADO_PLANO")]
+    check = [c for c in cert if "-V-" not in c]
+    assume = [c for c in cert if "-V-" in c]
     virtual = [it["code"] for it in items if it["kind"] == "V_AFASTADO"]
     doc.section("Resumo do trabalho de campo")
     if measure:
@@ -366,11 +386,14 @@ def build_field_report(title: str, piece_id: str, snapshot: dict, changes: dict,
                  + ". Depois importe a nova medição na peça.", raw=True)
     if check:
         doc.para("<b>Só localizar e conferir a concordância (sem rastreio, MTGIR 2.3.1):</b> " + ", ".join(check) + ".", raw=True)
+    if assume:
+        doc.para("<b>Vértices virtuais da certificada (sem marco): só assumir código e coordenada:</b> "
+                 + ", ".join(assume) + ".", raw=True)
     if virtual:
-        doc.para("<b>Vértices V (não ocupados):</b> " + ", ".join(virtual) + ". Conferir em campo a distância do ponto "
-                 "de apoio até a divisa. Se as distâncias da cadeia ficarem diferentes entre si, refaça a cadeia como "
-                 "PT5 (irradiação: distância + direção medidas) ou PT6 (interseção linear): a paralela PA1 exige "
-                 "afastamento único (MTGIR 3.3.1).", raw=True)
+        doc.para("<b>V da paralela afastados:</b> " + ", ".join(virtual) + ". Medir em campo, de cada ponto de apoio até "
+                 "a margem, distância e direção (PT5 Irradiação) ou ocupar a margem com GNSS, e refazer a cadeia com os "
+                 "valores medidos: a paralela PA1 exige afastamento único (MTGIR 3.3.1) e, em limite natural, o vértice "
+                 "fica na margem real, não numa distância escolhida para caber.", raw=True)
     if not measure:
         doc.para("Nenhum marco precisa ser implantado ou medido de novo.")
     doc.para("Concluído o campo, gere a ODS final.")

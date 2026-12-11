@@ -187,7 +187,17 @@ class TechnicalReport:
         y = 11 * mm
         c.line(MARGIN_L, y + 3.5 * mm, PAGE_W - MARGIN_R, y + 3.5 * mm)
         c.setFont(sans, 6.8)
-        c.drawString(MARGIN_L, y, "Responsável técnico: " + (rt_line(self.rt) or "não informado"))
+        # Linha do RT não pode invadir o "Página x de y" (Raquel, 11/12/2026): reduz a fonte se preciso.
+        text = "Responsável técnico: " + (rt_line(self.rt) or "não informado")
+        room = PAGE_W - MARGIN_R - MARGIN_L - c.stringWidth(f"Página {page} de {total}", sans, 6.8) - 4 * mm
+        size = 6.8
+        while size > 5.0 and c.stringWidth(text, sans, size) > room:
+            size -= 0.2
+        c.setFont(sans, size)
+        while c.stringWidth(text, sans, size) > room and len(text) > 20:
+            text = text[:-2].rstrip() + "…"
+        c.drawString(MARGIN_L, y, text)
+        c.setFont(sans, 6.8)
         c.setFont(sans, 5.8)
         c.drawString(MARGIN_L, y - 3.2 * mm, f"Ref. {self.reference}")
         c.drawRightString(PAGE_W - MARGIN_R, y, f"Página {page} de {total}")
