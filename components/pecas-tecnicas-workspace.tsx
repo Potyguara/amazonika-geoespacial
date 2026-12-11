@@ -3142,14 +3142,15 @@ export function PecasTecnicasWorkspace({
       }
       const changed = Object.values(match).filter(Boolean).length;
       const total = remeasurableMarks(candidates).length;
-      if (!matched || (changed === total && total > 0)) {
-        // Nada casa ou mudou tudo: é outro levantamento, recomeça a peça.
-        if (window.confirm(matched
-          ? "Todos os " + total + " pontos medidos mudaram: este relatório é um novo levantamento. Recomeçar a peça com ele (apaga perímetro, construções e fatores)?"
-          : "Nenhum ponto deste relatório corresponde aos marcos da peça. Recomeçar a peça com ele (apaga perímetro, construções e fatores)?"))
+      if (!matched) {
+        // Nada casa: é outro levantamento, recomeça a peça.
+        if (window.confirm("Nenhum ponto deste relatório corresponde aos marcos da peça. Recomeçar a peça com ele (apaga perímetro, construções e fatores)?"))
           void importTopcon(file);
         return;
       }
+      // Mesmo que todos tenham mudado (ex.: base reprocessada), a poligonal, a ordem, os códigos SIGEF
+      // e os vértices adotados ficam: só as coordenadas e σ são trocadas (Plinio, 11/12/2026).
+      void total;
       const unmatchedNames = preview.points.filter((p) => p.point_role !== "CONTROL" && autoUnmatched.includes(p.name)).map((p) => p.name);
       if (!changed && unmatchedNames.length) {
         // Pontos do relatório sem marco correspondente: mostra a tabela para o usuário indicar o marco.
@@ -3217,7 +3218,11 @@ export function PecasTecnicasWorkspace({
     boundary = boundary.filter((b) => !b.derived_calculation || (b as { adopted_from_certified?: unknown }).adopted_from_certified).map(refreshed);
     const hadChains = paChains.length;
     setTopconBoundary(boundary);
-    setTopconPreview((old) => old && ({ ...old, points: old.points.map((p) => updates[p.name] ? { ...p, ...fresh(updates[p.name]) } : p) }));
+    // Pontos novos do relatório (não casados com marco) entram na lista para poderem ser incluídos na poligonal.
+    const usedNew = new Set(pairs.map(([n]) => n));
+    const extra = remeasure.preview.points.filter((p) => p.point_role !== "CONTROL" && !usedNew.has(p.name));
+    setTopconPreview((old) => old && ({ ...old, points: [...old.points.map((p) => updates[p.name] ? { ...p, ...fresh(updates[p.name]) } : p),
+      ...extra.filter((p) => !old.points.some((q) => q.name === p.name))] }));
     // Fator do IBGE é por ponto: os remedidos precisam de novo fator.
     setVerticalFactors((old) => Object.fromEntries(Object.entries(old).filter(([k]) => !updates[k])));
     setVerticalFactorUncertainty((old) => Object.fromEntries(Object.entries(old).filter(([k]) => !updates[k])));
