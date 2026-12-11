@@ -26,6 +26,10 @@ DISCLAIMER = (
     "por imagem possuem origens e precisões distintas. A emissão não equivale "
     "à certificação pelo SIGEF/INCRA."
 )
+PRECISION_NOTICE = (
+    "A precisão depende da fonte da geometria; a emissão não corresponde "
+    "a certificação fundiária."
+)
 SIZES = [("A3", landscape(A3)),
          ("A2", landscape(A2)), ("A1", landscape(A1)), ("A0", landscape(A0))]
 SCALES = [100, 200, 250, 500, 750, 1000, 1500, 2000, 2500, 5000, 7500,
@@ -269,14 +273,17 @@ def build_joint_memorial(
             f"perímetro: {_br_number(parcel.perimeter, 2)} m."
         )
         lines.append("")
+    # Nota técnica do método (sempre). A ressalva de documento preliminar só
+    # entra quando a peça tem pendência (croqui=True).
+    method_note = (
+        ("Coordenadas referenciadas ao SIRGAS 2000; área em SGL e distâncias horizontais conforme MTGIR, " if all(p.metrics_method == "SGL_GRS80" for p in parcels) else "Coordenadas referenciadas ao SIRGAS 2000; medidas geodésicas preliminares GRS80 nas parcelas sem h completa. ") +
+        ("azimutes pelo formulário de Puissant." if all(p.azimuth_method=="PUISSANT" for p in parcels) else "azimutes geodésicos GRS80; há segmentos fora do domínio de Puissant.")
+    )
     if croqui:
-        lines.append(
-            ("Coordenadas referenciadas ao SIRGAS 2000; área em SGL e distâncias horizontais conforme MTGIR, " if all(p.metrics_method == "SGL_GRS80" for p in parcels) else "Coordenadas referenciadas ao SIRGAS 2000; medidas geodésicas preliminares GRS80 nas parcelas sem h completa. ") +
-            ("Azimutes pelo formulário de Puissant. " if all(p.azimuth_method=="PUISSANT" for p in parcels) else "Azimutes geodésicos GRS80; há segmentos fora do domínio de Puissant. ") + 
-            "A precisão depende da fonte da geometria; a emissão não corresponde "
-            "a certificação fundiária."
-        )
+        lines.append(method_note + " " + PRECISION_NOTICE)
         lines.extend(["", "OBSERVAÇÃO:", DISCLAIMER])
+    else:
+        lines.append(method_note)
     person = responsible or professional.get("full_name") or "Não informado"
     lines.extend(["", "________________________________________", person])
     credentials = [

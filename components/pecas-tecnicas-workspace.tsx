@@ -4842,6 +4842,20 @@ export function PecasTecnicasWorkspace({
     return () => window.clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [planAutoKey]);
+  // Ressalva de documento preliminar no rodapé da planta e no memorial: automática.
+  // Só sai quando há pendência real (sobreposição que impede a ODS ou análise
+  // desatualizada, altitudes faltando, geometria orbital/PB1). Sem pendência, nada.
+  const croquiPendencies: string[] = [];
+  if (!overlapReview || !overlapReviewCurrent()) croquiPendencies.push("análise de sobreposição não feita com os dados atuais");
+  else if (overlapReview.blocks_final_ods) croquiPendencies.push("sobreposição que impede a ODS");
+  if (topconBoundary.length >= 3 && !altitudeAllDone()) croquiPendencies.push("altitudes do IBGE faltando");
+  if (ps4Ready || pb1Ready) croquiPendencies.push("vértices por restituição de imagem (PS4/PB1)");
+  const croquiNeeded = croquiPendencies.length > 0;
+  useEffect(() => {
+    if (!open) return;
+    if (data.croqui !== croquiNeeded) onDataChange("croqui", croquiNeeded);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, croquiNeeded, data.croqui]);
   if (!open) return null;
 
   const field = (label: string, key: keyof PecasData, placeholder = "") => {
@@ -5960,10 +5974,11 @@ export function PecasTecnicasWorkspace({
                 {field("Título da planta", "plantHeading")}
                 {field("Título do memorial", "memorialHeading")}
               </div>
-              <label className="pecas-check">
-                <input type="checkbox" checked={data.croqui} onChange={(e) => onDataChange("croqui", e.target.checked)} />
-                Inserir ressalva opcional de croqui nos documentos
-              </label>
+              <p className="pecas-note">
+                {croquiNeeded
+                  ? `A planta e o memorial saem com a ressalva de documento preliminar no rodapé enquanto houver pendência: ${croquiPendencies.join("; ")}.`
+                  : "Sem pendências: a planta e o memorial saem sem a ressalva de documento preliminar."}
+              </p>
               <div className="pecas-rt-heading">
                 <h3>Responsável técnico</h3>
                 <button className="pecas-secondary" type="button" onClick={onRtReload}

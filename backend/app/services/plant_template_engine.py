@@ -380,10 +380,10 @@ def _map(pdf, box, parcels, transformer, zone, hemi, scale_value, palette,
     if elements.get("scale_text",True) or elements.get("scale_bar",True):
         label_layout.reserved.append(Box(scale_rect.x-4,scale_rect.y-4,
                                          scale_rect.w+8,scale_rect.h+8))
-    center = tuple(sum(p[i] for p in points)/len(points) for i in (0,1))
-    center_xy = xy(*center)
+    all_coords = []
     for p in parcels:
         coords = [xy(*transformer.transform(*pos)) for pos in p.points]
+        all_coords.append(coords)
         path = pdf.beginPath()
         path.moveTo(*coords[0])
         for point in coords[1:]:
@@ -396,51 +396,31 @@ def _map(pdf, box, parcels, transformer, zone, hemi, scale_value, palette,
         for cx, cy in coords:
             pdf.setFillColor(colors.white)
             pdf.circle(cx, cy, 2.4, fill=1, stroke=1)
-        # Confrontações são prioritárias: uma identificação por cadeia.
-        # A âncora fica no maior segmento contínuo da cadeia, evitando
-        # que o texto desapareça após a reserva dos 61 nomes de vértices.
-        if elements.get("confrontants"):
-            from app.services.plant_detail_elements import grouped_label_positions
-            chain_indices=grouped_label_positions(p)
-            for idx in sorted(chain_indices):
-                if not p.confrontants[idx].strip():
-                    continue
-                a,b=coords[idx],coords[(idx+1)%len(coords)]
-                dx,dy=b[0]-a[0],b[1]-a[1]
-                angle=math.degrees(math.atan2(dy,dx))
-                if angle>90:angle-=180
-                if angle< -90:angle+=180
-                px,py=(a[0]+b[0])/2,(a[1]+b[1])/2
-                norm=math.hypot(dx,dy) or 1
-                nx,ny=-dy/norm,dx/norm
-                from app.services.plant_label_layout import Box
-                placed=label_layout.place(
-                    pdf,[p.confrontants[idx]],(px,py),angle=angle,
-                    color=_color("#245B44"),desired=8.0,minimum=6.1,
-                    offsets=[(nx*31,ny*31),(-nx*31,-ny*31),
-                             (nx*48,ny*48),(-nx*48,-ny*48),
-                             (nx*68,ny*68),(-nx*68,-ny*68)],
-                    allow_callout=True,white_background=False,
-                )
-                if not placed:
-                    raise ValueError("Confrontante não pôde ser posicionado.")
-        if elements.get("vertex_labels", True):
-            for i, point in enumerate(coords):
-                label_layout.place(pdf,[p.names[i]],point,
-                                   desired=6.5,minimum=5.0,
-                                   offsets=[(8,7),(-8,7),(8,-7),(-8,-7)],
-                                   allow_callout=False,white_background=False)
-        if elements.get("azimuths") or elements.get("distances"):
-            for i, point in enumerate(coords):
-                _azimuth_and_distance(
-                    pdf, point,coords[(i+1)%len(coords)],
-                    p.segments[i],p.confrontants[i],center_xy,
-                    (actual.x,actual.y,actual.w,actual.h),
-                    layout=label_layout,
-                    show_azimuth=bool(elements.get("azimuths")),
-                    show_distance=bool(elements.get("distances")),
-                    show_confrontants=False,
-                )
+    # Rótulos depois de todas as parcelas desenhadas: nomes dos vértices,
+    # confrontantes ao longo da lateral e azimute/distância de todos os
+    # lados (chamada com linha quando não cabe junto do lado).
+    from app.services.plant_map_labels import MapLabeler, label_parcel
+    from app.services.plant_memorial_v2 import _azimuth_minutes, _br_number
+    from shapely.geometry import LineString as _Line
+    labeler = MapLabeler(
+        (label_layout.bounds.x, label_layout.bounds.y,
+         label_layout.bounds.w, label_layout.bounds.h),
+        reserved_boxes=list(label_layout.reserved),
+        font=_fonts()[1],
+    )
+    for coords in all_coords:
+        labeler.add_obstacle(_Line(list(coords) + [coords[0]]).buffer(0.9))
+    for p, coords in zip(parcels, all_coords):
+        label_parcel(
+            pdf, labeler, coords, list(p.names), list(p.segments),
+            list(p.confrontants),
+            show_vertices=bool(elements.get("vertex_labels", True)),
+            show_azimuth=bool(elements.get("azimuths")),
+            show_distance=bool(elements.get("distances")),
+            show_confrontants=bool(elements.get("confrontants")),
+            azimuth_text=lambda seg: _azimuth_minutes(seg["azimuth"]),
+            distance_text=lambda seg: _br_number(seg["distance"], 2) + " m",
+        )
     regular, bold, _ = _fonts()
     if elements.get("north", True):
         pdf.setFillColor(colors.white)
