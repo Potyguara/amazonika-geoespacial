@@ -4579,8 +4579,16 @@ export function PecasTecnicasWorkspace({
   const urlRef = useRef<string | null>(null);
   // Ao reabrir a peça, recarrega a planta + memorial já emitida. Ela só vale se os dados
   // atuais gerarem a mesma chave salva; se algo mudou, a etapa pede nova geração.
+  // Só ao abrir/recarregar a peça. Quando o id do documento muda porque a planta acabou de
+  // ser gerada aqui, não restaura a chave antiga salva (isso escondia a planta recém-gerada:
+  // "Documento ainda não gerado ou configurações alteradas").
+  const restoreRevisionRef = useRef<unknown>(null);
+  const pdfGeneratingRef = useRef(false);
   useEffect(() => {
     const key = loadedTopconDraft?.plant_pdf?.key;
+    const sameRevision = restoreRevisionRef.current === loadedTopconRevision;
+    restoreRevisionRef.current = loadedTopconRevision;
+    if (sameRevision && (pdfGeneratingRef.current || lastPdfKey.current !== "")) return;
     if (!loadedPieceId || !savedPdfDocumentId || !key) return;
     let active = true;
     fetch(`${getApiUrl()}/tools/documents/${savedPdfDocumentId}`, { credentials: "include", cache: "no-store" })
@@ -4669,12 +4677,24 @@ export function PecasTecnicasWorkspace({
         .map(number => topconBoundary.filter(point => point.parcel_number === number)
           .map(point => point.sigef_vertex_code || point.name))
       : [];
+  // Ressalva de documento preliminar: só impedimento real. Análise "desatualizada" não
+  // entra (a assinatura muda com detalhes que não são impedimento). A chave da planta usa
+  // este valor calculado, não o campo salvo, para a planta não se invalidar sozinha
+  // quando o campo é sincronizado depois de gerar/salvar/reabrir.
+  function croquiPendencyList(): string[] {
+    const out: string[] = [];
+    if (!overlapReview) out.push("análise de sobreposição ainda não feita");
+    else if (overlapReview.blocks_final_ods) out.push("sobreposição que impede a ODS");
+    if (topconBoundary.length >= 3 && !altitudeAllDone()) out.push("altitudes do IBGE faltando");
+    if (ps4Ready || pb1Ready) out.push("vértices por restituição de imagem (PS4/PB1)");
+    return out;
+  }
   const commonKey = stableKey({
     selected: selectedIds,
     polygons: chosen,
     title: data.title, plantHeading: data.plantHeading,
     memorialHeading: data.memorialHeading, owner: data.owner,
-    rg: data.rg, cpf: data.cpf, address: data.address, croqui: data.croqui, rtProfile,
+    rg: data.rg, cpf: data.cpf, address: data.address, croqui: croquiPendencyList().length > 0, rtProfile,
   });
   const pdfKey = stableKey({
     commonKey, format: data.format, orientation: data.orientation,
@@ -4697,10 +4717,10 @@ export function PecasTecnicasWorkspace({
     return "";
   }
   // ---- Dependência entre etapas (cada uma vale só com os dados atuais) ----
-  const altitudeNeeded = () => topconBoundary.filter((point) => topconPreview?.points.some((o) => o.name === point.name)
+  function altitudeNeeded() { return topconBoundary.filter((point) => topconPreview?.points.some((o) => o.name === point.name)
     || (Boolean(point.derived_calculation) && !["PS4", "PB1", "PS1"].includes(point.sigef_method)
-        && Number.isFinite(point.ellipsoidal_height_m as number)));
-  const altitudeAllDone = () => altitudeNeeded().every((p) => verticalCalculated?.some((r) => r.name === p.name));
+        && Number.isFinite(point.ellipsoidal_height_m as number))); }
+  function altitudeAllDone() { return altitudeNeeded().every((p) => verticalCalculated?.some((r) => r.name === p.name)); }
   function geometryCurrent(): boolean {
     if (!selectedIds.length) return false;
     if (pb1Ready || ps4Ready) return true;
@@ -4771,6 +4791,7 @@ export function PecasTecnicasWorkspace({
   const handleGeneratePlantAndMemorial = async () => {
     if (!chosen.length || pdfBusy) return;
     const requestedKey = pdfKey;
+    pdfGeneratingRef.current = true;
     setPdfBusy(true);
     setPdfError("");
     try {
@@ -4786,6 +4807,7 @@ export function PecasTecnicasWorkspace({
       setPdfError(error instanceof Error
         ? error.message : "Falha ao gerar planta e memorial.");
     } finally {
+      pdfGeneratingRef.current = false;
       setPdfBusy(false);
     }
   };
@@ -4845,14 +4867,7 @@ export function PecasTecnicasWorkspace({
   // Ressalva de documento preliminar no rodapé da planta e no memorial: automática.
   // Só sai quando há pendência real (sobreposição que impede a ODS ou análise
   // desatualizada, altitudes faltando, geometria orbital/PB1). Sem pendência, nada.
-  const croquiPendencies: string[] = [];
-  // Só impedimento real: a análise mais recente acusa sobreposição que impede a ODS.
-  // Análise "desatualizada" não entra (a assinatura muda com detalhes que não são
-  // impedimento, e a etapa de sobreposições já cobra refazer quando preciso).
-  if (!overlapReview) croquiPendencies.push("análise de sobreposição ainda não feita");
-  else if (overlapReview.blocks_final_ods) croquiPendencies.push("sobreposição que impede a ODS");
-  if (topconBoundary.length >= 3 && !altitudeAllDone()) croquiPendencies.push("altitudes do IBGE faltando");
-  if (ps4Ready || pb1Ready) croquiPendencies.push("vértices por restituição de imagem (PS4/PB1)");
+  const croquiPendencies = croquiPendencyList();
   const croquiNeeded = croquiPendencies.length > 0;
   useEffect(() => {
     if (!open) return;
