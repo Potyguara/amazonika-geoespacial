@@ -3261,9 +3261,12 @@ export function PecasTecnicasWorkspace({
   // Sobreposição já na prévia da paralela (Plinio, 11/12/2026): antes de inserir os V, a parcela com os
   // V calculados vai para a mesma análise do servidor; para área vizinha/protegida com desenho, sugere o
   // maior afastamento único sem sobreposição (PA1).
+  type ChainLayer = { key: string; group: string; color: string; geometry: Record<string, unknown>; fill?: number; dashed?: boolean; width?: number };
   type ChainOverlap = { busy: boolean; error: string; items: Array<{ severity: string; category: string; message: string; overlap_m2?: number }>;
-    suggestion: number | null; at: string };
+    suggestion: number | null; at: string; layers?: ChainLayer[] };
   const [chainOverlap, setChainOverlap] = useState<Record<string, ChainOverlap>>({});
+  // Grupos de camadas escondidos pelo usuário no mapa da prévia.
+  const [hiddenGroups, setHiddenGroups] = useState<Record<string, boolean>>({});
   const prospectiveRing = (chain: PaChain, r: PaChainResult): { ring: Array<[number, number]>; vIdx: number[]; number: string; name: string } | string => {
     const vs = r.vertices.filter((v) => v.longitude != null && v.latitude != null);
     if (vs.length !== r.vertices.length) return "Sem coordenadas geográficas nos V: confirme SIRGAS2000 e recalcule.";
@@ -3315,6 +3318,26 @@ export function PecasTecnicasWorkspace({
       if (!response.ok) throw new Error(typeof payload?.detail === "string" ? payload.detail : "A checagem de sobreposição não foi concluída.");
       const all = (payload?.items ?? []) as Array<{ severity: string; category: string; message: string; overlap_m2?: number; other_geometry?: unknown }>;
       const items = all.filter((i) => i.severity === "BLOQUEIA" || i.severity === "AVISO_GRAVE");
+      // Camadas para conferir no mapa: parcela final, ligações das pontas, áreas vizinhas e interseções.
+      const CAT: Record<string, [string, string]> = { SIGEF_CERTIFIED: ["Parcelas SIGEF", "#d97706"], SNCI_CERTIFIED: ["Imóveis SNCI", "#7c3aed"],
+        PROTECTED: ["Áreas protegidas (quilombola, TI, UC)", "#b91c1c"], GLEBA: ["Glebas", "#0e7490"], SPU: ["SPU", "#1d4ed8"],
+        EMBARGO: ["Embargos", "#9f1239"], CAR: ["CAR", "#65a30d"], PARCELA_CANCELAMENTO: ["Parcelas em cancelamento/substituídas", "#6b7280"],
+        PARCELA_SUBSTITUIDA: ["Parcelas em cancelamento/substituídas", "#6b7280"] };
+      const n = ring.length, a = Math.min(...pr.vIdx), b = Math.max(...pr.vIdx);
+      const layers: ChainLayer[] = [
+        { key: "final", group: "Parcela final com os V", color: "#facc15", fill: 0.08, dashed: true, width: 3,
+          geometry: { type: "Polygon", coordinates: [[...ring, ring[0]]] } },
+        { key: "links", group: "Ligações das pontas (V ↔ vértice vizinho)", color: "#db2777", fill: 0, width: 4,
+          geometry: { type: "MultiLineString", coordinates: [[ring[(a - 1 + n) % n], ring[a]], [ring[b], ring[(b + 1) % n]]] } },
+        ...(all as Array<{ category: string; other_geometry?: unknown; overlap_geometry?: unknown }>).flatMap((i, k) => {
+          const [group, color] = CAT[i.category] ?? [i.category, "#64748b"];
+          const out: ChainLayer[] = [];
+          if (i.other_geometry) out.push({ key: "o" + k, group, color, geometry: i.other_geometry as Record<string, unknown> });
+          if (i.overlap_geometry) out.push({ key: "x" + k, group: "Sobreposição (interseção)", color: "#ef4444", fill: 0.45, width: 2,
+            geometry: i.overlap_geometry as Record<string, unknown> });
+          return out;
+        }),
+      ];
       // Sugestão de afastamento único (só PA1 com o mesmo valor em todos os pontos).
       let suggestion: number | null = null;
       const d = Number(String(chain.offset).replace(",", "."));
@@ -3335,7 +3358,7 @@ export function PecasTecnicasWorkspace({
           suggestion = got != null && got < d - 0.0005 ? Math.floor(got * 1000) / 1000 : null;
         }
       }
-      setChainOverlap((o) => ({ ...o, [chain.id]: { busy: false, error: "", items, suggestion, at: new Date().toISOString() } }));
+      setChainOverlap((o) => ({ ...o, [chain.id]: { busy: false, error: "", items, suggestion, at: new Date().toISOString(), layers } }));
     } catch (e) {
       setChainOverlap((o) => ({ ...o, [chain.id]: { busy: false, error: e instanceof Error ? e.message : "Falha na checagem.", items: [], suggestion: null, at: "" } }));
     }
@@ -7941,7 +7964,17 @@ export function PecasTecnicasWorkspace({
             <div className={constructionMethod === "PS4" || constructionMethod === "PB1" || constructionMethod === "PS1" ? "ps4-map-column" : undefined} style={{ overflow: "auto", minHeight: 0 }}>
               <div className="pecas-card">
                   <h4>Mapa ampliado — {constructionMethod}</h4>
+                  {(() => { const cid = activeChainId || paChains[paChains.length - 1]?.id || ""; const layers = chainOverlap[cid]?.layers ?? [];
+                    const groups = [...new Set(layers.map((l) => l.group))];
+                    return groups.length > 0 && <div style={{display:"flex",flexWrap:"wrap",gap:"4px 14px",fontSize:12,margin:"4px 0"}}>
+                      <strong style={{width:"100%"}}>Camadas da prévia (marque para ver no mapa)</strong>
+                      {groups.map((g) => { const color = layers.find((l) => l.group === g)!.color;
+                        return <label key={g} style={{display:"inline-flex",gap:4,alignItems:"center"}}>
+                          <input type="checkbox" checked={!hiddenGroups[g]} onChange={(e) => setHiddenGroups((h) => ({ ...h, [g]: !e.target.checked }))} />
+                          <span style={{width:12,height:12,background:color,display:"inline-block",borderRadius:2}} />{g}</label>; })}
+                    </div>; })()}
                   <Pa2WitnessMap
+                    areaLayers={(chainOverlap[activeChainId || paChains[paChains.length - 1]?.id || ""]?.layers ?? []).filter((l) => !hiddenGroups[l.group])}
                     polygonGeometry={displaySituationGeometry}
                     polygonKey={displaySituationKey}
                     points={[...topconPreview.points.filter(point => point.point_role !== "CONTROL").map(point => ({

@@ -45,6 +45,8 @@ type Props = {
   hint?: { longitude: number; latitude: number } | null;
   polygonGeometry?: Record<string, unknown> | null;
   polygonKey?: string;
+  /** Camadas de conferência (áreas vizinhas, interseções, parcela final com os V), já filtradas pelo usuário. */
+  areaLayers?: Array<{ key: string; color: string; geometry: Record<string, unknown>; fill?: number; dashed?: boolean; width?: number }>;
   ps4SceneId?: string;
   ps4ReportAttached?: boolean;
   pb1Raster?: {
@@ -64,13 +66,14 @@ type Props = {
 /** Mapa de apoio PA2: clique nos dois testemunhos de cada alinhamento. */
 export function Pa2WitnessMap({ points, selected, intersection, onPick,
   method = "PA2", supportLineMode = false, chainMode = false, overlayLines = [], overlayPoints = [], onPositionHint, hint,
-  polygonGeometry, polygonKey = "", ps4Points = [], ps4Candidate,
+  polygonGeometry, polygonKey = "", areaLayers = [], ps4Points = [], ps4Candidate,
   ps4ClosureGeometry, onPs4Click, ps4CheckCapture = false, ps4Raster = null, ps4ReportAttached = false,
   ps4SceneId = "CBERS4A_WPM_PCA_RGB321_20261016_214_113", pb1Raster = null, pb1Dtm = null }: Props) {
   const container = useRef<HTMLDivElement>(null);
   const mapRef = useRef<Map | null>(null);
   const sourceRef = useRef(new VectorSource());
   const polygonSourceRef = useRef(new VectorSource());
+  const areaSourceRef = useRef(new VectorSource());
   const ps4SourceRef = useRef(new VectorSource());
   const closureSourceRef = useRef(new VectorSource());
   const ps4ClickRef = useRef(onPs4Click);
@@ -156,6 +159,19 @@ export function Pa2WitnessMap({ points, selected, intersection, onPick,
             fill: new Fill({ color: "rgba(1, 130, 100, 0.12)" }),
             stroke: new Stroke({ color: "#01d4a0", width: 3 }),
           }),
+        }),
+        new VectorLayer({
+          source: areaSourceRef.current,
+          style: (feature) => {
+            const color = String(feature.get("color") ?? "#64748b");
+            const fill = Number(feature.get("fill") ?? 0.12);
+            const hex = color.replace("#", "");
+            const rgb = [0, 2, 4].map((i) => parseInt(hex.slice(i, i + 2), 16) || 0).join(",");
+            return new Style({
+              fill: new Fill({ color: `rgba(${rgb},${fill})` }),
+              stroke: new Stroke({ color, width: Number(feature.get("width") ?? 2), lineDash: feature.get("dashed") ? [8, 5] : undefined }),
+            });
+          },
         }),
         new VectorLayer({
           source: closureSourceRef.current,
@@ -288,10 +304,25 @@ export function Pa2WitnessMap({ points, selected, intersection, onPick,
       footprintRef.current = null;
       source.clear();
       polygonSourceRef.current.clear();
+      areaSourceRef.current.clear();
       ps4SourceRef.current.clear();
       closureSourceRef.current.clear();
     };
   }, []);
+
+  const areaKey = JSON.stringify(areaLayers.map((l) => l.key));
+  useEffect(() => {
+    const source = areaSourceRef.current;
+    source.clear();
+    for (const layer of areaLayers) {
+      try {
+        const features = new GeoJSON().readFeatures(layer.geometry, { dataProjection: "EPSG:4326", featureProjection: "EPSG:3857" });
+        for (const f of features) { f.set("color", layer.color); f.set("fill", layer.fill ?? 0.12); f.set("dashed", Boolean(layer.dashed)); f.set("width", layer.width ?? 2); }
+        source.addFeatures(features);
+      } catch { /* geometria inválida: fica fora do mapa */ }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [areaKey]);
 
   useEffect(() => {
     const source = polygonSourceRef.current;
