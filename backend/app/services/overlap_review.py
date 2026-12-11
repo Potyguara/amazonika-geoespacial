@@ -127,6 +127,24 @@ def is_apa(feature) -> bool:
     return False
 
 
+QUILOMBO_PHASE_KEYS = ("fase", "fase_proce", "fase_proc", "fase_proces", "etapa", "st_fase", "situacao", "status")
+
+
+def quilombo_pending_phase(layer, feature) -> str | None:
+    """Fase do território quilombola quando ainda não titulado nem decretado (RTID, portaria...).
+
+    Decisão do Plinio (11/12/2026): quilombola em RTID/não titulado é aviso grave (o INCRA avalia);
+    titulado ou decretado impede. Sem campo de fase, continua impedindo.
+    """
+    where = _plain(f"{getattr(layer, 'slug', '')} {getattr(layer, 'source_name', '')}")
+    if "QUILOMB" not in where:
+        return None
+    phase = _prop(feature, QUILOMBO_PHASE_KEYS)
+    if not phase or "TITUL" in phase or "DECRET" in phase:
+        return None
+    return phase
+
+
 def is_certified(feature) -> bool:
     """Sem campo de situação, a camada é tratada como certificada."""
     status = _prop(feature, STATUS_KEYS)
@@ -537,11 +555,14 @@ def review_overlaps(parcels: list[dict], layers: Iterable[Layer], *,
                     # APA admite área privada: só aviso. Embargo IBAMA: só aviso.
                     severity = {"SIGEF_CERTIFIED": BLOCKS if is_certified(feature) else uncertified_severity,
                                 "SNCI_CERTIFIED": BLOCKS, "SIGEF_INTERNAL": INFO,
-                                "PROTECTED": SEVERE if is_apa(feature) else BLOCKS,
+                                "PROTECTED": SEVERE if is_apa(feature) or quilombo_pending_phase(layer, feature) else BLOCKS,
                                 "CAR": INFO}.get(role, SEVERE)
                     label = ROLE_LABEL.get(role, role)
                     if role == "SIGEF_CERTIFIED" and not is_certified(feature):
                         label = f"parcela SIGEF ainda não certificada ({_prop(feature, STATUS_KEYS).lower()})"
+                    pending = quilombo_pending_phase(layer, feature) if role == "PROTECTED" else None
+                    if pending:
+                        label = f"território quilombola ainda não titulado (fase: {pending.lower()}; aviso grave, o INCRA avalia)"
                     extent = overlap_extent(pct)
                     other_area = area_m2(feature.geometry)
                     other_pct = 100 * overlap / other_area if other_area else 0.0
