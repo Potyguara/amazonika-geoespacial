@@ -355,5 +355,23 @@ def build_field_report(title: str, piece_id: str, snapshot: dict, changes: dict,
         if it.get("height_m") is not None:
             kv.append(("h (elipsoidal)", f"{_n(it['height_m'])} m"))
         doc.kv(kv)
-    doc.para("Depois de implantar e medir os marcos, importe a nova medição na peça e gere a ODS final.")
+    # Rodapé conforme o que de fato precisa de campo (Plinio, 11/12/2026: a frase genérica confundia).
+    measure = [it["code"] for it in items if it["kind"] in ("NOVO", "MOVIDO")]
+    check = [str(it.get("neighbor_code") or it["code"]) for it in items
+             if it["kind"] in ("ADOTADO_PECA", "CERT_INCLUIDO", "ADOTADO_PLANO")]
+    virtual = [it["code"] for it in items if it["kind"] == "V_AFASTADO"]
+    doc.section("Resumo do trabalho de campo")
+    if measure:
+        doc.para("<b>Implantar/relocar e medir com GNSS:</b> " + ", ".join(measure)
+                 + ". Depois importe a nova medição na peça.", raw=True)
+    if check:
+        doc.para("<b>Só localizar e conferir a concordância (sem rastreio, MTGIR 2.3.1):</b> " + ", ".join(check) + ".", raw=True)
+    if virtual:
+        doc.para("<b>Vértices V (não ocupados):</b> " + ", ".join(virtual) + ". Conferir em campo a distância do ponto "
+                 "de apoio até a divisa. Se as distâncias da cadeia ficarem diferentes entre si, refaça a cadeia como "
+                 "PT5 (irradiação: distância + direção medidas) ou PT6 (interseção linear): a paralela PA1 exige "
+                 "afastamento único (MTGIR 3.3.1).", raw=True)
+    if not measure:
+        doc.para("Nenhum marco precisa ser implantado ou medido de novo.")
+    doc.para("Concluído o campo, gere a ODS final.")
     return doc.build()
