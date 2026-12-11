@@ -51,6 +51,16 @@ class NormativeChecksTest(unittest.TestCase):
         errors, _, _ = check_vertices([V("ABCD-V-0001", "PA3", s=0.1, sh=0.1)], "P1")
         self.assertTrue(any("PA3" in e for e in errors))
 
+    def test_pa1_requires_single_offset(self):
+        def pa1(code, offsets):
+            v = V(code, "PA1", "LN1")
+            v["derived_calculation"] = {"operation": "OFFSET_POLYLINE", "offsets_m": offsets}
+            return v
+        errors, _, _ = check_vertices([pa1("ABCD-V-0001", [50, 0, 50, 50])], "P1")
+        self.assertEqual(errors, [])  # 0 = o próprio P
+        errors, _, _ = check_vertices([pa1("ABCD-V-0001", [50, 18.002, 50, 11.071])], "P1")
+        self.assertTrue(any("afastamento único" in e and "11,071" in e for e in errors))
+
 
 if __name__ == "__main__":
     unittest.main()

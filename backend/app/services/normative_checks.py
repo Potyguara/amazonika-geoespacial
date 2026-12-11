@@ -80,6 +80,14 @@ def check_vertices(vertices: list[dict], parcel_label: str) -> tuple[list[str], 
         if method in NO_FENCE and ("LA1" in (own, prev)):
             problems.append(f"{method} não se aplica a limite por cerca (MTGIR Tabela 6, nota 20)")
 
+        calc = v.get("derived_calculation") if isinstance(v.get("derived_calculation"), dict) else {}
+        if method == "PA1" and calc.get("operation") == "OFFSET_POLYLINE" and isinstance(calc.get("offsets_m"), list):
+            ds = {round(float(d), 3) for d in calc["offsets_m"] if _num(d) not in (None, 0.0)}
+            if len(ds) > 1:
+                problems.append("PA1 com afastamentos diferentes entre os pontos ("
+                                + ", ".join(f"{d:.3f}".replace(".", ",") for d in sorted(ds))
+                                + " m): paralela exige afastamento único (MTGIR 3.3.1). Use um só afastamento, "
+                                "divida em trechos ou meça a margem com PT5/PT6")
         s_lat, s_lon, s_h = _num(v.get("sigma_lat_m")), _num(v.get("sigma_lon_m")), _num(v.get("sigma_h_m"))
         h = _num(v.get("ellipsoidal_height_m"))
         if h is None:

@@ -1359,14 +1359,15 @@ export function OverlapSketch({ item, parcels, odsVertices = [], imagery = [], p
       if (!rows.length && !pullMsg) return null;
       return <div className="pecas-card" style={{ display: "grid", gap: 6, fontSize: 13 }}>
         <strong>V da paralela (PA1) dentro da área vizinha ou com lado cruzando a divisa</strong>
-        <small>Recalcula só o afastamento do ponto de apoio desse V, para ele e os dois lados ligados a ele ficarem fora da divisa, com a folga indicada.
-          Os outros V, os nomes e os códigos não mudam. Folga <input style={{ width: 60 }} value={gap} onChange={e => setGap(e.target.value)} /> m</small>
+        <small>A PA1 tem um afastamento único (MTGIR 3.3.1): o botão recalcula a paralela INTEIRA com o novo valor, e todos os V dela andam juntos.
+          Se cada ponto precisa de uma distância diferente, não é PA1: meça a margem em campo e use PT5 Irradiação (ou PT6) em Construção de vértices.
+          Com mais de um V aqui, use o menor valor. Nomes e códigos não mudam. Folga <input style={{ width: 60 }} value={gap} onChange={e => setGap(e.target.value)} /> m</small>
         {rows.map(({ c, info, d }) => <div key={c} style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
-          <span>{c}: afastamento em {info.support} {info.d.toLocaleString("pt-BR", { maximumFractionDigits: 3 })} → {d.toLocaleString("pt-BR", { maximumFractionDigits: 3 })} m</span>
+          <span>{c}: afastamento da paralela {info.d.toLocaleString("pt-BR", { maximumFractionDigits: 3 })} → {d.toLocaleString("pt-BR", { maximumFractionDigits: 3 })} m (todos os pontos)</span>
           <button type="button" className="pecas-primary" style={{ padding: "2px 10px" }} disabled={Boolean(pullBusy)}
             onClick={() => { setPullBusy(c); setPullMsg("");
               void onPullBackV(c, Math.floor(d * 1000) / 1000).then(m => setPullMsg(m)).finally(() => setPullBusy("")); }}>
-            {pullBusy === c ? "Recalculando..." : "Afastar este V da divisa"}</button>
+            {pullBusy === c ? "Recalculando..." : "Usar este afastamento na paralela inteira"}</button>
         </div>)}
         {pullMsg && <small role="status">{pullMsg}</small>}
       </div>;
@@ -3528,20 +3529,31 @@ export function PecasTecnicasWorkspace({
     const chain = b && paChains.find((c) => c.insertedNames.includes(b.name));
     if (!info || !chain) return "Este V não veio de uma paralela PA1 inserida nesta peça.";
     const fmt = (x: number) => x.toFixed(3);
-    const offsets: Record<string, string> = chain.offsetPerPoint ? { ...(chain.offsets ?? {}) }
+    // PA1 = um afastamento único entre as linhas (MTGIR 3.3.1). Mudar só o apoio deste V deixaria a
+    // linha com distâncias diferentes, o que não é paralela: a cadeia inteira passa a usar o novo valor
+    // (pontos com afastamento 0 continuam sendo o próprio P).
+    const before: Record<string, string> = chain.offsetPerPoint ? { ...(chain.offsets ?? {}) }
       : Object.fromEntries(chain.points.map((n) => [n, chain.offset]));
+    const isZero = (x: string | undefined) => Number(String(x ?? "").replace(",", ".")) === 0 && String(x ?? "").trim() !== "";
+    const offsets: Record<string, string> = Object.fromEntries(chain.points.map((n) => [n, isZero(before[n]) ? "0" : fmt(newOffset)]));
     const sigmas: Record<string, string> = chain.offsetPerPoint ? { ...(chain.offsetSigmas ?? {}) }
       : Object.fromEntries(chain.points.map((n) => [n, chain.offsetSigma]));
-    offsets[info.support] = fmt(newOffset);
-    const adjustments = [...(chain.offsetAdjustments ?? []), { point: info.support, from: info.d, to: Number(fmt(newOffset)),
-      at: new Date().toISOString(), reason: "V " + code + " afastado da divisa vizinha (análise de sobreposição)",
-      vertex: code, v_from: { longitude: info.vertexLL[0], latitude: info.vertexLL[1] } }];
+    const at = new Date().toISOString();
+    const changed = chain.points.filter((n) => !isZero(before[n]) && Number(String(before[n]).replace(",", ".")) !== Number(fmt(newOffset)));
+    const vOf = (n: string) => topconBoundary.find((p) => (p.derived_calculation as { vertex?: { support_point?: string } } | null)?.vertex?.support_point === n
+      && chain.insertedNames.includes(p.name));
+    const adjustments = [...(chain.offsetAdjustments ?? []), ...changed.map((n) => { const vb = vOf(n);
+      return { point: n, from: Number(String(before[n]).replace(",", ".")), to: Number(fmt(newOffset)), at,
+        reason: "Paralela inteira com afastamento único (V " + code + " fora da divisa vizinha)",
+        vertex: vb ? (vb.sigef_vertex_code || vb.name) : n,
+        v_from: vb ? { longitude: Number(vb.longitude), latitude: Number(vb.latitude) } : undefined }; })];
     const patched: PaChain = { ...chain, offsetPerPoint: true, offsets, offsetSigmas: sigmas, offsetAdjustments: adjustments };
     const result = await calculatePaChain(patched);
     if (!result) return "Não foi possível recalcular a paralela: veja o erro em Construção de vértices.";
     const err = updateInsertedPaChain(patched, result, { offsetPerPoint: true, offsets, offsetSigmas: sigmas, offsetAdjustments: adjustments });
-    return err || ("Afastamento de " + info.support + ": " + info.d.toLocaleString("pt-BR", { maximumFractionDigits: 3 }) + " → "
-      + newOffset.toLocaleString("pt-BR", { maximumFractionDigits: 3 }) + " m. " + code + " atualizado; rode a análise de sobreposições de novo.");
+    return err || ("Paralela recalculada com afastamento único de " + newOffset.toLocaleString("pt-BR", { maximumFractionDigits: 3 })
+      + " m em todos os pontos (antes " + info.d.toLocaleString("pt-BR", { maximumFractionDigits: 3 })
+      + " m em " + info.support + "). Todos os V da paralela andaram; rode a análise de sobreposições de novo.");
   };
   const insertPaChain = (chain: PaChain) => {
     const result = chain.result;
