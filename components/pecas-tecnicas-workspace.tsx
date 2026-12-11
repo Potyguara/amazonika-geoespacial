@@ -987,7 +987,7 @@ function FollowCertifiedPanel({ item, ring, onApply, onPreview }: {
 
 export function OverlapSketch({ item, parcels, odsVertices = [], imagery = [], plan = EMPTY_PLAN, onPlan, onAddToPlan, paVertex, onPullBackV, onAdoptInPiece, onFollowCertified }: {
   item: { overlap_geometry?: GeoJsonArea | null; other_geometry?: GeoJsonArea | null; vertex_hints?: VertexHint[];
-    overlap_m2?: number; extent?: string; other_certified?: boolean; message?: string; gleba_outside?: boolean };
+    overlap_m2?: number; extent?: string; other_certified?: boolean; message?: string; gleba_outside?: boolean; category?: string };
   parcels: Array<Array<{ code: string; lon: number; lat: number }>>;
   odsVertices?: Array<Array<Record<string, unknown>>>;
   imagery?: SketchImagery[];
@@ -1346,7 +1346,9 @@ export function OverlapSketch({ item, parcels, odsVertices = [], imagery = [], p
         <text x={0} y={-5} fontSize={11}>{fmtLen(bar)}</text></g>
       <text x={W - 12} y={18} fontSize={11} textAnchor="end" stroke="#fff" strokeWidth={3} paintOrder="stroke">↑ N · largura {widthM < 10 ? widthM.toLocaleString("pt-BR", { maximumFractionDigits: 2 }) : Math.round(widthM)} m · roda do mouse: zoom · arraste o fundo: mover</text>
     </svg>
-    {paVertex && onPullBackV && (() => {
+    {/* Afastar a paralela só diante de parcela confrontante (SIGEF/SNCI). Quilombola, TI, UC, embargo, CAR etc.
+        não são divisa: não movem vértice (Fazenda Raquel, 11/12/2026: RTID AMBÉ puxou V da margem do córrego). */}
+    {paVertex && onPullBackV && ["SIGEF_CERTIFIED", "SNCI_CERTIFIED"].includes(String(item.category ?? "")) && (() => {
       const g = num(gap);
       // PA1 = afastamento único: uma linha por paralela, com o maior afastamento igual em todos os pontos
       // que tira a sobreposição (todos os V andam juntos). Paralela com distâncias diferentes volta a ser única.
