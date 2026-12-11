@@ -113,7 +113,7 @@ class MapLabeler:
         return None
 
     def callout(self, pdf, lines, anchor, outward, size, color=DARK,
-                radii=(26, 38, 52, 70, 92, 120, 155, 200)):
+                radii=(26, 38, 52, 70, 92, 120, 155, 200, 250, 310, 380, 460, 560)):
         """Chamada com linha até o ponto, procurando espaço perto do ponto.
 
         Prefere a direção para fora da parcela; gira em 24 direções.
@@ -121,10 +121,11 @@ class MapLabeler:
         ax, ay = anchor
         w, h, line_h = self.measure(lines, size)
         base = math.atan2(outward[1], outward[0]) if outward != (0, 0) else 0.0
-        steps = sorted(range(24), key=lambda k: min(k, 24 - k))
-        for r in radii:
+        steps = sorted(range(36), key=lambda k: min(k, 36 - k))
+        for strict in (True, False):
+          for r in radii:
             for k in steps:
-                t = base + (k if k <= 12 else k - 24) * math.pi / 12
+                t = base + (k if k <= 18 else k - 36) * math.pi / 18
                 cx, cy = ax + r*math.cos(t), ay + r*math.sin(t)
                 rect = shape_box(cx - w/2 - 1.5, cy - h/2 - 1, cx + w/2 + 1.5, cy + h/2 + 1)
                 if not self.free(rect):
@@ -132,7 +133,9 @@ class MapLabeler:
                 ex = min(max(ax, cx - w/2 - 1.5), cx + w/2 + 1.5)
                 ey = min(max(ay, cy - h/2 - 1), cy + h/2 + 1)
                 leader = LineString([(ax, ay), (ex, ey)])
-                if leader.length > 3 and any(leader.intersects(o) for o in self.shapes):
+                # A linha pode cruzar outra linha de chamada, mas nunca um texto.
+                # Segunda passada: se não há outro jeito, a linha cruza um texto.
+                if strict and leader.length > 3 and any(leader.intersects(o) for o in self.labels):
                     continue
                 self.shapes.append(rect)
                 self.labels.append(rect)
