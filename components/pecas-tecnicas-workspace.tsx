@@ -2431,7 +2431,20 @@ export function PecasTecnicasWorkspace({
     setPa2Result((d.construction?.last_result ?? null) as typeof pa2Result);
   };
   useEffect(() => {
-    if (!loadedTopconDraft || loadedTopconDraft.version !== 1) return;
+    if (!loadedTopconDraft || loadedTopconDraft.version !== 1) {
+      // Novo projeto (ou peça excluída): nada da peça anterior pode sobrar na tela
+      // (perímetro, paralelas, plano de ajustes, avisos). Fazenda Raquel, 11/12/2026.
+      if (!loadedTopconRevision) return;
+      applyTopconDraft({ version: 1, preview: null, boundary: [], ps4_draft: [], pb1_draft: [], stage: 0, premium_step: 0,
+        vertical_model: "hgeoHNOR2020", vertical_factors: {}, vertical_factor_uncertainty: {},
+        vertical_origin: "IBGE - fator informado manualmente", vertical_confirmed: {}, vertical_calculated: null,
+        municipalities: "", situation: "Área não Titulada", cns: "", registration: "" } as unknown as TopconDraft);
+      setPs1Points([]); setPb1Partial(null); setOverlapReview(null);
+      setActionError(""); setActionFeedback(""); setSavedPieceNotice(""); setWorkflowNotice("");
+      setTopconError(""); setTopconReviewFeedback(null); setSigmaImportFeedback("");
+      localBaselinePending.current = true;
+      return;
+    }
     applyTopconDraft(loadedTopconDraft);
     localBaselinePending.current = true;
   }, [loadedTopconRevision]);
@@ -3103,6 +3116,7 @@ export function PecasTecnicasWorkspace({
       const candidates = remeasureCandidates();
       const match = autoMatch(preview.points, candidates);
       if (!Object.keys(match).length) throw new Error("O relatório não traz pontos além das bases de controle.");
+      const autoUnmatched = Object.entries(match).filter(([, m]) => !m).map(([n]) => n);
       // Compara com a peça: só entra o que mudou (posição > 5 mm ou σ diferente).
       const unchanged: string[] = [];
       let matched = 0;
@@ -3125,6 +3139,14 @@ export function PecasTecnicasWorkspace({
           ? "Todos os " + total + " pontos medidos mudaram: este relatório é um novo levantamento. Recomeçar a peça com ele (apaga perímetro, construções e fatores)?"
           : "Nenhum ponto deste relatório corresponde aos marcos da peça. Recomeçar a peça com ele (apaga perímetro, construções e fatores)?"))
           void importTopcon(file);
+        return;
+      }
+      const unmatchedNames = preview.points.filter((p) => p.point_role !== "CONTROL" && autoUnmatched.includes(p.name)).map((p) => p.name);
+      if (!changed && unmatchedNames.length) {
+        // Pontos do relatório sem marco correspondente: mostra a tabela para o usuário indicar o marco.
+        setRemeasure({ preview, match, unchanged });
+        setRemeasureNotice("Nenhum ponto casou automaticamente com um marco que mudou. Indique na tabela a qual marco corresponde cada ponto: "
+          + unmatchedNames.join(", ") + ".");
         return;
       }
       if (!changed) { setRemeasureNotice(`Nenhum marco mudou: ${matched} ponto(s) conferido(s) com a peça.`); return; }
@@ -3186,6 +3208,12 @@ export function PecasTecnicasWorkspace({
     setPaChains((old) => old.map((c) => touched.includes(c.id) ? { ...c, result: null, removed: (c.removed ?? []).map(refreshed),
       error: "Marco remedido (" + c.points.filter((n) => updates[n]).join(", ") + "): desfaça a inserção, recalcule e insira de novo." } : c));
     resetInvalidations(); setOverlapReview(null);
+    // O plano de ajustes propunha onde relocar esses marcos; agora vale a posição medida.
+    const doneCodes = new Set(entries.flatMap((e) => [e.code, e.mark]));
+    setAdjPlan((old) => ({ ...old, moves: Object.fromEntries(Object.entries(old.moves).filter(([k]) => !doneCodes.has(k))) }));
+    setPlanCheck(null); setPlanSim(null);
+    // Remonta a parcela no mapa com as posições novas (antes os vértices ficavam no lugar antigo).
+    followRefresh.current = true;
     setRemeasureLog((old) => [...old, ...entries]);
     setRemeasure(null);
     setRemeasureNotice(`${entries.length} marco(s) atualizado(s): ${entries.map((e) => e.code).join(", ")}. `

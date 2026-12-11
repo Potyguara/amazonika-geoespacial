@@ -17,15 +17,31 @@ export function remeasurableMarks<T extends RemeasureMark>(boundary: T[]): T[] {
   return boundary.filter((b) => !b.derived_calculation);
 }
 
-/** Para cada ponto novo (exceto bases de controle), o marco do perímetro de mesmo nome ou código SIGEF. */
-export function autoMatch(points: RemeasurePoint[], boundary: RemeasureMark[]): Record<string, string> {
+/**
+ * Para cada ponto novo (exceto bases de controle), o marco do perímetro de mesmo nome ou código SIGEF.
+ * Ponto remedido com outro nome (ex.: "P-063R", "063_1") casa com o marco livre mais próximo até
+ * `nearM` metros (relocação de campo), para não ser ignorado em silêncio.
+ */
+export function autoMatch(points: RemeasurePoint[], boundary: RemeasureMark[], nearM = 10): Record<string, string> {
   const marks = remeasurableMarks(boundary);
   const out: Record<string, string> = {};
+  const used = new Set<string>();
   for (const p of points) {
     if (p.point_role === "CONTROL") continue;
     const id = normId(p.name);
     const hit = marks.find((b) => normId(b.name) === id || (b.sigef_vertex_code && normId(b.sigef_vertex_code) === id));
     out[p.name] = hit ? hit.name : "";
+    if (hit) used.add(hit.name);
+  }
+  for (const p of points) {
+    if (p.point_role === "CONTROL" || out[p.name] || p.latitude == null || p.longitude == null) continue;
+    let best: { name: string; d: number } | null = null;
+    for (const b of marks) {
+      if (used.has(b.name) || b.latitude == null || b.longitude == null) continue;
+      const d = shiftBetween({ latitude: b.latitude, longitude: b.longitude }, { latitude: p.latitude, longitude: p.longitude }).distance_m;
+      if (d <= nearM && (!best || d < best.d)) best = { name: b.name, d };
+    }
+    if (best) { out[p.name] = best.name; used.add(best.name); }
   }
   return out;
 }
