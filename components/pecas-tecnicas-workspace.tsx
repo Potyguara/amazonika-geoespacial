@@ -3909,9 +3909,10 @@ export function PecasTecnicasWorkspace({
     setSigefValidatedSignature(""); setSigefParcelReview(null);
     const next = topconBoundary.map(p => {
       if (p.sigef_vertex_code.trim()) return p;
-      const code = p.name.trim().toUpperCase();
-      // Só nomes no padrão SIGEF (credenciamento-tipo-número, ex.: EQGV-M-0299); V001 não vira código.
-      if (!/^[A-Z0-9]{3,6}-[MPV]-\d{4,5}$/.test(code)) { offPattern++; return p; }
+      const code = p.name.trim().toUpperCase().replace(/[\s_]+/g, "-");
+      // Só nomes no padrão SIGEF (credenciamento-tipo-número, ex.: EQGV-M-0299, CPBR-P-055); V001 não vira código.
+      // O número pode ter qualquer quantidade de dígitos (NTGIR 3.3; mesma regra do servidor).
+      if (!/^[A-Z0-9]{3,4}-[MPV]-\d{1,6}$/.test(code)) { offPattern++; return p; }
       if (used.has(code)) { skipped++; return p; }
       used.add(code); copied++;
       return { ...p, sigef_vertex_code: code };
