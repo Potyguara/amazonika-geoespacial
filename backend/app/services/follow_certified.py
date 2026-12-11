@@ -484,21 +484,31 @@ def _lateral(ours: list, certs: list[dict], cpoly: Polygon, n: int, tol: list[fl
     """Lateral da certificada voltada para nós: parte dos vértices certificados que tocam a nossa linha
     (ou do mais perto dela) e segue a divisa nos dois sentidos enquanto a deflexão for < 45°."""
     ring_line = LineString([*ours, ours[0]])
-    near = [j for j, c in enumerate(certs) if ring_line.distance(Point(c["xy"])) <= max(tol)]
+    t = max(tol)
+    near = {j for j, c in enumerate(certs) if ring_line.distance(Point(c["xy"])) <= t}
+    # Lados certificados que a nossa linha cruza ou acompanha (pedido do Plinio, 11/12/2026: assumir todos os
+    # vértices dos segmentos interceptados, inclusive passando pelo canto).
+    try:
+        own = Polygon(ours).buffer(t)
+    except Exception:  # noqa: BLE001
+        own = ring_line.buffer(t)
+    for j in range(n):
+        edge = LineString([certs[j]["xy"], certs[(j + 1) % n]["xy"]])
+        if edge.intersection(own).length > 2 * t + 0.5:
+            near.update((j, (j + 1) % n))
     if not near:
-        near = [min(range(n), key=lambda j: ring_line.distance(Point(certs[j]["xy"])))]
-    # Maior bloco contínuo (na ordem da divisa) de vértices certificados que tocam a nossa linha.
-    nears = set(near)
-    best: list[int] = []
-    for j0 in near:
-        if (j0 - 1) % n in nears and len(nears) < n:
-            continue
-        seq = [j0]
-        while (seq[-1] + 1) % n in nears and len(seq) < n:
+        near = {min(range(n), key=lambda j: ring_line.distance(Point(certs[j]["xy"])))}
+    # Menor trecho contínuo da divisa certificada que contém todos esses vértices.
+    srt = sorted(near)
+    if len(srt) == 1:
+        seq = srt
+    else:
+        gaps = [((srt[(k + 1) % len(srt)] - srt[k]) % n, k) for k in range(len(srt))]
+        _, k = max(gaps)
+        start = srt[(k + 1) % len(srt)]
+        seq = [start]
+        while seq[-1] != srt[k] and len(seq) < n:
             seq.append((seq[-1] + 1) % n)
-        if len(seq) > len(best):
-            best = seq
-    seq = best or [near[0]]
     if len(seq) == 1:
         # Um só vértice encostando: começa pelo lado certificado mais perto da nossa linha.
         j = seq[0]

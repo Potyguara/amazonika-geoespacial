@@ -204,3 +204,32 @@ class FollowFullSideTest(unittest.TestCase):
         codes = [v["code"] for i in r["insert"] for v in i["vertices"]] + [a["neighbor"]["code"] for a in r["adopt"]]
         self.assertNotIn("WGFG-V-0018", codes)
         self.assertNotIn("WGFG-M-0008", codes)
+
+
+class FollowFullSideCornerTest(unittest.TestCase):
+    """Fazenda Raquel (11/12/2026): a nossa linha pega dois lados da certificada (lado de cima e lateral)."""
+
+    def test_full_side_takes_both_crossed_segments(self):
+        certs = [{"code": c, **dict(zip(("longitude", "latitude"), ll(x, y))), "ellipsoidal_height_m": 1.0,
+                  "sigma_lon_m": 0.01, "sigma_lat_m": 0.01, "sigma_h_m": 0.02, "sigef_method": "PG1"} for c, x, y in RAQ]
+        geom = mapping(Polygon([ll(x, y) for _, x, y in RAQ]))
+        ours = ring([(150, 300.02), (0.1, 300.1), (5.05, 150.05), (-200, -100), (-300, 400), (150, 450)],
+                    ["NOVO:A:3", "NOVO:A:1", "NOVO:A:2", "CPBR-M-0010", "CPBR-M-0011", "CPBR-M-0012"])
+        r = follow_certified(ours, certs, geom, mode="FULL")
+        self.assertEqual(r["lateral"], ["WGFG-M-0001", "WGFG-M-0009", "WGFG-V-0021", "WGFG-V-0020", "WGFG-V-0019",
+                                        "WGFG-V-0018", "WGFG-M-0008"])
+        codes = {a["neighbor"]["code"] for a in r["adopt"]} | {v["code"] for i in r["insert"] for v in i["vertices"]}
+        self.assertTrue({"WGFG-M-0001", "WGFG-M-0009", "WGFG-M-0008"} <= codes)
+        self.assertTrue(r["valid"])
+        self.assertLess(r["overlap_after_m2"], 0.1)
+
+
+class SliverTest(unittest.TestCase):
+    def test_sliver_detection(self):
+        from app.services.overlap_review import _overlap_geojson, is_sliver
+        thin = Polygon([ll(0, 0), ll(100, 0), ll(100, 0.004), ll(0, 0.004)])
+        wide = Polygon([ll(0, 0), ll(100, 0), ll(100, 0.5), ll(0, 0.5)])
+        self.assertTrue(is_sliver(thin))
+        self.assertFalse(is_sliver(wide))
+        tiny = Polygon([ll(0, 0), ll(100, 0), ll(50, 0.0004)])
+        self.assertIsNotNone(_overlap_geojson(tiny))

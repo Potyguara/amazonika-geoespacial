@@ -155,6 +155,7 @@ INACCESSIBLE_HINTS = ("INACESS",)
 
 MIN_OVERLAP_M2 = 0.01          # abaixo disso é ruído numérico (toque)
 MIN_OUTSIDE_GLEBA_M2 = 1.0     # área fora de gleba considerada relevante
+SLIVER_WIDTH_M = 0.02          # lasca mais estreita que isso = arredondamento de coordenadas (ODS: 0,001" ≈ 3 cm)
 GLEBA_SURROUNDING_DEG = 0.003  # entorno (~330 m) usado como "área fora da gleba" no desenho e na correção
 # SPU: diferença na divisa até este limite não faz a parcela virar "parcial".
 SPU_EDGE_MIN_M2 = 1.0
@@ -201,6 +202,30 @@ def role_for(slug: str, metadata: dict | None) -> str | None:
     if "vertice" in lowered or "vertex" in lowered:
         return "SIGEF_VERTEX"
     return None
+
+
+def max_width_m(geometry: BaseGeometry) -> float:
+    """Maior largura (diâmetro do maior círculo inscrito, em metros) entre as partes da geometria."""
+    import shapely
+    from shapely.ops import transform as _tr
+    parts = [g for g in getattr(geometry, "geoms", [geometry]) if g.geom_type == "Polygon" and not g.is_empty]
+    if not parts:
+        return 0.0
+    lat = parts[0].centroid.y
+    kx, ky = 111320.0 * math.cos(math.radians(lat)), 110540.0
+    widest = 0.0
+    for g in parts:
+        metric = _tr(lambda x, y, z=None: (x * kx, y * ky), g)
+        widest = max(widest, 2 * shapely.maximum_inscribed_circle(metric, tolerance=0.001).length)
+    return widest
+
+
+def is_sliver(geometry: BaseGeometry) -> bool:
+    """Sobreposição só de arredondamento: mais estreita que SLIVER_WIDTH_M em toda a extensão."""
+    try:
+        return max_width_m(geometry) < SLIVER_WIDTH_M
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def area_m2(geometry: BaseGeometry) -> float:
@@ -287,7 +312,10 @@ def _overlap_geojson(geometry) -> dict | None:
         from shapely.geometry import mapping
         from shapely import set_precision
         geo = set_precision(geometry, 1e-7)
-        return None if geo.is_empty else mapping(geo)
+        if geo.is_empty:
+            # Lasca estreita demais para 7 casas: devolve a original (o desenho precisa abrir).
+            return None if geometry.is_empty else mapping(geometry)
+        return mapping(geo)
     except Exception:
         return None
 
@@ -492,7 +520,17 @@ def review_overlaps(parcels: list[dict], layers: Iterable[Layer], *,
                     continue
                 common = {"parcel": number, "source": layer.source_name,
                           "reference_date": layer.reference_date, "feature": _feature_ref(feature)}
-                if overlap > MIN_OVERLAP_M2:
+                sliver = overlap > MIN_OVERLAP_M2 and role in ("SIGEF_CERTIFIED", "SNCI_CERTIFIED") and is_sliver(intersection)
+                if sliver:
+                    # Divisa comum com os mesmos vértices: sobra uma lasca de arredondamento entre a base e a lista
+                    # de vértices (Fazenda Raquel, 11/12/2026: 0,02 m²). Não é sobreposição; fica registrado.
+                    items.append(_item(
+                        INFO, role,
+                        f"Parcela {number} toca {ROLE_LABEL.get(role, role)} {feature.name or feature.id}: lasca de "
+                        f"{_fmt_area(overlap)} com largura máxima de {_br(100 * max_width_m(intersection), 1)} cm, abaixo de "
+                        f"{_br(100 * SLIVER_WIDTH_M, 0)} cm (arredondamento de coordenadas; a ODS usa 0,001\" ≈ 3 cm). Não impede.",
+                        overlap_m2=round(overlap, 2), sliver=True, overlap_geometry=_overlap_geojson(intersection), **common))
+                elif overlap > MIN_OVERLAP_M2:
                     pct = 100 * overlap / parcel_area if parcel_area else 0.0
                     # Decisão do RT (01/12/2026): áreas particulares certificadas, quilombos,
                     # assentamentos, UCs e terras indígenas impedem a ODS oficial.

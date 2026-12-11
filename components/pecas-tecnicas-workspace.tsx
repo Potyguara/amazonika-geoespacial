@@ -1098,6 +1098,8 @@ export function OverlapSketch({ item, parcels, odsVertices = [], imagery = [], p
   const focus: Array<[number, number]> = whole
     ? parcels.flat().map(v => [v.lon, v.lat] as [number, number])
     : [...overlap.flat(), ...hints.flatMap(h => [h.boundary_point, ...(h.nearest_vertex ? [h.nearest_vertex] : [])])];
+  // Sem área sobreposta (lasca mínima ou já resolvida): enquadra a outra parcela, para o desenho sempre abrir.
+  if (!focus.length) focus.push(...other.flat());
   if (!focus.length) return null;
   const hintCodes = new Set(hints.map(h => h.vertex));
   const original = odsVertices.reduce<Array<Record<string, unknown>>>((best, pc) =>
@@ -4770,12 +4772,12 @@ export function PecasTecnicasWorkspace({
                               <button type="button" className="pecas-secondary" style={{marginLeft:6,padding:"2px 8px"}} onClick={()=>markParcel(code,"SUBSTITUICAO")}>Marcar como substituída por esta peça</button></>}
                           </span>;})()}
                         {i.source&&<small style={{color:"#666"}}> · {i.source}{i.reference_date?` (${i.reference_date})`:""}</small>}
-                        {i.overlap_geometry&&<button type="button" className="pecas-secondary" style={{marginLeft:8,padding:"2px 8px"}}
+                        {(i.overlap_geometry||i.other_geometry)&&<button type="button" className="pecas-secondary" style={{marginLeft:8,padding:"2px 8px"}}
                           onClick={()=>setSketchItem(sketchItem===idx?-1:idx)}>{sketchItem===idx?"Fechar desenho":"Ver no desenho"}</button>}
                         {needsAdjustment(i)&&!planIsEmpty(adjPlan)&&planCheckCurrent()&&<small style={{display:"block",fontWeight:600,
                           color:planCheck!.pending.some(p=>itemKey(p)===itemKey(i))?"#8d4437":"#0f5a36"}}>
                           {planCheck!.pending.some(p=>itemKey(p)===itemKey(i))?"Com o plano de ajustes: ainda falta resolver.":"Com o plano de ajustes: resolvida."}</small>}
-                        {sketchItem===idx&&i.overlap_geometry&&<SketchBoundary><OverlapSketch item={i} plan={adjPlan}
+                        {sketchItem===idx&&(i.overlap_geometry||i.other_geometry)&&<SketchBoundary><OverlapSketch item={i} plan={adjPlan}
                           onPlan={moves=>setAdjPlan(old=>JSON.stringify(old.moves)===JSON.stringify(moves)?old:{...old,moves})}
                           onAddToPlan={(r,original,adopted)=>setAdjPlan(old=>mergeCorrection(old,original,r,adopted))}
                           paVertex={paVertexInfo} onPullBackV={pullBackPaVertex} onAdoptInPiece={adoptCertifiedInPiece} onFollowCertified={followCertifiedInPiece} parcels={(()=>{try{return parcelsForOds().map(pc=>pc.vertices.map(v=>({code:String(v.sigef_vertex_code||""),lon:Number(v.longitude),lat:Number(v.latitude)})));}catch{return [];}})()}
