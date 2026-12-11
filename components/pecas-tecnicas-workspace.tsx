@@ -4846,7 +4846,10 @@ export function PecasTecnicasWorkspace({
   // Só sai quando há pendência real (sobreposição que impede a ODS ou análise
   // desatualizada, altitudes faltando, geometria orbital/PB1). Sem pendência, nada.
   const croquiPendencies: string[] = [];
-  if (!overlapReview || !overlapReviewCurrent()) croquiPendencies.push("análise de sobreposição não feita com os dados atuais");
+  // Só impedimento real: a análise mais recente acusa sobreposição que impede a ODS.
+  // Análise "desatualizada" não entra (a assinatura muda com detalhes que não são
+  // impedimento, e a etapa de sobreposições já cobra refazer quando preciso).
+  if (!overlapReview) croquiPendencies.push("análise de sobreposição ainda não feita");
   else if (overlapReview.blocks_final_ods) croquiPendencies.push("sobreposição que impede a ODS");
   if (topconBoundary.length >= 3 && !altitudeAllDone()) croquiPendencies.push("altitudes do IBGE faltando");
   if (ps4Ready || pb1Ready) croquiPendencies.push("vértices por restituição de imagem (PS4/PB1)");
