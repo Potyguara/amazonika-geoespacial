@@ -6504,8 +6504,15 @@ export function PecasTecnicasWorkspace({
               {pb1Draft.length > 0 && <button type="button" disabled={actionBusy} onClick={() => void downloadPb1Report()}>
                 <FileText size={17} /> Relatório técnico PB1 (PDF)
               </button>}
+              {hasFieldChanges && <button type="button" disabled={actionBusy} onClick={() => void downloadFieldReport("pdf")}>
+                <FileText size={17} /> Relatório de campo: vértices alterados (PDF)
+              </button>}
+              {hasFieldChanges && <button type="button" disabled={actionBusy} onClick={() => void downloadFieldReport("csv")}>
+                <Download size={17} /> Pontos para o coletor (CSV)
+              </button>}
             </div>
-            {fieldReportButtons()}
+            {fieldReportMsg && <small role={fieldReportMsg.ok ? "status" : "alert"}
+              style={{ color: fieldReportMsg.ok ? "#1d6b4f" : "#8d4437", fontWeight: 600 }}>{fieldReportMsg.text}</small>}
             {workingOdsError && <p role="alert" className="pecas-warning">{workingOdsError}</p>}
             {blankOdsError && <p role="alert" className="pecas-warning">{blankOdsError}</p>}
             <p className="pecas-note">O modelo em branco pode ser baixado a qualquer momento.
