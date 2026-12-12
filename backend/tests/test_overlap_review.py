@@ -185,6 +185,25 @@ class OverlapReviewTests(unittest.TestCase):
         self.assertEqual(self.severities(result, "EMBARGO"), [SEVERE])
         self.assertFalse(result["blocks_final_ods"])
 
+    def test_quilombo_rtid_warns_titled_blocks(self):
+        geom = box(-51.0, 0.0, -51.0 + D / 3, D)
+        def q(phase):
+            return Layer(role="PROTECTED", source_name="INCRA Quilombolas", slug="incra-quilombolas", status="CONSULTADO",
+                         reference_date="2026-11-01", features=[Feature("Q1", "AMBÉ", geom, {"fase": phase} if phase else {})])
+        result = review_overlaps([parcel()], full_bases(q("RTID"), layer("GLEBA", gleba_covering())))
+        self.assertEqual(self.severities(result, "PROTECTED"), [SEVERE])
+        self.assertFalse(result["blocks_final_ods"])
+        self.assertIn("não titulado", next(i for i in result["items"] if i["category"] == "PROTECTED")["message"])
+        for phase in ("TITULADO", "Decreto", "TITULO PARCIAL", "CCDRU", None):
+            result = review_overlaps([parcel()], full_bases(q(phase), layer("GLEBA", gleba_covering())))
+            self.assertTrue(result["blocks_final_ods"], phase)
+        for phase in ("PORTARIA", "TITULO ANULADO"):
+            result = review_overlaps([parcel()], full_bases(q(phase), layer("GLEBA", gleba_covering())))
+            self.assertFalse(result["blocks_final_ods"], phase)
+        dated = Layer(role="PROTECTED", source_name="INCRA Quilombolas", slug="incra-quilombolas", status="CONSULTADO",
+                      reference_date="2026-11-01", features=[Feature("Q2", "X", geom, {"fase": "RTID", "dt_decreto": "2010-05-01"})])
+        self.assertTrue(review_overlaps([parcel()], full_bases(dated, layer("GLEBA", gleba_covering())))["blocks_final_ods"])
+
     def test_spu_partial_warns_full_is_info(self):
         spu = Feature("S1", "Terreno marginal", box(-51.0, 0.0, -51.0 + D / 4, D))
         result = review_overlaps([parcel()], full_bases(layer("SPU", spu), layer("GLEBA", gleba_covering())))

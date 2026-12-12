@@ -370,6 +370,9 @@ def render_memorial_professional(pdf,*,parcels,template,title,owner,owner_rg,
         source=_without_legacy_signature(
             _remove_redundant_auto_header(edited_memorial),professional
         )
+        from app.services.plant_memorial_v2 import HN_MISSING_NOTE as _HN_NOTE, hn_missing as _hn_missing
+        if _hn_missing(parcels) and "altitude normal (HN)" not in source:
+            source=source.rstrip()+"\n"+_HN_NOTE
         confrontants=[name for p in parcels for name in p.confrontants]
         # A descrição editada mantém seu conteúdo, mas cada transição
         # explícita de confrontante recebe a mesma faixa dos textos gerados.
@@ -430,6 +433,9 @@ def render_memorial_professional(pdf,*,parcels,template,title,owner,owner_rg,
                 narrative(prose.rstrip("; ")+("; linha ideal;" if idx<len(groups)-1 else "."),space=12)
             narrative(f"<b>ÁREA DESTA PARCELA:</b> {_br_number(parcel.area_ha,4)} ha · "
                       f"<b>PERÍMETRO:</b> {_br_number(parcel.perimeter,2)} m",space=10)
+        from app.services.plant_memorial_v2 import HN_MISSING_NOTE, hn_missing
+        if hn_missing(parcels) and not edited_memorial:
+            narrative(escape(HN_MISSING_NOTE), space=10)
         if croqui:
             narrative("Coordenadas referenciadas ao SIRGAS 2000; azimutes e distâncias "
                       "geodésicos calculados sobre o elipsóide GRS80. A precisão depende "

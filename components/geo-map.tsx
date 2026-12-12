@@ -1070,7 +1070,10 @@ export function GeoMap({ onGeometryChange, layers, incraUf, resetNonce = 0, hide
     // Apenas geometrias de trabalho TOPCON são substituídas, nunca camadas SIGEF oficiais.
     // A sequência atual gera TODAS as parcelas da peça: qualquer parcela TOPCON antiga
     // (outro número, relatório anterior, id legado) sai, para não aparecerem duas áreas.
-    const prefixes = new Set(parcels.flatMap((p) => p.vertices.map((v) => codePrefix(v.sigef_vertex_code || ""))).filter(Boolean));
+    // Vértices adotados de parcela certificada vizinha levam o prefixo do vizinho: não contam aqui.
+    const prefixes = new Set(parcels.flatMap((p) => p.vertices
+      .filter((v) => !(v as { adopted_from_certified?: unknown }).adopted_from_certified)
+      .map((v) => codePrefix(v.sigef_vertex_code || ""))).filter(Boolean));
     for (const existing of polygonFeatures()) {
       if (isOldImportedArea(existing, prefixes)) sourceRef.current.removeFeature(existing);
     }
@@ -1195,7 +1198,13 @@ export function GeoMap({ onGeometryChange, layers, incraUf, resetNonce = 0, hide
         geometry: new GeoJSON().writeGeometryObject(feature.getGeometry()!, {
           featureProjection: "EPSG:3857", dataProjection: "EPSG:4326", decimals: 9,
         }),
-        filename: String(feature.get("workPolygonName") ?? id),
+        // Nome provisório ("Novo projeto") gravado na geometria: usa o nome do imóvel.
+        filename: (() => {
+          const own = String(feature.get("workPolygonName") ?? "").trim();
+          const provisional = !own || /^(novo projeto|área analisada)$/i.test(own);
+          return provisional && memorialTitle.trim() && !/^(novo projeto|área analisada)$/i.test(memorialTitle.trim())
+            ? memorialTitle.trim() : (own || id);
+        })(),
         vertex_names: feature.get("vertexNames"),
         format,
       };

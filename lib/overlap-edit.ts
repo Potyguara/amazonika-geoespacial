@@ -168,3 +168,80 @@ export function tilesForView(west: number, south: number, east: number, north: n
   }
   return [];
 }
+
+/**
+ * Recuo de um V de paralela (PA1) ao longo da reta apoio→V até sair das áreas vizinhas.
+ * P = ponto de apoio, V = vértice calculado (metros locais). Devolve a nova distância apoio→V
+ * (t) que deixa V do lado de fora com a folga `gap` medida perpendicular à divisa cruzada,
+ * ou null se V não está dentro de nenhuma área ou se seria preciso passar do apoio.
+ */
+export function pullBackAlongRay(P: Pt, V: Pt, rings: Pt[][], gap: number): { t: number; length: number } | null {
+  const L = Math.hypot(V[0] - P[0], V[1] - P[1]);
+  if (L < 1e-6 || !rings.some((r) => pointInRing(V, r))) return null;
+  const ux = (V[0] - P[0]) / L, uy = (V[1] - P[1]) / L;
+  let best: { t: number; sin: number } | null = null;
+  for (const r of rings) {
+    for (let i = 0; i < r.length; i++) {
+      const c = r[i], d = r[(i + 1) % r.length];
+      const k = crossT(P, V, c, d);
+      if (k == null) continue;
+      const ex = d[0] - c[0], ey = d[1] - c[1], el = Math.hypot(ex, ey);
+      if (el < 1e-9) continue;
+      const sin = Math.abs(ux * ey - uy * ex) / el;
+      if (!best || k * L > best.t) best = { t: k * L, sin };
+    }
+  }
+  if (!best) return null; // P também está dentro: recuar até o apoio não resolve
+  const t = best.t - Math.max(0, gap) / Math.max(best.sin, 0.2);
+  return t > 0.01 ? { t, length: L } : null;
+}
+
+/**
+ * Recuo de um V de paralela também quando o V está fora mas um dos dois lados ligados a ele
+ * (prev→V, V→next) cruza a área vizinha. Procura a maior distância apoio→V (≤ atual) em que
+ * V fica fora com a folga `gap` e nenhum dos dois lados toca as áreas. null se não precisa
+ * ou se nem recuando até o apoio resolve.
+ */
+export function pullBackVertex(P: Pt, V: Pt, prev: Pt | null, next: Pt | null, rings: Pt[][], gap: number): { t: number; length: number } | null {
+  const L = Math.hypot(V[0] - P[0], V[1] - P[1]);
+  if (L < 1e-6) return null;
+  const at = (t: number): Pt => [P[0] + (V[0] - P[0]) * t / L, P[1] + (V[1] - P[1]) * t / L];
+  const touches = (a: Pt, b: Pt) => rings.some((r) => segmentTouches([a, b], 0, r));
+  const ok = (t: number) => { const q = at(t);
+    return !rings.some((r) => pointInRing(q, r)) && rings.every((r) => distToRing(q, r) >= gap - 1e-9)
+      && !(prev && touches(prev, q)) && !(next && touches(q, next)); };
+  if (ok(L)) return null;
+  const steps = 400;
+  let lo = -1;
+  for (let k = steps - 1; k >= 1; k--) { const t = L * k / steps; if (ok(t)) { lo = t; break; } }
+  if (lo < 0) return null;
+  let hi = lo + L / steps;
+  for (let k = 0; k < 40; k++) { const mid = (lo + hi) / 2; if (ok(mid)) lo = mid; else hi = mid; }
+  return lo > 0.01 ? { t: lo, length: L } : null;
+}
+
+/**
+ * PA1 (MTGIR 3.3.1: afastamento único): maior afastamento d ≤ dMax, igual para a paralela inteira,
+ * em que o anel não sobrepõe as áreas vizinhas (área ≤ maxArea) e cada V que anda fica a pelo menos
+ * `gap` da divisa. Cada membro da paralela é o índice do V no anel, o ponto de apoio P e a direção
+ * unitária apoio→V por metro de afastamento (u = (V − P)/dₖ); u = null para afastamento 0 (o próprio P).
+ * Devolve null se nem com afastamento mínimo resolve.
+ */
+export function uniformChainOffset(ring: Pt[], members: Array<{ i: number; P: Pt; u: Pt | null }>, rings: Pt[][],
+  gap: number, dMax: number, maxArea = 0.01): number | null {
+  if (!members.length || !(dMax > 0)) return null;
+  const ok = (d: number) => {
+    const r = ring.slice();
+    for (const m of members) if (m.u) r[m.i] = [m.P[0] + m.u[0] * d, m.P[1] + m.u[1] * d];
+    if (rings.reduce((a, o) => a + intersectionArea(r, o), 0) > maxArea) return false;
+    return members.every((m) => !m.u || rings.every((o) => !pointInRing(r[m.i], o) && distToRing(r[m.i], o) >= gap - 1e-9));
+  };
+  if (ok(dMax)) return dMax;
+  const steps = 500;
+  let lo = -1;
+  for (let k = steps - 1; k >= 1; k--) { const d = dMax * k / steps; if (ok(d)) { lo = d; break; } }
+  if (lo < 0) return null;
+  let hi = lo + dMax / steps;
+  for (let k = 0; k < 40; k++) { const mid = (lo + hi) / 2; if (ok(mid)) lo = mid; else hi = mid; }
+  return lo > 0.01 ? lo : null;
+}

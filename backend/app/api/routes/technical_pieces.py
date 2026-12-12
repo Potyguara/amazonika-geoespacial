@@ -287,6 +287,35 @@ def calculate_offset_polyline(
         raise HTTPException(422, str(exc)) from exc
 
 
+class FieldChainInput(BaseModel):
+    method: Literal["PT5", "PT6"]
+    points: list[dict] = Field(min_length=2, max_length=200)
+    side: str | None = None
+    distances_m: list[float | str | None] = Field(default_factory=list, max_length=200)
+    distance_sigmas_m: list[float | str | None] | None = Field(default=None, max_length=200)
+    direction_mode: Literal["PERPENDICULAR", "ANGLE", "AZIMUTH"] = "PERPENDICULAR"
+    directions_deg: list[float | str | None] | None = Field(default=None, max_length=200)
+    angle_sigma_deg: float | None = None
+    second_distances_m: list[float | str | None] | None = Field(default=None, max_length=200)
+    second_sigmas_m: list[float | str | None] | None = Field(default=None, max_length=200)
+    anchor_start: bool = False
+    anchor_end: bool = False
+    boundary_limit: Literal["ARTIFICIAL", "NATURAL", "INACCESSIBLE"] = "NATURAL"
+    utm_zone: int | None = None
+    hemisphere: str | None = None
+    sirgas2000_confirmed: bool = False
+
+
+@router.post("/topcon/field-chain")
+def calculate_field_chain(payload: FieldChainInput, user: User = Depends(get_current_user)):
+    """Vértices P da divisa a partir dos pontos rastreados: PT5 Irradiação ou PT6 Interseção linear."""
+    from app.services.field_irradiation import chain_field_vertices
+    try:
+        return chain_field_vertices(**payload.model_dump())
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
 class SigefParcelReviewInput(BaseModel):
     identification: dict = Field(default_factory=dict)
     parcels: list[dict] = Field(default_factory=list, max_length=50)
@@ -381,6 +410,31 @@ def overlap_correction_route(
         return propose_correction(payload.vertices, payload.other_geometry, strategy=payload.strategy,
                                   margin_m=payload.margin_m, other_certified=payload.other_certified,
                                   manual=payload.manual)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+class FollowCertifiedInput(BaseModel):
+    vertices: list[dict] = Field(default_factory=list, min_length=3, max_length=5000)
+    certified_text: str = Field(default="", max_length=500_000)
+    other_geometry: dict | None = None
+    max_gap_m: float = Field(default=30.0, gt=0, le=200)
+    mode: Literal["COINCIDENT", "CONTOUR", "FULL"] = "COINCIDENT"
+    extend_start: int = Field(default=0, ge=0, le=50)
+    extend_end: int = Field(default=0, ge=0, le=50)
+    full_from: str | None = Field(default=None, max_length=60)
+    full_to: str | None = Field(default=None, max_length=60)
+
+
+@router.post("/sigef/follow-certified")
+def follow_certified_route(payload: FollowCertifiedInput, user: User = Depends(get_current_user)):
+    """Seguir a divisa certificada: adota os vértices do vizinho (MTGIR 2.3.1). Não altera a peça."""
+    from app.services.follow_certified import follow_certified, parse_certified_vertices
+    try:
+        certified = parse_certified_vertices(payload.certified_text)
+        return follow_certified(payload.vertices, certified, payload.other_geometry, payload.max_gap_m,
+                                mode=payload.mode, extend_start=payload.extend_start, extend_end=payload.extend_end,
+                                full_from=payload.full_from, full_to=payload.full_to)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
 
@@ -1528,6 +1582,53 @@ def pa_report_pdf(piece_id: UUID, db: Session = Depends(get_db), user: User = De
     return Response(content=data, media_type="application/pdf", headers={
         "Content-Disposition": 'attachment; filename="RELATORIO_CALCULO_PA1.pdf"',
         "Cache-Control": "private, no-store",
+    })
+
+
+@router.get("/{piece_id}/pt/report.pdf")
+def pt_report_pdf(piece_id: UUID, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    """Memória de cálculo dos vértices P por irradiação (PT5) ou interseção linear (PT6)."""
+    from app.services.pt_report import build_pt_report
+    piece = _owned(piece_id, db, user)
+    try:
+        data = build_pt_report(piece.title, str(piece.id), piece.snapshot or {})
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    return Response(content=data, media_type="application/pdf", headers={
+        "Content-Disposition": 'attachment; filename="MEMORIA_CALCULO_PT5_PT6.pdf"',
+        "Cache-Control": "private, no-store",
+    })
+
+
+class FieldReportInput(BaseModel):
+    parcels: list[dict] = Field(default_factory=list, min_length=1, max_length=50)
+    plan: AdjustmentPlanInput | None = None
+    support_points: dict[str, dict] = Field(default_factory=dict, max_length=2000)
+    plan_ready: bool | None = None
+    format: Literal["pdf", "csv"] = "pdf"
+
+
+@router.post("/{piece_id}/field-report")
+def field_changes_report(piece_id: UUID, payload: FieldReportInput, db: Session = Depends(get_db),
+                         user: User = Depends(get_current_user)):
+    """Relatório de campo com todos os vértices alterados (criados, movidos, adotados, afastados, retirados)."""
+    from app.services.field_changes_report import build_csv, build_field_report, collect_changes
+    piece = _owned(piece_id, db, user)
+    try:
+        changes = collect_changes(payload.parcels, payload.plan.model_dump() if payload.plan else None,
+                                  payload.support_points)
+        if not changes["items"]:
+            raise ValueError("Nenhum vértice foi alterado nesta peça.")
+        if payload.format == "csv":
+            data, media, name = build_csv(changes), "text/csv; charset=utf-8", "PONTOS_CAMPO.csv"
+        else:
+            data = build_field_report(piece.title, str(piece.id), piece.snapshot or {}, changes, payload.plan_ready)
+            media, name = "application/pdf", "RELATORIO_CAMPO_VERTICES_ALTERADOS.pdf"
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    return Response(content=data, media_type=media, headers={
+        "Content-Disposition": f'attachment; filename="{name}"', "Cache-Control": "private, no-store",
+        "X-Field-Changes": str(len(changes["items"])), "Access-Control-Expose-Headers": "X-Field-Changes",
     })
 
 

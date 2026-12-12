@@ -30,3 +30,16 @@ test("deslocamento e azimute", () => {
 test("exige os três sigmas", () => {
   assert.equal(hasSigmas({ name: "x", latitude: 0, longitude: 0, sigma_n_m: 0.01, sigma_e_m: 0.01, sigma_u_m: null }), false);
 });
+
+test("ponto remedido com outro nome casa com o marco livre mais próximo (até 10 m)", () => {
+  const marks = [
+    { name: "P-063", sigef_vertex_code: "CPBR-P-063", latitude: 0, longitude: -51 },
+    { name: "P-064", sigef_vertex_code: "CPBR-P-064", latitude: 0.001, longitude: -51 },
+  ];
+  const pts = [
+    { name: "063R", latitude: 0.00001, longitude: -51.00001, sigma_n_m: 0.01, sigma_e_m: 0.01, sigma_u_m: 0.02 },
+    { name: "LONGE", latitude: 0.01, longitude: -51, sigma_n_m: 0.01, sigma_e_m: 0.01, sigma_u_m: 0.02 },
+    { name: "BASE", latitude: 0, longitude: -51, sigma_n_m: 0, sigma_e_m: 0, sigma_u_m: 0, point_role: "CONTROL" },
+  ];
+  assert.deepEqual(autoMatch(pts, marks), { "063R": "P-063", LONGE: "" });
+});

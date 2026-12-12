@@ -555,9 +555,11 @@ def offset_polyline(
                 value = 0.0 if anchored and raw in (None, "") else float(raw)
             except (TypeError, ValueError) as exc:
                 raise ValueError(f"Afastamento inválido no ponto {i + 1}.") from exc
-            if not math.isfinite(value) or (not anchored and value <= 0):
-                raise ValueError(f"Informe um afastamento maior que zero no ponto {i + 1}.")
+            if not math.isfinite(value) or value < 0:
+                raise ValueError(f"Informe um afastamento maior ou igual a zero no ponto {i + 1}.")
             ds.append(0.0 if anchored else value)
+        if not any(v > 0 for v in ds):
+            raise ValueError("Todos os afastamentos são zero: não há paralela a calcular.")
         d = max(ds)
         if side not in ("LEFT", "RIGHT"):
             raise ValueError("Indique o lado da paralela (esquerdo/direito no sentido do caminhamento).")
@@ -629,7 +631,8 @@ def offset_polyline(
         for i, raw in enumerate(raw_sig):
             anchored = (i == 0 and anchor_start) or (i == n - 1 and anchor_end)
             try:
-                v = 0.0 if anchored else float(raw)
+                # Afastamento 0 = o próprio P vira vértice: não há medição de afastamento.
+                v = 0.0 if anchored or ds[i] == 0 else float(raw)
             except (TypeError, ValueError):
                 v = None
             od_list.append(v if v is not None and math.isfinite(v) and v >= 0 else None)
@@ -695,7 +698,9 @@ def offset_polyline(
                 over_limit.append(names[k])
         if turn > SPIKE_TURN_DEG:
             spikes.append(names[k])
-        used = [refs[j] for j in ref_idx]
+        own_point = per_point and ds[k] == 0
+        # Afastamento 0: o V é o próprio P, com a altitude e o σh do P.
+        used = [refs[k]] if own_point else [refs[j] for j in ref_idx]
         h, sh = _mean_height(used)
         if sh is None:
             no_sigma_h.append(names[k])
@@ -706,7 +711,8 @@ def offset_polyline(
             "position": "START" if k == 0 else "END" if k == n - 1 else "INTERNAL",
             **_output_coords(frame, x, y, h, utm),
             "height_m": round(h, 4),
-            "height_source": "MEAN_OF_REFERENCE_VERTICES",
+            "height_source": "SUPPORT_POINT" if own_point else "MEAN_OF_REFERENCE_VERTICES",
+            "is_support_point": own_point,
             "sigma_e_m": None if se is None else round(se, 4),
             "sigma_n_m": None if sn is None else round(sn, 4),
             "sigma_horizontal_m": None if shz is None else round(shz, 4),
@@ -725,9 +731,13 @@ def offset_polyline(
         *(["Afastamento medido em cada ponto: cada V fica à distância informada do seu ponto de apoio, medida "
             "perpendicularmente aos segmentos que chegam a ele; o σ de cada afastamento entra só no seu V. Valores: "
             + ", ".join(f"{names[i]} {ds[i]:.3f} m" for i in range(n) if ds[i] > 0) + "."] if per_point else []),
+        *([("Afastamento 0: o próprio ponto rastreado é o vértice da divisa em "
+            + ", ".join(names[i] for i in range(n) if ds[i] == 0 and not ((i == 0 and anchor_start) or (i == n - 1 and anchor_end)))
+            + " (coordenadas, altitude e σ do próprio ponto); os trechos vizinhos ligam esse ponto aos V calculados.")]
+          if per_point and any(ds[i] == 0 and not ((i == 0 and anchor_start) or (i == n - 1 and anchor_end)) for i in range(n)) else []),
         *(["Afastamentos diferentes entre os pontos: a linha resultante não é paralela (MTGIR 3.3.1 define PA1 com "
-           "afastamento constante entre as linhas). O enquadramento do código de posicionamento é decisão do RT e "
-           "deve ser justificado no relatório técnico."]
+           "afastamento constante entre as linhas). Com distâncias diferentes use PT5 Irradiação (distância + direção "
+           "observada, MTGIR 3.2.6) ou PT6 Interseção linear (distâncias a dois P, MTGIR 3.2.7), que geram vértice tipo P."]
           if per_point and len({round(v, 3) for v in ds if v > 0}) > 1 else []),
         "Altitude elipsoidal de cada V = média das altitudes dos vértices de referência dos segmentos que o definem (MTGIR 3.3). Se houver medição ou modelo de terreno, prefira esse valor.",
         "O enquadramento como PA1 ou PA2 é declaração do responsável técnico e deve constar do relatório técnico.",

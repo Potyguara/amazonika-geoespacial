@@ -168,8 +168,31 @@ class PerPointOffsetTest(unittest.TestCase):
         self.assertIsNone(r["vertices"][0]["sigma_horizontal_m"])
         self.assertTrue(any("p2" in w and "afastamento" in w for w in r["warnings"]))
 
-    def test_rejects_missing_or_zero_offset(self):
+    def test_rejects_missing_negative_or_all_zero_offset(self):
         with self.assertRaises(ValueError):
-            self.run_l([5, 0, 5], [0.01] * 3)
+            self.run_l([5, -1, 5], [0.01] * 3)
+        with self.assertRaises(ValueError):
+            self.run_l([0, 0, 0], [0.01] * 3)
         with self.assertRaises(ValueError):
             self.run_l([5, 5], [0.01] * 2)
+
+    def test_zero_offset_uses_the_point_itself(self):
+        # Decisão do Plinio (09/12/2026): afastamento 0 = o próprio P é o vértice.
+        r = self.run_l([5, 0, 5], [0.01, None, 0.01])
+        self.assertEqual(xy(r), [(0, 5), (100, 0), (95, 100)])
+        mid = r["vertices"][1]
+        self.assertTrue(mid["is_support_point"])
+        self.assertEqual(mid["reference_points"], ["p2"])
+        self.assertEqual(mid["height_source"], "SUPPORT_POINT")
+        self.assertAlmostEqual(mid["height_m"], 11.0, places=3)
+        self.assertAlmostEqual(mid["sigma_h_m"], 0.04, places=4)
+        # σ do V = σ do próprio P (sem afastamento a propagar).
+        self.assertAlmostEqual(mid["sigma_horizontal_m"], math.hypot(0.02, 0.02), places=4)
+        self.assertEqual(r["offset_sigmas_m"][1], 0.0)
+        self.assertFalse(r["vertices"][0]["is_support_point"])
+        self.assertTrue(any("próprio ponto rastreado" in w and "p2" in w for w in r["warnings"]))
+
+    def test_zero_offset_at_free_end(self):
+        r = self.run_l([0, 5, 5], [None, 0.01, 0.01])
+        self.assertEqual(xy(r)[0], (0, 0))
+        self.assertTrue(r["vertices"][0]["is_support_point"])

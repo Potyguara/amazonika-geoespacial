@@ -16,7 +16,7 @@ import { getApiUrl } from "@/lib/api";
 import { buildPs4Closure } from "@/lib/ps4-closure";
 import { lonLatToSirgasUtm } from "@/lib/utm-sirgas-preview";
 import { autoMatch, hasSigmas, remeasurableMarks, shiftBetween } from "@/lib/remeasure-marks";
-import { distToRing, intersectionArea, offsetSide, pointInRing, segmentTouches, selfIntersects, snapOutside, tilesForView } from "@/lib/overlap-edit";
+import { distToRing, intersectionArea, offsetSide, pointInRing, pullBackAlongRay, segmentTouches, selfIntersects, snapOutside, tilesForView, uniformChainOffset } from "@/lib/overlap-edit";
 import { estimatePs4NormalAltitudes } from "@/lib/ps4-normal-altitude-preview";
 import { evaluatePs4Controls, type Ps4Quality, type Ps4Control } from "@/lib/ps4-quality";
 import { autoPolygon } from "@/lib/auto-polygon";
@@ -140,10 +140,12 @@ type PaChainVertex = {
   easting_m: number; northing_m: number; longitude: number | null; latitude: number | null;
   height_m: number | null; height_source: string | null; reference_points?: string[];
   sigma_e_m: number | null; sigma_n_m: number | null; sigma_horizontal_m: number | null; sigma_h_m: number | null;
-  turn_angle_deg: number; miter_factor: number;
+  turn_angle_deg: number; miter_factor: number; is_support_point?: boolean;
+  /** PT5/PT6: observações de campo do vértice (distância, direção, segundo ponto). */
+  observations?: Record<string, unknown>;
 };
 type PaChainResult = {
-  method: string; operation: "OFFSET_POLYLINE"; offset_m: number; side: string; offset_sigma_m: number | null;
+  method: string; operation: "OFFSET_POLYLINE" | "RADIATION" | "LINEAR_INTERSECTION"; offset_m: number; vertex_type?: string; side: string; offset_sigma_m: number | null;
   end_mode: string; support_points: string[]; sigma_model: string | null; vertices: PaChainVertex[]; warnings: string[];
   anchor_start?: string | null; anchor_end?: string | null;
   offset_from_mark?: { mark: string; line: string[]; offset_m: number; offset_sigma_m: number | null; side: string } | null;
@@ -158,8 +160,17 @@ type PaChain = {
   /** Afastamento tirado do marco M da ponta (START/END) em vez de digitado. */
   offsetFrom?: "" | "START" | "END";
   result: PaChainResult | null; error: string; insertedNames: string[];
+  /** Método da cadeia (Plinio, 10/12/2026): PA1 só com afastamento único; distâncias diferentes = PT5 ou PT6. */
+  fieldMethod?: "PA1" | "PT5" | "PT6";
+  /** PT5: como a direção foi observada; valor por ponto (graus) e σ da direção (graus). */
+  dirMode?: "PERPENDICULAR" | "ANGLE" | "AZIMUTH"; directions?: Record<string, string>; angleSigma?: string;
+  /** PT6: distância do vértice ao P vizinho e σ. */
+  seconds?: Record<string, string>; secondSigmas?: Record<string, string>;
   /** Pontos retirados do perímetro na inserção, para desfazer. */
   removed?: TopconBoundaryPoint[];
+  /** Histórico de afastamentos alterados depois da inserção (ex.: V afastado da divisa vizinha). */
+  offsetAdjustments?: Array<{ point: string; from: number | null; to: number; at: string; reason: string;
+    vertex?: string; v_from?: { longitude: number; latitude: number } }>;
 };
 const newPaChain = (n: number): PaChain => ({ id: "C" + n + "-" + Date.now().toString(36), points: [], offset: "", side: "LEFT",
   offsetSigma: "", endMode: "PERPENDICULAR", replace: true, result: null, error: "", insertedNames: [] });
@@ -379,14 +390,22 @@ const boundaryLabel=(code?:string,detail?:string)=>boundarySelection(code,detail
 
 function groupTopconParcels(points: TopconBoundaryPoint[], fallback: string) {
   const groups = new globalThis.Map<string, { number: string; name: string; vertices: TopconBoundaryPoint[] }>();
+  // A denominação é da parcela, não do vértice: vértices inseridos depois (V de paralela, adotados do
+  // vizinho, remedidos) podem vir com outro nome ou vazio. Vale a denominação mais frequente do número.
+  const names = new globalThis.Map<string, globalThis.Map<string, number>>();
+  for (const point of points) {
+    const number = point.parcel_number.trim();
+    const name = (point.parcel_name ?? "").trim();
+    if (!number || !name) continue;
+    const m = names.get(number) ?? new globalThis.Map<string, number>();
+    m.set(name, (m.get(name) ?? 0) + 1); names.set(number, m);
+  }
   for (const point of points) {
     const number = point.parcel_number.trim();
     if (!number) throw new Error(`Ponto ${point.name}: informe o número da parcela.`);
-    const name = point.parcel_name.trim() || fallback.trim() || `Parcela ${number}`;
+    const counts = [...(names.get(number) ?? new globalThis.Map<string, number>()).entries()].sort((a, b) => b[1] - a[1]);
+    const name = counts[0]?.[0] || fallback.trim() || `Parcela ${number}`;
     const parcel = groups.get(number);
-    if (parcel && parcel.name !== name) {
-      throw new Error(`Parcela ${number}: denominações divergentes entre os vértices.`);
-    }
     if (parcel) parcel.vertices.push(point);
     else groups.set(number, { number, name, vertices: [point] });
   }
@@ -685,13 +704,15 @@ function OffsetSigmaHelper({ distance, onApply }: { distance: string; onApply: (
   </div>;
 }
 
-function OverlapCorrectionPanel({ item, vertices, planVertices, onResult, onAddToPlan, manual = {}, onManualMode, onManualReset, initialManual = false }: {
+function OverlapCorrectionPanel({ item, vertices, planVertices, onResult, onAddToPlan, onAdoptInPiece, manual = {}, onManualMode, onManualReset, initialManual = false }: {
   item: { other_geometry?: GeoJsonArea | null; other_certified?: boolean; message?: string; gleba_outside?: boolean };
   vertices: Array<Record<string, unknown>>;
   // Anel com o plano já aplicado: as correções automáticas partem dele (somam aos ajustes anteriores).
   planVertices?: Array<Record<string, unknown>>;
   onResult: (r: OverlapCorrection | null) => void;
   onAddToPlan?: (r: OverlapCorrection, adopted: Record<string, string>) => void;
+  // Vizinha certificada: adota na própria peça (coordenada e código do vizinho), sem remedição.
+  onAdoptInPiece?: (r: OverlapCorrection, adopted: Record<string, string>) => string;
   manual?: Record<string, [number, number]>;
   onManualMode?: (on: boolean) => boolean | void;
   onManualReset?: () => void;
@@ -699,6 +720,7 @@ function OverlapCorrectionPanel({ item, vertices, planVertices, onResult, onAddT
 }) {
   const [adoptedCodes, setAdoptedCodes] = useState<Record<string, string>>({});
   const [added, setAdded] = useState(false);
+  const [adoptMsg, setAdoptMsg] = useState("");
   const [option, setOption] = useState<"CERTIFICADOS" | "NAO_CERTIFICADOS" | "PROPRIOS" | "RECORTAR" | "MANUAL">(
     initialManual ? "MANUAL" : item.gleba_outside ? "RECORTAR" : item.other_certified ? "CERTIFICADOS" : "PROPRIOS");
   const [margin, setMargin] = useState("0,10");
@@ -720,7 +742,8 @@ function OverlapCorrectionPanel({ item, vertices, planVertices, onResult, onAddT
   const run = async () => {
     setBusy(true); setError(""); setAdded(false); if (!isManual) { setResult(null); onResult(null); }
     try {
-      const m = isManual ? 0 : Number(margin.replace(",", "."));
+      // Adotar o vértice do vizinho é sem folga: a divisa passa a ser a dele.
+      const m = isManual || adopt ? 0 : Number(margin.replace(",", "."));
       if (!Number.isFinite(m) || m < 0 || m > 5) throw new Error("Informe o afastamento de segurança entre 0 e 5 m.");
       const res = await fetch(`${getApiUrl()}/technical-pieces/sigef/overlap-correction`, {
         method: "POST", credentials: "include", headers: { "Content-Type": "application/json" },
@@ -764,8 +787,8 @@ function OverlapCorrectionPanel({ item, vertices, planVertices, onResult, onAddT
           <option value="RECORTAR">Recortar pela divisa (inserir vértices novos)</option>
           <option value="MANUAL">Ajustar no desenho (arrastar os vértices)</option>
         </select></label>
-      {!isManual && <><label style={{ display: "grid", gap: 4 }}>Afastamento de segurança da divisa (m)
-        <input inputMode="decimal" value={margin} onChange={e => setMargin(e.target.value)} style={{ width: 110 }} /></label>
+      {!isManual && <>{!adopt && <label style={{ display: "grid", gap: 4 }}>Afastamento de segurança da divisa (m)
+        <input inputMode="decimal" value={margin} onChange={e => setMargin(e.target.value)} style={{ width: 110 }} /></label>}
       <button type="button" className="pecas-primary" disabled={busy || !item.other_geometry || vertices.length < 3} onClick={run}>
         {busy ? "Calculando..." : "Corrigir sobreposição"}</button></>}
       {isManual && <button type="button" className="pecas-secondary" disabled={!Object.keys(manual).length} onClick={() => onManualReset?.()}>
@@ -779,7 +802,7 @@ function OverlapCorrectionPanel({ item, vertices, planVertices, onResult, onAddT
       : option === "PROPRIOS"
       ? "Vértices próprios: os seus marcos saem da outra área (até a divisa dela, mais o afastamento de segurança). Se a divisa vizinha entrar entre dois marcos, o lado inteiro recua paralelo até não sobrar sobreposição. Nenhum vértice da vizinha é adotado."
       : item.other_certified
-        ? "A outra parcela é certificada: quando o vértice dela estiver dentro da tolerância, adote coordenadas e código dela com concordância em campo (MTGIR 2.3.1, responsabilidade solidária). Fora da tolerância, o sistema usa vértice próprio."
+        ? "A outra parcela é certificada: quando o vértice dela estiver dentro da tolerância, adote coordenadas e código dela com concordância em campo (MTGIR 2.3.1, responsabilidade solidária). Fora da tolerância, o sistema usa vértice próprio encostado na divisa. Se a sua linha corta a certificada, prefira o quadro “Seguir a divisa certificada”, acima."
         : "A outra parcela é apenas georreferenciada: adote o vértice dela se concordar em campo; havendo divergência, use vértice próprio (MTGIR 2.3.1). Fora da tolerância, o sistema usa vértice próprio."}
       {adopt && " Ao adotar, o vértice precisa levar o código do vizinho (o SIGEF informa qual na simulação); com o código da sua parcela o SIGEF recusa."}
       {mismatch && <strong style={{ color: "#8d4437" }}> Atenção: a outra parcela {item.other_certified ? "é" : "não é"} certificada.</strong>}</small>
@@ -811,7 +834,16 @@ function OverlapCorrectionPanel({ item, vertices, planVertices, onResult, onAddT
         <button type="button" className="pecas-secondary" onClick={csv}>Baixar lista para campo (CSV)</button>
         {onAddToPlan && !isManual && <button type="button" className="pecas-primary" disabled={!result.valid || added}
           onClick={() => { onAddToPlan(result, adoptedCodes); setAdded(true); }}>{added ? "Incluída no plano de ajustes" : "Incluir no plano de ajustes"}</button>}
+        {onAdoptInPiece && item.other_certified && option === "CERTIFICADOS" && result.vertices.some(v => v.rule === "ADOTAR_VIZINHO") && (() => {
+          const adoptRows = result.vertices.filter(v => v.rule === "ADOTAR_VIZINHO");
+          const okCodes = adoptRows.every(v => /^[A-Z0-9]{3,6}-[MPV]-\d{1,5}$/.test((adoptedCodes[v.vertex] ?? "").trim()));
+          return <button type="button" className="pecas-primary" disabled={!okCodes}
+            title={okCodes ? undefined : "Informe o código do vértice vizinho em cada linha \"Adotar vértice vizinho\""}
+            onClick={() => { if (!window.confirm("Adotar na peça " + adoptRows.length + " vértice(s) do vizinho certificado (coordenada e código dele)? A peça muda; confirme a concordância em campo (MTGIR 2.3.1).")) return;
+              setAdoptMsg(onAdoptInPiece(result, adoptedCodes)); }}>Adotar na peça ({adoptRows.length})</button>;
+        })()}
       </div>}
+      {adoptMsg && <small role="status" style={{ fontWeight: 600 }}>{adoptMsg}</small>}
       {onAddToPlan && !isManual && <small>Inclua cada correção no plano de ajustes. A ODS simulada sai uma vez só, no fim, com todos os ajustes juntos e
         depois que nenhuma sobreposição nem parte fora da gleba sobrar.</small>}
     </>}
@@ -840,9 +872,130 @@ class SketchBoundary extends Component<{ children: ReactNode }, { error: string 
 }
 const fmtLen = (m: number) => m < 1 ? `${Math.round(m * 100)} cm` : `${m.toLocaleString("pt-BR")} m`;
 
-export function OverlapSketch({ item, parcels, odsVertices = [], imagery = [], plan = EMPTY_PLAN, onPlan, onAddToPlan }: {
+export type CertifiedVertex = { code: string; longitude: number; latitude: number; ellipsoidal_height_m: number | null;
+  sigma_lon_m: number | null; sigma_lat_m: number | null; sigma_h_m: number | null; sigef_method: string | null };
+export type FollowCertifiedResult = {
+  adopt: Array<{ vertex: string; neighbor: CertifiedVertex; distance_m: number }>;
+  insert: Array<{ after: string; vertices: CertifiedVertex[] }>;
+  remove: string[]; skipped: string[]; certified_count: number; valid: boolean;
+  overlap_before_m2: number | null; overlap_after_m2: number | null; area_before_m2: number; area_after_m2: number | null;
+  missing_sigma: string[]; mode?: "CONTOUR" | "COINCIDENT" | "FULL"; ring?: Array<[number, number]>;
+  full_from?: string; full_to?: string; lateral?: string[]; certified_order?: string[];
+};
+// Seguir a divisa certificada (decisão do Plinio, 10/12/2026; MTGIR 2.3.1): cola a lista de vértices
+// da parcela certificada (SIGEF) e o sistema adota os vértices dela no trecho comum, na própria peça.
+function FollowCertifiedPanel({ item, ring, onApply, onPreview }: {
+  item: { other_geometry?: GeoJsonArea | null };
+  ring: Array<Record<string, unknown>>;
+  onApply: (r: FollowCertifiedResult) => string;
+  onPreview?: (ring: Array<[number, number]> | null) => void;
+}) {
+  const [text, setText] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [result, setResult] = useState<FollowCertifiedResult | null>(null);
+  const [msg, setMsg] = useState("");
+  // Pergunta ao usuário (pedido do Plinio, 10/12/2026): contornar toda a lateral da certificada e assumir os vértices dela?
+  // Duas opções (Plinio, 10/12/2026): só onde a linha cruza/encosta, ou a lateral inteira do confrontante.
+  const [mode, setMode] = useState<"CONTOUR" | "FULL">("CONTOUR");
+  const [extStart, setExtStart] = useState(0);
+  const [extEnd, setExtEnd] = useState(0);
+  const [range, setRange] = useState<[string, string] | null>(null);
+  const nf = (x: number | null | undefined, d = 2) => x == null ? "—" : x.toLocaleString("pt-BR", { maximumFractionDigits: d });
+  const run = async (ext: [number, number] = [extStart, extEnd], rng: [string, string] | null = range) => {
+    setBusy(true); setError(""); setResult(null); setMsg(""); onPreview?.(null);
+    try {
+      const res = await fetch(`${getApiUrl()}/technical-pieces/sigef/follow-certified`, {
+        method: "POST", credentials: "include", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ vertices: ring, certified_text: text, other_geometry: item.other_geometry ?? null,
+          mode, extend_start: mode === "CONTOUR" ? ext[0] : 0, extend_end: mode === "CONTOUR" ? ext[1] : 0,
+          full_from: mode === "FULL" && rng ? rng[0] : null, full_to: mode === "FULL" && rng ? rng[1] : null }) });
+      const body = await res.json().catch(() => null);
+      if (!res.ok) throw new Error(typeof body?.detail === "string" ? body.detail : "Não foi possível calcular (HTTP " + res.status + ").");
+      setResult(body); onPreview?.(Array.isArray(body?.ring) ? body.ring : null);
+      if (body?.mode === "FULL" && body.full_from && body.full_to) setRange([body.full_from, body.full_to]);
+    } catch (e) { setError(e instanceof Error ? e.message : "Falha no cálculo."); }
+    finally { setBusy(false); }
+  };
+  const nIns = result ? result.insert.reduce((a, i) => a + i.vertices.length, 0) : 0;
+  return <div className="pecas-card" style={{ display: "grid", gap: 6, border: "1px solid #7a3fb055" }}>
+    <strong>Seguir a divisa certificada</strong>
+    <small>No limite comum com parcela certificada, havendo concordância em campo, adotam-se os vértices dela (código, coordenadas,
+      precisões e método do SIGEF), sem novo rastreio (MTGIR 2.3.1, responsabilidade solidária). Abra a parcela no SIGEF, copie a
+      tabela de vértices (ou o CSV dela) e cole aqui.</small>
+    <fieldset style={{ border: "none", padding: 0, margin: 0, display: "grid", gap: 2 }}>
+      <legend style={{ fontWeight: 600, fontSize: 13 }}>Como seguir a parcela certificada?</legend>
+      <label className="pecas-check" style={{ margin: 0 }}><input type="radio" checked={mode === "CONTOUR"}
+        onChange={() => { setMode("CONTOUR"); setRange(null); setResult(null); setMsg(""); onPreview?.(null); }} />
+        Só onde a nossa linha cruza ou encosta: contorna a certificada pelos vértices dela apenas no trecho da sobreposição
+        (ou troca os nossos vértices que coincidem com os dela)</label>
+      <label className="pecas-check" style={{ margin: 0 }}><input type="radio" checked={mode === "FULL"}
+        onChange={() => { setMode("FULL"); setRange(null); setResult(null); setMsg(""); onPreview?.(null); }} />
+        Contornar a lateral inteira do confrontante certificado, assumindo todos os vértices dela (você pode ajustar o início e o fim)</label>
+    </fieldset>
+    <textarea rows={5} value={text} onChange={e => { setText(e.target.value); setResult(null); setMsg(""); }}
+      placeholder={"Código  Longitude  σ  Latitude  σ  Altitude  σ  Método\nABCD-M-0001  -51°12'34,567\"  0,012  -0°03'21,123\"  0,015  12,34  0,03  PG6"}
+      style={{ fontFamily: "monospace", fontSize: 12 }} />
+    <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+      <button type="button" className="pecas-secondary" disabled={busy || !text.trim()} onClick={() => { setExtStart(0); setExtEnd(0); setRange(null); void run([0, 0], null); }}>
+        {busy ? "Calculando…" : "Calcular"}</button>
+      <label className="pecas-secondary" style={{ cursor: "pointer" }}>Abrir arquivo (.csv, .txt)
+        <input type="file" accept=".csv,.txt,text/plain,text/csv" style={{ display: "none" }} onChange={async e => {
+          const f = e.target.files?.[0]; e.target.value = ""; if (!f) return;
+          if (f.size > 400_000) { setError("Arquivo grande demais."); return; }
+          setText(await f.text()); setResult(null); setMsg(""); }} /></label>
+    </div>
+    {error && <small role="alert" style={{ color: "#8d4437" }}>{error}</small>}
+    {result && <>
+      <small style={{ color: "#6a2fb0", fontWeight: 600 }}>Prévia no desenho acima: linha roxa tracejada.
+        {mode === "CONTOUR" && result.mode === "COINCIDENT" ? " A nossa linha não entra mais na certificada: só serão atualizados os vértices que coincidem com os dela." : ""}</small>
+      <small>{result.certified_count} vértice(s) certificados lidos. {result.adopt.length} vértice(s) desta parcela viram do vizinho
+        {nIns ? `, ${nIns} vértice(s) do vizinho entram na divisa` : ""}{result.remove.length ? `, ${result.remove.length} saem (${result.remove.join(", ")})` : ""}.
+        {" "}Sobreposição com a certificada: {nf(result.overlap_before_m2)} → {nf(result.overlap_after_m2)} m². Área: {nf(result.area_before_m2)} → {nf(result.area_after_m2)} m².</small>
+      <div className="pecas-table-wrap"><table className="pecas-table">
+        <thead><tr><th>Nosso vértice</th><th>Passa a ser</th><th>Distância</th></tr></thead>
+        <tbody>
+          {result.adopt.map(a => <tr key={a.vertex}><td>{a.vertex}</td><td>{a.neighbor.code}</td><td>{nf(a.distance_m, 3)} m</td></tr>)}
+          {result.insert.flatMap(i => i.vertices.map(v => <tr key={"i" + v.code}><td>—</td><td>{v.code} (entra depois de {i.after})</td><td></td></tr>))}
+          {result.remove.map(c => <tr key={"r" + c}><td>{c}</td><td>{result.mode === "FULL" ? "sai (a divisa passa a ser a lateral certificada)" : "sai (fica sobre a divisa certificada)"}</td><td></td></tr>)}
+        </tbody></table></div>
+      {result.mode === "FULL" && result.certified_order && range && <small style={{ display: "grid", gap: 4 }}>
+        <span>Lateral assumida ({result.lateral?.length ?? 0} vértices): {result.lateral?.join(" → ")}</span>
+        <span style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+          Do vértice
+          <select value={range[0]} disabled={busy} onChange={e => { const r: [string, string] = [e.target.value, range[1]]; setRange(r); if (r[0] !== r[1]) void run(undefined, r); }}>
+            {result.certified_order.map(c => <option key={c} value={c}>{c}</option>)}</select>
+          até o vértice
+          <select value={range[1]} disabled={busy} onChange={e => { const r: [string, string] = [range[0], e.target.value]; setRange(r); if (r[0] !== r[1]) void run(undefined, r); }}>
+            {result.certified_order.map(c => <option key={c} value={c}>{c}</option>)}</select>
+          <span>(o sistema escolhe o sentido pela divisa que não cria sobreposição)</span></span></small>}
+      {mode === "CONTOUR" && result.mode === "CONTOUR" && <small style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+        Estender o contorno pela lateral certificada:
+        <button type="button" className="pecas-secondary" style={{ padding: "1px 8px" }} disabled={busy}
+          onClick={() => { const v = extStart + 1; setExtStart(v); void run([v, extEnd]); }}>+1 vértice no início</button>
+        <button type="button" className="pecas-secondary" style={{ padding: "1px 8px" }} disabled={busy}
+          onClick={() => { const v = extEnd + 1; setExtEnd(v); void run([extStart, v]); }}>+1 vértice no fim</button>
+        {(extStart > 0 || extEnd > 0) && <button type="button" className="pecas-secondary" style={{ padding: "1px 8px" }} disabled={busy}
+          onClick={() => { setExtStart(0); setExtEnd(0); void run([0, 0]); }}>Voltar ao mínimo</button>}
+        <span>(só estende enquanto não criar sobreposição)</span></small>}
+      {result.skipped.length > 0 && <small>Trechos mantidos (a nossa linha se afasta da divisa certificada): {result.skipped.join(", ")}.</small>}
+      {result.missing_sigma.length > 0 && <small style={{ color: "#8a5a00" }}>Sem precisão (σ) na lista: {result.missing_sigma.slice(0, 6).join(", ")}
+        {result.missing_sigma.length > 6 ? "…" : ""}. Copie a tabela completa do SIGEF, com os σ.</small>}
+      {!result.valid && <small role="alert" style={{ color: "#8d4437" }}>O desenho resultante ficou inválido (cruzamento): confira a lista.</small>}
+      <div><button type="button" className="pecas-primary" disabled={!result.valid || (!result.adopt.length && !nIns && !result.remove.length)}
+        onClick={() => {
+          if (!window.confirm("Aplicar na peça? Os vértices listados passam a ser os da parcela certificada (código, coordenadas, σ e método do SIGEF). "
+            + "O credenciado confere a concordância em campo; não há novo rastreio.")) return;
+          setMsg(onApply(result)); setResult(null); }}>Aplicar na peça</button>
+        {" "}<button type="button" className="pecas-secondary" onClick={() => { setResult(null); onPreview?.(null); }}>Descartar</button></div>
+    </>}
+    {msg && <small role="status" style={{ color: msg.startsWith("Não") ? "#8d4437" : "#1d6b4f", fontWeight: 600 }}>{msg}</small>}
+  </div>;
+}
+
+export function OverlapSketch({ item, parcels, odsVertices = [], imagery = [], plan = EMPTY_PLAN, onPlan, onAddToPlan, paVertex, onPullBackV, onAdoptInPiece, onFollowCertified }: {
   item: { overlap_geometry?: GeoJsonArea | null; other_geometry?: GeoJsonArea | null; vertex_hints?: VertexHint[];
-    overlap_m2?: number; extent?: string; other_certified?: boolean; message?: string; gleba_outside?: boolean };
+    overlap_m2?: number; extent?: string; other_certified?: boolean; message?: string; gleba_outside?: boolean; category?: string };
   parcels: Array<Array<{ code: string; lon: number; lat: number }>>;
   odsVertices?: Array<Array<Record<string, unknown>>>;
   imagery?: SketchImagery[];
@@ -852,8 +1005,16 @@ export function OverlapSketch({ item, parcels, odsVertices = [], imagery = [], p
   onPlan?: (moves: Record<string, [number, number]>) => void;
   // Correção automática incluída no plano (calculada sobre o anel original desta parcela).
   onAddToPlan?: (r: OverlapCorrection, original: Array<Record<string, unknown>>, adopted: Record<string, string>) => void;
+  // V de paralela PA1: apoio, afastamento atual e posição (para "Afastar este V da divisa").
+  paVertex?: (code: string) => { support: string; d: number; supportLL: [number, number]; vertexLL: [number, number];
+    chainId: string; members: Array<{ code: string; d: number; supportLL: [number, number] }> } | null;
+  onPullBackV?: (code: string, newOffset: number) => Promise<string>;
+  onAdoptInPiece?: (r: OverlapCorrection, adopted: Record<string, string>) => string;
+  onFollowCertified?: (original: Array<Record<string, unknown>>, r: FollowCertifiedResult) => string;
 }) {
   const [whole, setWhole] = useState(false);
+  const [pullMsg, setPullMsg] = useState("");
+  const [pullBusy, setPullBusy] = useState("");
   // Janela do desenho em metros locais (centro e largura); null = enquadrar a sobreposição.
   const [view, setView] = useState<{ cx: number; cy: number; w: number } | null>(null);
   const [pxW, setPxW] = useState(640);
@@ -917,6 +1078,8 @@ export function OverlapSketch({ item, parcels, odsVertices = [], imagery = [], p
     return () => { el.removeEventListener("wheel", onWheel); ro?.disconnect(); };
   }, []);
   const [correction, setCorrection] = useState<OverlapCorrection | null>(null);
+  // Prévia do "Seguir a divisa certificada": anel novo desenhado antes de aplicar.
+  const [followPreview, setFollowPreview] = useState<Array<[number, number]> | null>(null);
   const hasPlan = !planIsEmpty(plan);
   const [manualMode, setManualMode] = useState(hasPlan);
   const [manual, setManualRaw] = useState<Record<string, [number, number]>>(plan.moves);
@@ -944,6 +1107,8 @@ export function OverlapSketch({ item, parcels, odsVertices = [], imagery = [], p
   const focus: Array<[number, number]> = whole
     ? parcels.flat().map(v => [v.lon, v.lat] as [number, number])
     : [...overlap.flat(), ...hints.flatMap(h => [h.boundary_point, ...(h.nearest_vertex ? [h.nearest_vertex] : [])])];
+  // Sem área sobreposta (lasca mínima ou já resolvida): enquadra a outra parcela, para o desenho sempre abrir.
+  if (!focus.length) focus.push(...other.flat());
   if (!focus.length) return null;
   const hintCodes = new Set(hints.map(h => h.vertex));
   const original = odsVertices.reduce<Array<Record<string, unknown>>>((best, pc) =>
@@ -1139,6 +1304,10 @@ export function OverlapSketch({ item, parcels, odsVertices = [], imagery = [], p
       {!manualMode && overlap.map((r, k) => <path key={"x" + k} d={path(r)} fill="#c0392b88" stroke="#a5281b" strokeWidth={1.5} />)}
       {manualMode && proposed.length >= 3 && other.map((_, k) => <path key={"lx" + k} d={path(proposed)} clipPath={`url(#ov-clip-${k})`} fill="#c0392b99" stroke="none" />)}
       {proposed.length >= 3 && <path d={path(proposed)} fill="none" stroke={manualMode ? "#0b5cad" : "#d9822b"} strokeWidth={2} strokeDasharray="6 4" />}
+      {followPreview && followPreview.length >= 3 && <>
+        <path d={path(followPreview)} fill="#b06bff22" stroke="#b06bff" strokeWidth={3} strokeDasharray="8 4" />
+        {followPreview.map(([lo, la], k) => <circle key={"fp" + k} cx={X(lo)} cy={Y(la)} r={3.5} fill="#b06bff" stroke="#fff" strokeWidth={1} />)}
+      </>}
       {manualMode && proposed.map((p, i) => { if (!editableSeg(i)) return null; const q = proposed[(i + 1) % proposed.length];
         return <line key={"sg" + i} x1={X(p[0])} y1={Y(p[1])} x2={X(q[0])} y2={Y(q[1])} stroke="#0b5cad" strokeOpacity={0.35} strokeWidth={12}
           style={{ cursor: "move" }} onPointerDown={e => { e.preventDefault(); e.stopPropagation(); (e.target as Element).setPointerCapture?.(e.pointerId);
@@ -1185,6 +1354,53 @@ export function OverlapSketch({ item, parcels, odsVertices = [], imagery = [], p
         <text x={0} y={-5} fontSize={11}>{fmtLen(bar)}</text></g>
       <text x={W - 12} y={18} fontSize={11} textAnchor="end" stroke="#fff" strokeWidth={3} paintOrder="stroke">↑ N · largura {widthM < 10 ? widthM.toLocaleString("pt-BR", { maximumFractionDigits: 2 }) : Math.round(widthM)} m · roda do mouse: zoom · arraste o fundo: mover</text>
     </svg>
+    {/* Afastar a paralela diante de parcela confrontante (SIGEF/SNCI) ou de área protegida (quilombola, TI, UC):
+        o Plinio não lança peça dentro de quilombo (11/12/2026). Embargo, CAR, ANM etc. não movem vértice.
+        Sempre afastamento único na paralela inteira (MTGIR 3.3.1). */}
+    {paVertex && onPullBackV && ["SIGEF_CERTIFIED", "SNCI_CERTIFIED", "PROTECTED"].includes(String(item.category ?? "")) && (() => {
+      const g = num(gap);
+      // PA1 = afastamento único: uma linha por paralela, com o maior afastamento igual em todos os pontos
+      // que tira a sobreposição (todos os V andam juntos). Paralela com distâncias diferentes volta a ser única.
+      const ringNow = baseLL.map(toM);
+      const seen = new Set<string>();
+      const rows = target.map(codeOf).filter((c, i, all) => all.indexOf(c) === i && lockedV(c)).map(c => {
+        const info = paVertex(c); if (!info || seen.has(info.chainId)) return null;
+        const members = info.members.map(m => { const i = target.findIndex(t => codeOf(t) === m.code); if (i < 0) return null;
+          const P = toM(m.supportLL), V = ringNow[i];
+          return { i, P, u: m.d > 0 ? [(V[0] - P[0]) / m.d, (V[1] - P[1]) / m.d] as [number, number] : null, d: m.d, code: m.code }; });
+        if (members.some(m => !m)) return null;
+        const ms = members as Array<{ i: number; P: [number, number]; u: [number, number] | null; d: number; code: string }>;
+        const ds = ms.filter(m => m.d > 0).map(m => m.d);
+        if (!ds.length) return null;
+        const dMax = Math.max(...ds), uniform = ds.every(x => Math.abs(x - dMax) < 0.0005);
+        const touching = ms.some(m => m.u && otherM.some(o => pointInRing(ringNow[m.i], o)))
+          || otherM.reduce((a, o) => a + intersectionArea(ringNow, o), 0) > 0.01;
+        if (uniform && !touching) return null;
+        const d = uniformChainOffset(ringNow, ms, otherM, Number.isFinite(g) ? g : 0.1, dMax);
+        if (d == null) return null;
+        if (uniform && Math.abs(d - dMax) < 0.0005) return null;
+        seen.add(info.chainId);
+        const named = ms.filter(m => m.u);
+        return { c, info, d, from: uniform ? dMax.toLocaleString("pt-BR", { maximumFractionDigits: 3 })
+          : [...new Set(ds.map(x => x.toLocaleString("pt-BR", { maximumFractionDigits: 3 })))].join(" / "),
+          span: named.length ? named[0].code + " … " + named[named.length - 1].code + " (" + named.length + " V)" : c };
+      }).filter((x): x is NonNullable<typeof x> => Boolean(x));
+      if (!rows.length && !pullMsg) return null;
+      return <div className="pecas-card" style={{ display: "grid", gap: 6, fontSize: 13 }}>
+        <strong>V da paralela (PA1) dentro da área vizinha ou com lado cruzando a divisa</strong>
+        <small>A PA1 tem um afastamento único (MTGIR 3.3.1): o botão recalcula a paralela INTEIRA com o novo valor, e todos os V dela andam juntos.
+          Se cada ponto precisa de uma distância diferente, não é PA1: meça a margem em campo e use PT5 Irradiação (ou PT6) em Construção de vértices.
+          O valor é o maior afastamento único que tira a sobreposição de toda a paralela. Nomes e códigos não mudam. Folga <input style={{ width: 60 }} value={gap} onChange={e => setGap(e.target.value)} /> m</small>
+        {rows.map(({ c, d, from, span }) => <div key={c} style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
+          <span>Paralela {span}: afastamento {from} → {d.toLocaleString("pt-BR", { maximumFractionDigits: 3 })} m em todos os pontos</span>
+          <button type="button" className="pecas-primary" style={{ padding: "2px 10px" }} disabled={Boolean(pullBusy)}
+            onClick={() => { setPullBusy(c); setPullMsg("");
+              void onPullBackV(c, Math.floor(d * 1000) / 1000).then(m => setPullMsg(m)).finally(() => setPullBusy("")); }}>
+            {pullBusy === c ? "Recalculando..." : "Usar este afastamento na paralela inteira"}</button>
+        </div>)}
+        {pullMsg && <small role="status">{pullMsg}</small>}
+      </div>;
+    })()}
     {manualMode && <div role="status" aria-live="polite" style={{ padding: "8px 12px", borderRadius: 8, fontWeight: 700,
       background: crosses || liveOverlap > 0.01 ? "#fde8e6" : nearest !== null && nearest < 0.1 ? "#fff4d6" : "#e3f4ea",
       color: crosses || liveOverlap > 0.01 ? "#8d1f12" : nearest !== null && nearest < 0.1 ? "#6b4b00" : "#0f5a36" }}>
@@ -1272,8 +1488,12 @@ export function OverlapSketch({ item, parcels, odsVertices = [], imagery = [], p
           <td>{h.tolerance_m.toLocaleString("pt-BR", { maximumFractionDigits: 2 })} m</td>
           <td style={{ whiteSpace: "normal", minWidth: 220 }}>{how}</td></tr>;
       })}</tbody></table></div>}
+    {onFollowCertified && item.other_certified && item.other_geometry && target.length >= 3
+      && <FollowCertifiedPanel item={item} ring={planVertices} onPreview={setFollowPreview}
+        onApply={r => { setFollowPreview(null); return onFollowCertified(original, r); }} />}
     {item.other_geometry && target.length >= 3 && <OverlapCorrectionPanel item={item} vertices={target} planVertices={planVertices} onResult={setCorrection}
       onAddToPlan={onAddToPlan ? (r, adopted) => onAddToPlan(r, original, adopted) : undefined}
+      onAdoptInPiece={onAdoptInPiece}
       manual={Object.fromEntries(Object.entries(confirmed).filter(([c]) => target.some(t => codeOf(t) === c)))} onManualMode={on => {
         const pending = JSON.stringify(manual) !== JSON.stringify(confirmed);
         if (!on && pending && !window.confirm("Há vértices mexidos que não foram confirmados. Sair do ajuste no desenho mesmo assim?")) return false;
@@ -1913,6 +2133,33 @@ export function PecasTecnicasWorkspace({
       setIbgeBatchNotice(err instanceof Error ? err.message : "Falha ao interpretar o resultado do IBGE.");
     }
   };
+  // Fator η de um V calculado (PA1/PA2) sem fator próprio do IBGE: média dos fatores dos pontos
+  // de referência, como a altitude do V (MTGIR 3.3.2). Evita reexportar ao IBGE só por causa dos V;
+  // um fator próprio importado depois tem precedência.
+  const refFactor = (name: string): { value: string; refs: string[]; uncertainty: number | null } | null => {
+    const point = topconBoundary.find((b) => b.name === name);
+    const vertex = (point?.derived_calculation as { vertex?: { reference_points?: unknown } } | null | undefined)?.vertex;
+    const refs = Array.isArray(vertex?.reference_points) ? (vertex!.reference_points as unknown[]).map(String) : [];
+    if (!refs.length || refs.includes(name)) return null;
+    // Só até 200 m do apoio (decisão do Plinio, 10/12/2026): além disso, fator próprio do IBGE.
+    const refPts = refs.map((r) => topconPreview?.points.find((q) => q.name === r));
+    const far = refPts.some((q) => !q || !Number.isFinite(q.latitude as number) || !Number.isFinite(q.longitude as number)
+      || !Number.isFinite(point!.latitude as number) || !Number.isFinite(point!.longitude as number)
+      || Math.hypot(((q.longitude as number) - (point!.longitude as number)) * 111320 * Math.cos((point!.latitude as number) * Math.PI / 180),
+        ((q.latitude as number) - (point!.latitude as number)) * 110574) > 200);
+    if (far) return null;
+    const vals = refs.map((r) => Number(String(verticalFactors[r] ?? "").trim().replace(",", ".")));
+    if (vals.some((v) => !Number.isFinite(v)) || refs.some((r) => String(verticalFactors[r] ?? "").trim() === "")) return null;
+    const unc = refs.map((r) => verticalFactorUncertainty[r]);
+    return { value: (vals.reduce((a, b) => a + b, 0) / vals.length).toFixed(4), refs,
+      uncertainty: unc.every((u) => typeof u === "number") ? Math.max(...(unc as number[])) : null };
+  };
+  const factorOf = (name: string) => {
+    const own = String(verticalFactors[name] ?? "").trim();
+    return own !== "" ? own : refFactor(name)?.value ?? "";
+  };
+  // Depois de inserir/atualizar V com o cálculo altimétrico já feito, refaz sozinho (fator dos apoios).
+  const autoVertical = useRef(false);
   const calculateVertical = async () => {
     setVerticalCalculated(null);
     setVerticalError("");
@@ -1921,7 +2168,7 @@ export function PecasTecnicasWorkspace({
       .filter((point) => topconPreview?.points.some((original) => original.name === point.name)
         || (Boolean(point.derived_calculation) && !["PS4", "PB1", "PS1"].includes(point.sigef_method)
             && Number.isFinite(point.ellipsoidal_height_m as number)))
-      .filter((point) => String(verticalFactors[point.name] ?? "").trim() === "");
+      .filter((point) => factorOf(point.name) === "");
     if (pending.length) {
       setIbgeBatchNotice(`Aguardando o arquivo do IBGE: faltam os fatores de ${pending.length} ponto(s) `
         + `(${pending.slice(0, 4).map(p => p.sigef_vertex_code || p.name).join(", ")}${pending.length > 4 ? "…" : ""}). `
@@ -1949,8 +2196,8 @@ export function PecasTecnicasWorkspace({
             longitude: point.longitude,
             ellipsoidal_height_m: point.ellipsoidal_height_m??topconPreview?.points.find(p=>p.name===point.name)?.ellipsoidal_height_reported_m??null,
             height_reference_confirmed: Boolean(verticalConfirmed[point.name] || point.height_reference_confirmed),
-            conversion_factor_m: verticalFactors[point.name] ?? "",
-            factor_uncertainty_m: verticalFactorUncertainty[point.name] ?? null,
+            conversion_factor_m: factorOf(point.name),
+            factor_uncertainty_m: verticalFactorUncertainty[point.name] ?? refFactor(point.name)?.uncertainty ?? null,
             factor_origin: verticalOrigin,
           })),
         }),
@@ -2192,7 +2439,20 @@ export function PecasTecnicasWorkspace({
     setPa2Result((d.construction?.last_result ?? null) as typeof pa2Result);
   };
   useEffect(() => {
-    if (!loadedTopconDraft || loadedTopconDraft.version !== 1) return;
+    if (!loadedTopconDraft || loadedTopconDraft.version !== 1) {
+      // Novo projeto (ou peça excluída): nada da peça anterior pode sobrar na tela
+      // (perímetro, paralelas, plano de ajustes, avisos). Fazenda Raquel, 11/12/2026.
+      if (!loadedTopconRevision) return;
+      applyTopconDraft({ version: 1, preview: null, boundary: [], ps4_draft: [], pb1_draft: [], stage: 0, premium_step: 0,
+        vertical_model: "hgeoHNOR2020", vertical_factors: {}, vertical_factor_uncertainty: {},
+        vertical_origin: "IBGE - fator informado manualmente", vertical_confirmed: {}, vertical_calculated: null,
+        municipalities: "", situation: "Área não Titulada", cns: "", registration: "" } as unknown as TopconDraft);
+      setPs1Points([]); setPb1Partial(null); setOverlapReview(null);
+      setActionError(""); setActionFeedback(""); setSavedPieceNotice(""); setWorkflowNotice("");
+      setTopconError(""); setTopconReviewFeedback(null); setSigmaImportFeedback("");
+      localBaselinePending.current = true;
+      return;
+    }
     applyTopconDraft(loadedTopconDraft);
     localBaselinePending.current = true;
   }, [loadedTopconRevision]);
@@ -2308,6 +2568,27 @@ export function PecasTecnicasWorkspace({
     return () => { window.clearInterval(timer); window.removeEventListener("beforeunload", warn); };
   }, []);
   useEffect(() => { localBaselinePending.current = true; }, [open, loadedPieceId]);
+  useEffect(() => {
+    if (!autoVertical.current) return;
+    autoVertical.current = false;
+    void calculateVertical();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [topconBoundary]);
+  // Depois do "Seguir a divisa certificada": remonta a parcela com os vértices novos e refaz a análise.
+  const followRefresh = useRef(false);
+  const followReview = useRef(false);
+  useEffect(() => {
+    if (!followRefresh.current) return;
+    followRefresh.current = false;
+    if (adoptTopconGeometry(true)) followReview.current = true;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [topconBoundary]);
+  useEffect(() => {
+    if (!followReview.current) return;
+    followReview.current = false;
+    void runOverlapReview();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [polygons]);
   const recoverLocalDraft = () => {
     if (!localRecovery) return;
     applyTopconDraft(localRecovery.draft);
@@ -2370,7 +2651,7 @@ export function PecasTecnicasWorkspace({
   };
   const hasAdditionalVertices = ps1Points.length>0 || pb1Draft.length>0 || ps4Draft.length>0 ||
     topconBoundary.some(p=>Boolean(p.derived_calculation)) ||
-    polygons.some(p=>p.vertexDetails?.some(d=>["PS1","PB1","PS4","PA1","PA2","PT8"].includes(String(d.sigef_method??""))));
+    polygons.some(p=>p.vertexDetails?.some(d=>["PS1","PB1","PS4","PA1","PA2","PT8","PT5","PT6"].includes(String(d.sigef_method??""))));
   // Método escolhido pelo usuário antes de abrir o editor (nada de cair direto no PS4).
   const [pendingMethod,setPendingMethod]=useState<""|"PA1"|"PA2"|"PT8"|"PS4"|"PB1"|"PS1">("");
   const chooseMethod=(m:"PA1"|"PA2"|"PT8"|"PS4"|"PB1"|"PS1")=>{
@@ -2380,6 +2661,7 @@ export function PecasTecnicasWorkspace({
     setConstructionSide(m==="PT8"?"FORWARD":"LEFT");
   };
   const openAdditionalVertices = () => {
+    setActionError("");
     setConstructionSkipped(false);setConstructionRequested(true);
     const existing:""|"PB1"|"PS4"|"PS1"=pb1Draft.length?"PB1":ps4Draft.length?"PS4":ps1Points.length?"PS1":"";
     const method=pendingMethod||existing||(hasAdditionalVertices?constructionMethod:"");
@@ -2843,6 +3125,7 @@ export function PecasTecnicasWorkspace({
       const candidates = remeasureCandidates();
       const match = autoMatch(preview.points, candidates);
       if (!Object.keys(match).length) throw new Error("O relatório não traz pontos além das bases de controle.");
+      const autoUnmatched = Object.entries(match).filter(([, m]) => !m).map(([n]) => n);
       // Compara com a peça: só entra o que mudou (posição > 5 mm ou σ diferente).
       const unchanged: string[] = [];
       let matched = 0;
@@ -2859,12 +3142,21 @@ export function PecasTecnicasWorkspace({
       }
       const changed = Object.values(match).filter(Boolean).length;
       const total = remeasurableMarks(candidates).length;
-      if (!matched || (changed === total && total > 0)) {
-        // Nada casa ou mudou tudo: é outro levantamento, recomeça a peça.
-        if (window.confirm(matched
-          ? "Todos os " + total + " pontos medidos mudaram: este relatório é um novo levantamento. Recomeçar a peça com ele (apaga perímetro, construções e fatores)?"
-          : "Nenhum ponto deste relatório corresponde aos marcos da peça. Recomeçar a peça com ele (apaga perímetro, construções e fatores)?"))
+      if (!matched) {
+        // Nada casa: é outro levantamento, recomeça a peça.
+        if (window.confirm("Nenhum ponto deste relatório corresponde aos marcos da peça. Recomeçar a peça com ele (apaga perímetro, construções e fatores)?"))
           void importTopcon(file);
+        return;
+      }
+      // Mesmo que todos tenham mudado (ex.: base reprocessada), a poligonal, a ordem, os códigos SIGEF
+      // e os vértices adotados ficam: só as coordenadas e σ são trocadas (Plinio, 11/12/2026).
+      void total;
+      const unmatchedNames = preview.points.filter((p) => p.point_role !== "CONTROL" && autoUnmatched.includes(p.name)).map((p) => p.name);
+      if (!changed && unmatchedNames.length) {
+        // Pontos do relatório sem marco correspondente: mostra a tabela para o usuário indicar o marco.
+        setRemeasure({ preview, match, unchanged });
+        setRemeasureNotice("Nenhum ponto casou automaticamente com um marco que mudou. Indique na tabela a qual marco corresponde cada ponto: "
+          + unmatchedNames.join(", ") + ".");
         return;
       }
       if (!changed) { setRemeasureNotice(`Nenhum marco mudou: ${matched} ponto(s) conferido(s) com a peça.`); return; }
@@ -2905,33 +3197,171 @@ export function PecasTecnicasWorkspace({
       ellipsoidal_height_reported_m: np.ellipsoidal_height_reported_m ?? null,
       sigma_n_m: np.sigma_n_m, sigma_e_m: np.sigma_e_m, sigma_hz_m: np.sigma_hz_m, sigma_u_m: np.sigma_u_m,
       sigma_source: np.sigma_source ?? null, sigma_vector_estimate: null });
-    // Mantém nome, código SIGEF, confrontante e tipo de limite; troca só a medição.
-    setTopconBoundary((cur) => cur.map((b) => updates[b.name] ? { ...b, ...fresh(updates[b.name]),
-      ellipsoidal_height_m: updates[b.name].ellipsoidal_height_reported_m ?? null,
-      sigma_lat_m: updates[b.name].sigma_n_m, sigma_lon_m: updates[b.name].sigma_e_m, sigma_h_m: updates[b.name].sigma_u_m,
+    const refreshed = (r: TopconBoundaryPoint): TopconBoundaryPoint => updates[r.name] ? { ...r, ...fresh(updates[r.name]),
+      ellipsoidal_height_m: updates[r.name].ellipsoidal_height_reported_m ?? null,
+      sigma_lat_m: updates[r.name].sigma_n_m, sigma_lon_m: updates[r.name].sigma_e_m, sigma_h_m: updates[r.name].sigma_u_m,
       sigma_reference_confirmed: false, height_reference_confirmed: false,
-      derived_physical_altitude_m: null, derived_physical_model: null, derived_physical_official: false } : b));
-    setTopconPreview((old) => old && ({ ...old, points: old.points.map((p) => updates[p.name] ? { ...p, ...fresh(updates[p.name]) } : p) }));
+      derived_physical_altitude_m: null, derived_physical_model: null, derived_physical_official: false } : r;
+    // Nova importação = recomeça tudo o que foi construído sobre as posições antigas (pedido do Plinio, 11/12/2026):
+    // desfaz as paralelas (PA1/PT5/PT6, os P de apoio voltam ao perímetro), tira os V de outros métodos
+    // (PA2, PT8...), apaga rascunhos PS4/PB1/PS1, o plano de ajustes e as análises de sobreposição.
+    // Vértices adotados de parcela certificada (SIGEF) continuam: a coordenada deles é a do SIGEF.
+    const hasBuilt = paChains.length > 0 || ps4Draft.length > 0 || pb1Draft.length > 0 || ps1Points.length > 0
+      || topconBoundary.some((b) => b.derived_calculation) || Boolean(overlapReview)
+      || Object.keys(adjPlan.moves).length > 0 || Object.keys(adjPlan.inserts ?? {}).length > 0;
+    if (hasBuilt && !window.confirm("Atualizar os marcos remedidos vai apagar a construção de vértices (paralelas, PT5/PT6, PA2, PT8, PS4, PB1), "
+      + "o plano de ajustes e a análise de sobreposição antiga. Os vértices adotados de parcela certificada ficam. Continuar?")) return;
+    let boundary = topconBoundary;
+    for (const chain of [...paChains].reverse())
+      boundary = undoPaChain({ ...chain, removed: (chain.removed ?? []).map(refreshed) }, boundary);
+    const droppedV = boundary.filter((b) => b.derived_calculation && !(b as { adopted_from_certified?: unknown }).adopted_from_certified).map((b) => b.sigef_vertex_code || b.name);
+    boundary = boundary.filter((b) => !b.derived_calculation || (b as { adopted_from_certified?: unknown }).adopted_from_certified).map(refreshed);
+    const hadChains = paChains.length;
+    setTopconBoundary(boundary);
+    // Pontos novos do relatório (não casados com marco) entram na lista para poderem ser incluídos na poligonal.
+    const usedNew = new Set(pairs.map(([n]) => n));
+    const extra = remeasure.preview.points.filter((p) => p.point_role !== "CONTROL" && !usedNew.has(p.name));
+    setTopconPreview((old) => old && ({ ...old, points: [...old.points.map((p) => updates[p.name] ? { ...p, ...fresh(updates[p.name]) } : p),
+      ...extra.filter((p) => !old.points.some((q) => q.name === p.name))] }));
     // Fator do IBGE é por ponto: os remedidos precisam de novo fator.
     setVerticalFactors((old) => Object.fromEntries(Object.entries(old).filter(([k]) => !updates[k])));
     setVerticalFactorUncertainty((old) => Object.fromEntries(Object.entries(old).filter(([k]) => !updates[k])));
     setVerticalConfirmed((old) => Object.fromEntries(Object.entries(old).filter(([k]) => !updates[k])));
     setVerticalCalculated(null);
-    // Paralelas apoiadas nesses marcos precisam ser recalculadas.
-    const touched = paChains.filter((c) => c.points.some((n) => updates[n]) || (c.removed ?? []).some((r) => updates[r.name])).map((c) => c.id);
-    const refreshed = (r: TopconBoundaryPoint): TopconBoundaryPoint => updates[r.name] ? { ...r, ...fresh(updates[r.name]),
-      ellipsoidal_height_m: updates[r.name].ellipsoidal_height_reported_m ?? null,
-      sigma_lat_m: updates[r.name].sigma_n_m, sigma_lon_m: updates[r.name].sigma_e_m, sigma_h_m: updates[r.name].sigma_u_m,
-      sigma_reference_confirmed: false, height_reference_confirmed: false } : r;
-    setPaChains((old) => old.map((c) => touched.includes(c.id) ? { ...c, result: null, removed: (c.removed ?? []).map(refreshed),
-      error: "Marco remedido (" + c.points.filter((n) => updates[n]).join(", ") + "): desfaça a inserção, recalcule e insira de novo." } : c));
+    setPaChains([]); setActiveChainId(""); setPa2Result(null); setPa2Witnesses([]); setMapHint(null); setPa2Mode(false);
+    setPs4Draft([]); setPb1Draft([]); setPs1Points([]); setPb1Partial(null);
+    setConstructionRequested(false); setConstructionSkipped(false); setActionError("");
     resetInvalidations(); setOverlapReview(null);
+    setAdjPlan({ ...EMPTY_PLAN }); setPlanCheck(null); setPlanSim(null);
+    // Remonta a parcela no mapa com as posições novas e refaz a análise de sobreposição.
+    followRefresh.current = true;
     setRemeasureLog((old) => [...old, ...entries]);
     setRemeasure(null);
     setRemeasureNotice(`${entries.length} marco(s) atualizado(s): ${entries.map((e) => e.code).join(", ")}. `
-      + "Refaça: " + (touched.length ? "as paralelas que usam esses marcos (passo 3), " : "")
-      + "o fator do IBGE desses pontos (passo 4)"
-      + ", a análise de sobreposição e a ODS. O restante da peça foi mantido.");
+      + "Construção, plano de ajustes e análises antigas foram limpos"
+      + (hadChains ? " (" + hadChains + " paralela(s) desfeita(s)" + (droppedV.length ? ", " + droppedV.length + " V removido(s)" : "") + ")" : droppedV.length ? " (" + droppedV.length + " V removido(s))" : "")
+      + ". Refaça o fator do IBGE dos pontos remedidos, a construção de vértices e a ODS.");
+  };
+  // Recomeçar construção e sobreposição sem nova importação (ex.: peça já remedida com a versão antiga).
+  const clearBuiltWork = () => {
+    if (!window.confirm("Apagar a construção de vértices (paralelas, PT5/PT6, PA2, PT8, PS4, PB1), o plano de ajustes e a análise "
+      + "de sobreposição? Os pontos medidos e os vértices adotados de parcela certificada ficam. Continuar?")) return;
+    let boundary = topconBoundary;
+    for (const chain of [...paChains].reverse()) boundary = undoPaChain(chain, boundary);
+    boundary = boundary.filter((b) => !b.derived_calculation || (b as { adopted_from_certified?: unknown }).adopted_from_certified);
+    setTopconBoundary(boundary);
+    setPaChains([]); setActiveChainId(""); setPa2Result(null); setPa2Witnesses([]); setMapHint(null); setPa2Mode(false);
+    setPs4Draft([]); setPb1Draft([]); setPs1Points([]); setPb1Partial(null);
+    setConstructionRequested(false); setConstructionSkipped(false); setActionError("");
+    resetInvalidations(); setOverlapReview(null);
+    setAdjPlan({ ...EMPTY_PLAN }); setPlanCheck(null); setPlanSim(null);
+    followRefresh.current = true;
+    setRemeasureNotice("Construção, plano de ajustes e análise de sobreposição apagados. Refaça a construção de vértices e a análise.");
+  };
+  // Sobreposição já na prévia da paralela (Plinio, 11/12/2026): antes de inserir os V, a parcela com os
+  // V calculados vai para a mesma análise do servidor; para área vizinha/protegida com desenho, sugere o
+  // maior afastamento único sem sobreposição (PA1).
+  type ChainLayer = { key: string; group: string; color: string; geometry: Record<string, unknown>; fill?: number; dashed?: boolean; width?: number };
+  type ChainOverlap = { busy: boolean; error: string; items: Array<{ severity: string; category: string; message: string; overlap_m2?: number }>;
+    suggestion: number | null; at: string; layers?: ChainLayer[] };
+  const [chainOverlap, setChainOverlap] = useState<Record<string, ChainOverlap>>({});
+  // Grupos de camadas escondidos pelo usuário no mapa da prévia.
+  const [hiddenGroups, setHiddenGroups] = useState<Record<string, boolean>>({});
+  const prospectiveRing = (chain: PaChain, r: PaChainResult): { ring: Array<[number, number]>; vIdx: number[]; number: string; name: string } | string => {
+    const vs = r.vertices.filter((v) => v.longitude != null && v.latitude != null);
+    if (vs.length !== r.vertices.length) return "Sem coordenadas geográficas nos V: confirme SIRGAS2000 e recalcule.";
+    const anchors = new Set([r.anchor_start, r.anchor_end].filter(Boolean) as string[]);
+    const first = topconBoundary.find((b) => chain.points.includes(b.name));
+    const number = first?.parcel_number ?? "1";
+    const base = topconBoundary.filter((b) => b.parcel_number === number);
+    const replaced = chain.points.filter((n) => !anchors.has(n));
+    let pos: number, list = base;
+    if (chain.replace) {
+      const idx = replaced.map((n) => base.findIndex((b) => b.name === n));
+      if (idx.some((i) => i < 0)) return "Os pontos da paralela não estão todos no perímetro.";
+      list = base.filter((b) => !replaced.includes(b.name));
+      pos = Math.min(...idx);
+      const forward = idx.length < 2 || idx[1] > idx[0];
+      const ordered = forward ? vs : [...vs].reverse();
+      const ring: Array<[number, number]> = list.map((b) => [Number(b.longitude), Number(b.latitude)]);
+      ring.splice(pos, 0, ...ordered.map((v) => [v.longitude as number, v.latitude as number] as [number, number]));
+      const vIdx = ordered.map((_, k) => pos + k);
+      return { ring, vIdx: forward ? vIdx : [...vIdx].reverse(), number, name: first?.parcel_name || data.title };
+    }
+    pos = base.findIndex((b) => b.name === pa2InsertAfter) + 1;
+    if (pos <= 0) return "Escolha após qual vértice inserir os V para checar a sobreposição.";
+    const ring: Array<[number, number]> = base.map((b) => [Number(b.longitude), Number(b.latitude)]);
+    ring.splice(pos, 0, ...vs.map((v) => [v.longitude as number, v.latitude as number] as [number, number]));
+    return { ring, vIdx: vs.map((_, k) => pos + k), number, name: first?.parcel_name || data.title };
+  };
+  const geoRings = (g: unknown): Array<Array<[number, number]>> => {
+    const geo = g as { type?: string; coordinates?: unknown } | null;
+    if (!geo?.coordinates) return [];
+    if (geo.type === "Polygon") return [(geo.coordinates as number[][][])[0].map((p) => [p[0], p[1]] as [number, number])];
+    if (geo.type === "MultiPolygon") return (geo.coordinates as number[][][][]).map((poly) => poly[0].map((p) => [p[0], p[1]] as [number, number]));
+    return [];
+  };
+  const checkChainOverlap = async (chain: PaChain, r: PaChainResult) => {
+    const pr = prospectiveRing(chain, r);
+    if (typeof pr === "string") { setChainOverlap((o) => ({ ...o, [chain.id]: { busy: false, error: pr, items: [], suggestion: null, at: "" } })); return; }
+    setChainOverlap((o) => ({ ...o, [chain.id]: { busy: true, error: "", items: [], suggestion: null, at: "" } }));
+    try {
+      const replaced = replacedParcelIds();
+      const ring = pr.ring;
+      const response = await fetch(`${getApiUrl()}/technical-pieces/sigef/overlap-review`, {
+        method: "POST", credentials: "include", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ uf: municipalityUF.toLowerCase(), replaced_parcel_ids: replaced,
+          replaced_justification: replacedJustification.trim(), replaced_kind: replacedKind, replaced_kinds: effectiveKinds(replaced),
+          parcels: [{ number: pr.number, name: pr.name, geometry: { type: "Polygon", coordinates: [[...ring, ring[0]]] }, vertices: [] }] }),
+      });
+      const payload = await response.json().catch(() => null);
+      if (!response.ok) throw new Error(typeof payload?.detail === "string" ? payload.detail : "A checagem de sobreposição não foi concluída.");
+      const all = (payload?.items ?? []) as Array<{ severity: string; category: string; message: string; overlap_m2?: number; other_geometry?: unknown }>;
+      const items = all.filter((i) => i.severity === "BLOQUEIA" || i.severity === "AVISO_GRAVE");
+      // Camadas para conferir no mapa: parcela final, ligações das pontas, áreas vizinhas e interseções.
+      const CAT: Record<string, [string, string]> = { SIGEF_CERTIFIED: ["Parcelas SIGEF", "#d97706"], SNCI_CERTIFIED: ["Imóveis SNCI", "#7c3aed"],
+        PROTECTED: ["Áreas protegidas (quilombola, TI, UC)", "#b91c1c"], GLEBA: ["Glebas", "#0e7490"], SPU: ["SPU", "#1d4ed8"],
+        EMBARGO: ["Embargos", "#9f1239"], CAR: ["CAR", "#65a30d"], PARCELA_CANCELAMENTO: ["Parcelas em cancelamento/substituídas", "#6b7280"],
+        PARCELA_SUBSTITUIDA: ["Parcelas em cancelamento/substituídas", "#6b7280"] };
+      const n = ring.length, a = Math.min(...pr.vIdx), b = Math.max(...pr.vIdx);
+      const layers: ChainLayer[] = [
+        { key: "final", group: "Parcela final com os V", color: "#facc15", fill: 0.08, dashed: true, width: 3,
+          geometry: { type: "Polygon", coordinates: [[...ring, ring[0]]] } },
+        { key: "links", group: "Ligações das pontas (V ↔ vértice vizinho)", color: "#db2777", fill: 0, width: 4,
+          geometry: { type: "MultiLineString", coordinates: [[ring[(a - 1 + n) % n], ring[a]], [ring[b], ring[(b + 1) % n]]] } },
+        ...(all as Array<{ category: string; other_geometry?: unknown; overlap_geometry?: unknown }>).flatMap((i, k) => {
+          const [group, color] = CAT[i.category] ?? [i.category, "#64748b"];
+          const out: ChainLayer[] = [];
+          if (i.other_geometry) out.push({ key: "o" + k, group, color, geometry: i.other_geometry as Record<string, unknown> });
+          if (i.overlap_geometry) out.push({ key: "x" + k, group: "Sobreposição (interseção)", color: "#ef4444", fill: 0.45, width: 2,
+            geometry: i.overlap_geometry as Record<string, unknown> });
+          return out;
+        }),
+      ];
+      // Sugestão de afastamento único (só PA1 com o mesmo valor em todos os pontos).
+      let suggestion: number | null = null;
+      const d = Number(String(chain.offset).replace(",", "."));
+      const uniformPa1 = (chain.fieldMethod ?? "PA1") === "PA1" && !chain.offsetPerPoint && !chain.offsetFrom && d > 0;
+      const others = items.filter((i) => ["SIGEF_CERTIFIED", "SNCI_CERTIFIED", "PROTECTED"].includes(i.category)).flatMap((i) => geoRings(i.other_geometry));
+      if (uniformPa1 && others.length) {
+        const lat0 = ring[0][1] * Math.PI / 180, kx = 111320 * Math.cos(lat0), ky = 110574;
+        const toM = (p: [number, number]): [number, number] => [p[0] * kx, p[1] * ky];
+        const ringM = ring.map(toM);
+        const members = r.vertices.map((v, k) => {
+          const P = topconPreview?.points.find((q) => q.name === v.support_point);
+          if (!P || P.longitude == null || P.latitude == null) return null;
+          const Pm = toM([P.longitude, P.latitude]), Vm = ringM[pr.vIdx[k]];
+          return { i: pr.vIdx[k], P: Pm, u: v.is_support_point ? null : [(Vm[0] - Pm[0]) / d, (Vm[1] - Pm[1]) / d] as [number, number] };
+        });
+        if (members.every(Boolean)) {
+          const got = uniformChainOffset(ringM, members as Array<{ i: number; P: [number, number]; u: [number, number] | null }>, others.map((o) => o.map(toM)), 0.1, d);
+          suggestion = got != null && got < d - 0.0005 ? Math.floor(got * 1000) / 1000 : null;
+        }
+      }
+      setChainOverlap((o) => ({ ...o, [chain.id]: { busy: false, error: "", items, suggestion, at: new Date().toISOString(), layers } }));
+    } catch (e) {
+      setChainOverlap((o) => ({ ...o, [chain.id]: { busy: false, error: e instanceof Error ? e.message : "Falha na checagem.", items: [], suggestion: null, at: "" } }));
+    }
   };
   const undoPaChainInsertion = (chain: PaChain) => {
     setTopconBoundary(undoPaChain(chain)); resetInvalidations();
@@ -2944,6 +3374,11 @@ export function PecasTecnicasWorkspace({
     if (chain.id === activeChainId) setActiveChainId("");
   };
   const resetAllPaChains = () => {
+    const hasBuilt = paChains.length > 0 || ps4Draft.length > 0 || pb1Draft.length > 0 || ps1Points.length > 0
+      || topconBoundary.some((b) => b.derived_calculation) || Boolean(overlapReview)
+      || Object.keys(adjPlan.moves).length > 0 || Object.keys(adjPlan.inserts ?? {}).length > 0;
+    if (hasBuilt && !window.confirm("Atualizar os marcos remedidos vai apagar a construção de vértices (paralelas, PT5/PT6, PA2, PT8, PS4, PB1), "
+      + "o plano de ajustes e a análise de sobreposição antiga. Os vértices adotados de parcela certificada ficam. Continuar?")) return;
     let boundary = topconBoundary;
     for (const chain of [...paChains].reverse()) boundary = undoPaChain(chain, boundary);
     setTopconBoundary(boundary); resetInvalidations();
@@ -2965,14 +3400,63 @@ export function PecasTecnicasWorkspace({
       return { ...c, points: [...c.points, name], result: null, error: "" };
     }));
   };
-  const calculatePaChain = async (chain: PaChain) => {
-    if (!topconPreview) return;
+  const calculatePaChain = async (chain: PaChain): Promise<PaChainResult | null> => {
+    if (!topconPreview) return null;
     setPaChainBusy(chain.id);
     updatePaChain(chain.id, { result: null, error: "" });
     try {
       const num = (v: string) => v.trim() === "" ? null : Number(v.replace(",", "."));
       const offset = num(chain.offset);
       if (chain.points.length < 2) throw new Error("Clique em pelo menos dois pontos P em sequência no mapa.");
+      const fm = chain.fieldMethod ?? "PA1";
+      if (fm === "PT5" || fm === "PT6") {
+        // PT5 Irradiação / PT6 Interseção linear (Plinio, 10/12/2026): um vértice tipo P por ponto da cadeia.
+        const lastI = chain.points.length - 1;
+        const corners = chain.points.map(isCornerMark);
+        if (corners.slice(1, -1).some(Boolean))
+          throw new Error("Um marco M só pode ficar na ponta da cadeia: ele é canto fixo do perímetro.");
+        const rows = chain.points.filter((_, i) => !((i === 0 || i === lastI) && corners[i]));
+        const val = (rec: Record<string, string> | undefined, n: string) => num(rec?.[n] ?? "");
+        const missingD = rows.filter((n) => { const d = val(chain.offsets, n); return d == null || !Number.isFinite(d) || d < 0; });
+        if (missingD.length) throw new Error("Informe a distância medida (0 = o próprio ponto é o vértice) em: " + missingD.join(", ") + ".");
+        const measured = rows.filter((n) => (val(chain.offsets, n) ?? 0) > 0);
+        const noSd = measured.filter((n) => !((val(chain.offsetSigmas, n) ?? 0) > 0));
+        if (noSd.length) throw new Error("Informe o σ da distância (maior que zero) em: " + noSd.join(", ") + ".");
+        if (fm === "PT5") {
+          const mode = chain.dirMode ?? "PERPENDICULAR";
+          if (!((num(chain.angleSigma ?? "") ?? 0) > 0)) throw new Error("Informe o σ da direção (graus), maior que zero.");
+          if (mode !== "PERPENDICULAR") {
+            const noDir = measured.filter((n) => { const a = val(chain.directions, n); return a == null || !(a >= 0 && a < 360); });
+            if (noDir.length) throw new Error("Informe o " + (mode === "AZIMUTH" ? "azimute" : "ângulo") + " observado (0 a 360°) em: " + noDir.join(", ") + ".");
+          }
+        } else {
+          const noSecond = measured.filter((n) => !((val(chain.seconds, n) ?? 0) > 0) || !((val(chain.secondSigmas, n) ?? 0) > 0));
+          if (noSecond.length) throw new Error("Informe a distância ao P vizinho e o σ dela em: " + noSecond.join(", ") + ".");
+        }
+        const points = chain.points.map((name) => {
+          const p = topconPreview.points.find((item) => item.name === name);
+          if (!p) throw new Error("Ponto " + name + " não encontrado no relatório importado.");
+          const boundary = topconBoundary.find((b) => b.name === name);
+          return { name: p.name, easting_m: p.easting_m, northing_m: p.northing_m, latitude: p.latitude, longitude: p.longitude,
+            sigma_e_m: p.sigma_e_m, sigma_n_m: p.sigma_n_m,
+            ellipsoidal_height_m: boundary?.ellipsoidal_height_m ?? p.ellipsoidal_height_reported_m ?? null,
+            sigma_h_m: boundary?.sigma_h_m ?? p.sigma_u_m ?? null };
+        });
+        const per = (rec: Record<string, string> | undefined) => chain.points.map((n, i) => (i === 0 || i === lastI) && corners[i] ? null : val(rec, n));
+        const artificial = rows.some((n) => String(topconBoundary.find((b) => b.name === n)?.boundary_type ?? "").toUpperCase().startsWith("LA"));
+        const response = await fetch(`${getApiUrl()}/technical-pieces/topcon/field-chain`, {
+          method: "POST", credentials: "include", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ method: fm, points, side: chain.side, distances_m: per(chain.offsets), distance_sigmas_m: per(chain.offsetSigmas),
+            direction_mode: chain.dirMode ?? "PERPENDICULAR", directions_deg: per(chain.directions), angle_sigma_deg: num(chain.angleSigma ?? ""),
+            second_distances_m: per(chain.seconds), second_sigmas_m: per(chain.secondSigmas),
+            anchor_start: corners[0], anchor_end: corners[lastI], boundary_limit: artificial ? "ARTIFICIAL" : "NATURAL",
+            utm_zone: topconPreview.project.utm_zone, hemisphere: topconPreview.project.hemisphere, sirgas2000_confirmed: pa2ConfirmedCrs }),
+        });
+        const payload = await response.json().catch(() => null);
+        if (!response.ok) throw new Error(typeof payload?.detail === "string" ? payload.detail : "Não foi possível calcular os vértices (" + fm + ").");
+        updatePaChain(chain.id, { result: payload as PaChainResult }, true);
+        return payload as PaChainResult;
+      }
       const fromMark = chain.offsetFrom || "";
       const perPoint = !fromMark && Boolean(chain.offsetPerPoint);
       const source = chain.offsetSource ?? (chain.offsetSigma.trim() === "0" ? "DOC" : chain.offsetSigma.trim() ? "MEDIDO" : "");
@@ -2982,10 +3466,16 @@ export function PecasTecnicasWorkspace({
       let offsetsList: Array<number | null> | null = null, sigmasList: Array<number | null> | null = null;
       if (perPoint) {
         offsetsList = chain.points.map((name, i) => anchoredAt(i) ? null : num(chain.offsets?.[name] ?? ""));
-        const bad = chain.points.filter((name, i) => !anchoredAt(i) && !(Number.isFinite(offsetsList![i] as number) && (offsetsList![i] as number) > 0));
-        if (bad.length) throw new Error("Informe o afastamento medido (maior que zero) em: " + bad.join(", ") + ".");
-        sigmasList = chain.points.map((name, i) => anchoredAt(i) ? null : source === "DOC" ? 0 : num(chain.offsetSigmas?.[name] ?? ""));
-        const noSigma = chain.points.filter((name, i) => !anchoredAt(i) && !(Number.isFinite(sigmasList![i] as number) && (sigmasList![i] as number) > 0));
+        // 0 = o próprio ponto P é o vértice da divisa (decisão do Plinio, 09/12/2026).
+        const bad = chain.points.filter((name, i) => !anchoredAt(i) && !(Number.isFinite(offsetsList![i] as number) && (offsetsList![i] as number) >= 0));
+        if (bad.length) throw new Error("Informe o afastamento medido (0 = o próprio ponto é o vértice) em: " + bad.join(", ") + ".");
+        if (!offsetsList.some((d) => (d ?? 0) > 0)) throw new Error("Todos os afastamentos são zero: não há paralela a calcular.");
+        if (!chain.insertedNames.length && new Set(offsetsList.filter((d) => (d ?? 0) > 0).map((d) => (d as number).toFixed(3))).size > 1)
+          throw new Error("Com distâncias diferentes em cada ponto a linha não é paralela (MTGIR 3.3.1: PA1 tem afastamento único). "
+            + "Escolha o método PT5 Irradiação (distância + direção observada) ou PT6 Interseção linear (distâncias a dois P) nesta cadeia.");
+        const ownPoint = (i: number) => !anchoredAt(i) && offsetsList![i] === 0;
+        sigmasList = chain.points.map((name, i) => anchoredAt(i) || ownPoint(i) ? null : source === "DOC" ? 0 : num(chain.offsetSigmas?.[name] ?? ""));
+        const noSigma = chain.points.filter((name, i) => !anchoredAt(i) && !ownPoint(i) && !(Number.isFinite(sigmasList![i] as number) && (sigmasList![i] as number) > 0));
         if (source === "MEDIDO" && noSigma.length) throw new Error("Informe o σ da medição (maior que zero) em: " + noSigma.join(", ") + ".");
       } else {
         if (!fromMark && (offset == null || !Number.isFinite(offset) || offset <= 0)) throw new Error("Informe o afastamento da paralela em metros.");
@@ -3025,11 +3515,256 @@ export function PecasTecnicasWorkspace({
       if (!response.ok) throw new Error(typeof payload?.detail === "string"
         ? payload.detail : "Não foi possível calcular a paralela.");
       updatePaChain(chain.id, { result: payload as PaChainResult }, true);
+      if (!chain.insertedNames.length) void checkChainOverlap(chain, payload as PaChainResult);
+      return payload as PaChainResult;
     } catch (error) {
       updatePaChain(chain.id, { error: error instanceof Error ? error.message : "Falha no cálculo da paralela." }, true);
+      return null;
     } finally {
       setPaChainBusy("");
     }
+  };
+  // Depois de inserir os V, recalcula a paralela e troca só as coordenadas no perímetro:
+  // nomes, códigos SIGEF, atributos do lado e fatores ficam como estão.
+  const paInsertedDiffers = (chain: PaChain) => {
+    const r = chain.result; if (!r || !chain.insertedNames.length) return false;
+    return r.vertices.some((v, i) => { const b = topconBoundary.find((p) => p.name === chain.insertedNames[i]);
+      return !b || Math.abs(Number(b.latitude) - Number(v.latitude)) > 1e-9 || Math.abs(Number(b.longitude) - Number(v.longitude)) > 1e-9; });
+  };
+  const updateInsertedPaChain = (chain: PaChain, result: PaChainResult, extra: Partial<PaChain> = {}): string => {
+    if (result.vertices.length !== chain.insertedNames.length)
+      return "O novo cálculo tem outro número de vértices: use \"Desfazer inserção\" e insira de novo.";
+    for (let i = 0; i < result.vertices.length; i++) {
+      const v = result.vertices[i], name = chain.insertedNames[i];
+      const b = topconBoundary.find((p) => p.name === name);
+      if (!b) return name + " não está mais no perímetro: use \"Desfazer inserção\" e insira de novo.";
+      const wasOwn = name === v.support_point;
+      if (Boolean(v.is_support_point) !== wasOwn)
+        return "O afastamento de " + v.support_point + " passou de 0 para outro valor (ou o contrário): use \"Desfazer inserção\" e insira de novo.";
+      const prevSupport = ((b.derived_calculation as { vertex?: { support_point?: string } } | null)?.vertex?.support_point);
+      if (!wasOwn && prevSupport && prevSupport !== v.support_point)
+        return "A ordem dos pontos da paralela mudou: use \"Desfazer inserção\" e insira de novo.";
+    }
+    const generatedAt = new Date().toISOString();
+    const byName: Record<string, PaChainVertex> = Object.fromEntries(result.vertices.map((v, i) => [chain.insertedNames[i], v]));
+    const adjustments = extra.offsetAdjustments ?? chain.offsetAdjustments;
+    setTopconBoundary((old) => old.map((b) => {
+      const v = byName[b.name];
+      if (!v || v.is_support_point) return b;
+      return { ...b,
+        northing_m: v.northing_m, easting_m: v.easting_m, latitude: v.latitude, longitude: v.longitude,
+        ellipsoidal_height_m: v.height_m,
+        derived_physical_altitude_m: null, derived_physical_model: null, derived_physical_official: false,
+        sigma_suggestion_e_m: v.sigma_e_m, sigma_suggestion_n_m: v.sigma_n_m, sigma_suggestion_h_m: v.sigma_h_m,
+        sigma_n_m: v.sigma_n_m, sigma_e_m: v.sigma_e_m, sigma_hz_m: v.sigma_horizontal_m, sigma_u_m: v.sigma_h_m,
+        sigma_lon_m: v.sigma_e_m, sigma_lat_m: v.sigma_n_m, sigma_h_m: v.sigma_h_m,
+        derived_calculation: { ...result, vertices: undefined, vertex: v, chain_points: chain.points, generated_at: generatedAt,
+          ...(adjustments?.length ? { offset_adjustments: adjustments } : {}) },
+      } as TopconBoundaryPoint;
+    }));
+    resetInvalidations();
+    if (verticalCalculated) autoVertical.current = true;
+    updatePaChain(chain.id, { ...extra, result, error: "" }, true);
+    return "";
+  };
+  // "Afastar este V da divisa" (tela de sobreposições): muda só o afastamento do ponto de apoio
+  // desse V. Na paralela por ponto, Vₖ depende só de dₖ: os outros V não se movem.
+  const paVertexInfo = (code: string) => {
+    const b = topconBoundary.find((p) => p.sigef_vertex_code === code || p.name === code);
+    const calc = b?.derived_calculation as { operation?: string; offsets_m?: number[] | null; offset_m?: number;
+      chain_points?: string[]; vertex?: { support_point?: string; is_support_point?: boolean } } | null | undefined;
+    if (!b || calc?.operation !== "OFFSET_POLYLINE" || calc.vertex?.is_support_point) return null;
+    const chain = paChains.find((c) => c.insertedNames.includes(b.name));
+    const support = calc.vertex?.support_point;
+    const P = topconPreview?.points.find((q) => q.name === support);
+    if (!chain || !support || !P || !Number.isFinite(P.latitude as number) || !Number.isFinite(P.longitude as number)) return null;
+    const k = (calc.chain_points ?? []).indexOf(support);
+    const d = Array.isArray(calc.offsets_m) && k >= 0 ? Number(calc.offsets_m[k]) : Number(calc.offset_m);
+    if (!Number.isFinite(d) || d <= 0 || chain.offsetFrom) return null;
+    // Todos os vértices da paralela (para o afastamento único): código no anel, apoio e afastamento atual.
+    const members = chain.insertedNames.map((name) => {
+      const mb = topconBoundary.find((p) => p.name === name);
+      const mc = mb?.derived_calculation as { offsets_m?: number[] | null; offset_m?: number; chain_points?: string[];
+        vertex?: { support_point?: string; is_support_point?: boolean } } | null | undefined;
+      const sp = mc?.vertex?.support_point, Q = topconPreview?.points.find((q) => q.name === sp);
+      if (!mb || !sp || !Q || !Number.isFinite(Q.latitude as number) || !Number.isFinite(Q.longitude as number)) return null;
+      const kk = (mc?.chain_points ?? []).indexOf(sp);
+      const dk = mc?.vertex?.is_support_point ? 0 : Array.isArray(mc?.offsets_m) && kk >= 0 ? Number(mc!.offsets_m![kk]) : Number(mc?.offset_m);
+      return { code: String(mb.sigef_vertex_code || mb.name), d: Number.isFinite(dk) ? dk : 0,
+        supportLL: [Q.longitude as number, Q.latitude as number] as [number, number] };
+    });
+    if (members.some((m) => !m)) return null;
+    return { support, d, supportLL: [P.longitude as number, P.latitude as number] as [number, number],
+      vertexLL: [Number(b.longitude), Number(b.latitude)] as [number, number],
+      chainId: chain.id, members: members as Array<{ code: string; d: number; supportLL: [number, number] }> };
+  };
+  // Vizinha certificada (decisão do Plinio, 10/12/2026): o vértice desta parcela passa a ser o do
+  // vizinho na própria peça (coordenada e código SIGEF dele), sem remedição; o original fica no histórico.
+  const adoptCertifiedInPiece = (r: OverlapCorrection, adopted: Record<string, string>): string => {
+    const rows = r.vertices.filter((v) => v.rule === "ADOTAR_VIZINHO");
+    const missing = rows.filter((v) => !topconBoundary.some((b) => (b.sigef_vertex_code || b.name) === v.vertex || b.name === v.vertex));
+    if (!rows.length) return "Nenhum vértice a adotar nesta correção.";
+    if (missing.length) return "Vértice não encontrado na peça: " + missing.map((v) => v.vertex).join(", ") + ".";
+    const used = new Set(topconBoundary.map((b) => b.sigef_vertex_code));
+    for (const v of rows) {
+      const code = (adopted[v.vertex] ?? "").trim().toUpperCase();
+      if (!code) return "Informe o código do vértice vizinho para " + v.vertex + ".";
+      if (used.has(code) && code !== v.vertex) return code + " já é usado por outro vértice desta peça.";
+    }
+    const projZone = topconPreview?.project.utm_zone;
+    const at = new Date().toISOString();
+    setTopconBoundary((old) => old.map((b) => {
+      const v = rows.find((x) => (b.sigef_vertex_code || b.name) === x.vertex || b.name === x.vertex);
+      if (!v) return b;
+      const sameZone = projZone === r.utm_zone;
+      return { ...b,
+        latitude: v.proposed.latitude, longitude: v.proposed.longitude,
+        easting_m: sameZone ? v.proposed.easting_m : b.easting_m, northing_m: sameZone ? v.proposed.northing_m : b.northing_m,
+        sigef_vertex_code: (adopted[v.vertex] ?? "").trim().toUpperCase(),
+        adopted_from_certified: { neighbor_code: (adopted[v.vertex] ?? "").trim().toUpperCase(), original_code: b.sigef_vertex_code,
+          original: { latitude: b.latitude, longitude: b.longitude, easting_m: b.easting_m, northing_m: b.northing_m },
+          displacement_m: v.displacement_m, tolerance_m: v.tolerance_m, at },
+      } as TopconBoundaryPoint;
+    }));
+    // O plano deixa de mover esses vértices (a peça já tem a posição do vizinho).
+    setAdjPlan((old) => { const moves = { ...old.moves }; for (const v of rows) delete moves[v.vertex];
+      const adopted_codes = { ...old.adopted_codes }; for (const v of rows) delete adopted_codes[v.vertex];
+      return { ...old, moves, adopted_codes }; });
+    resetInvalidations();
+    return rows.length + " vértice(s) adotado(s) na peça: " + rows.map((v) => v.vertex + " → " + (adopted[v.vertex] ?? "").trim().toUpperCase()
+      + " (" + v.displacement_m.toLocaleString("pt-BR", { maximumFractionDigits: 3 }) + " m)").join(", ")
+      + ". Rode a análise de sobreposições de novo.";
+  };
+  // "Seguir a divisa certificada": aplica na peça o resultado do servidor. Vértices nossos viram os do
+  // vizinho (código, coordenadas, σ, método e h do SIGEF), vértices do vizinho entram na divisa e os nossos
+  // que ficam sobre ela saem. O plano de ajustes perde o que foi resolvido; o histórico fica em adopted_from_certified.
+  const followCertifiedInPiece = (original: Array<Record<string, unknown>>, r: FollowCertifiedResult): string => {
+    const idOf = (v: Record<string, unknown>) => String(v.sigef_vertex_code ?? v.name ?? "");
+    const findB = (id: string) => topconBoundary.find((b) => (b.sigef_vertex_code || b.name) === id);
+    const ids = original.map(idOf);
+    const missing = ids.filter((id) => !findB(id));
+    if (missing.length) return "Não foi possível aplicar: vértice fora da peça (" + missing.slice(0, 3).join(", ") + ").";
+    const adoptMap = Object.fromEntries(r.adopt.map((a) => [a.vertex, a]));
+    const insertMap = Object.fromEntries(r.insert.map((i) => [i.after, i.vertices]));
+    const removeSet = new Set(r.remove);
+    const at = new Date().toISOString();
+    const used = new Set(topconBoundary.filter((b) => !ids.includes(b.sigef_vertex_code || b.name)).map((b) => b.sigef_vertex_code));
+    const clash = [...r.adopt.map((a) => a.neighbor.code), ...r.insert.flatMap((i) => i.vertices.map((v) => v.code))].filter((c) => used.has(c));
+    if (clash.length) return "Não foi possível aplicar: " + clash[0] + " já é usado por outro vértice da peça.";
+    const certFields = (c: CertifiedVertex, base: TopconBoundaryPoint) => {
+      const utm = lonLatToSirgasUtm(c.longitude, c.latitude);
+      const sameZone = topconPreview?.project.utm_zone == null || topconPreview.project.utm_zone === utm.zone;
+      const sl = c.sigma_lon_m, sa = c.sigma_lat_m;
+      return { sigef_vertex_code: c.code, longitude: c.longitude, latitude: c.latitude,
+        easting_m: sameZone ? utm.easting_m : base.easting_m, northing_m: sameZone ? utm.northing_m : base.northing_m,
+        ellipsoidal_height_m: c.ellipsoidal_height_m ?? base.ellipsoidal_height_m,
+        sigma_lon_m: sl, sigma_lat_m: sa, sigma_h_m: c.sigma_h_m, sigma_e_m: sl, sigma_n_m: sa, sigma_u_m: c.sigma_h_m,
+        sigma_hz_m: sl != null && sa != null ? Math.hypot(sl, sa) : null, sigma_reference_confirmed: sl != null && sa != null,
+        sigef_method: c.sigef_method ?? base.sigef_method, height_reference_confirmed: c.ellipsoidal_height_m != null || base.height_reference_confirmed,
+        derived_physical_altitude_m: null, derived_physical_model: null, derived_physical_official: false };
+    };
+    const out: TopconBoundaryPoint[] = [];
+    const keptInserts: Array<{ after: string; p: [number, number] }> = [];
+    let lastAdopted: TopconBoundaryPoint | null = null;
+    const noteRemoved = (code: string, lon: unknown, lat: unknown) => {
+      if (!lastAdopted) return;
+      const info = (lastAdopted as unknown as { adopted_from_certified: { replaced?: unknown[] } }).adopted_from_certified;
+      info.replaced = [...(info.replaced ?? []), { code, longitude: lon, latitude: lat }];
+    };
+    const pushNew = (c: CertifiedVertex, template: TopconBoundaryPoint) => {
+      const p = { ...template, ...certFields(c, template), name: c.code, derived_calculation: null,
+        adopted_from_certified: { neighbor_code: c.code, original_code: null, inserted: true, at } } as unknown as TopconBoundaryPoint;
+      out.push(p); lastAdopted = p;
+    };
+    for (const id of ids) {
+      const b = findB(id)!;
+      if (removeSet.has(id)) noteRemoved(id, b.longitude, b.latitude);
+      else if (adoptMap[id]) {
+        const a = adoptMap[id];
+        // Já era do vizinho (ex.: colou de novo a lista para trazer os σ): mantém o histórico.
+        const prev = (b as unknown as { adopted_from_certified?: { neighbor_code?: string } }).adopted_from_certified;
+        const p = { ...b, ...certFields(a.neighbor, b), derived_calculation: null,
+          adopted_from_certified: prev && prev.neighbor_code === a.neighbor.code ? { ...prev, refreshed_at: at }
+            : { neighbor_code: a.neighbor.code, original_code: b.sigef_vertex_code,
+              original: { latitude: b.latitude, longitude: b.longitude, easting_m: b.easting_m, northing_m: b.northing_m },
+              displacement_m: a.distance_m, at } } as unknown as TopconBoundaryPoint;
+        out.push(p); lastAdopted = p;
+      } else out.push(b);
+      const template = out[out.length - 1] ?? b;
+      for (const c of insertMap[id] ?? []) pushNew(c, template);
+      (adjPlan.inserts[id] ?? []).forEach((pt, k) => {
+        const nid = "NOVO:" + id + ":" + k;
+        const pos = adjPlan.moves[nid] ?? pt;
+        const tpl = out[out.length - 1] ?? b;
+        if (removeSet.has(nid)) noteRemoved(nid, pos[0], pos[1]);
+        else if (adoptMap[nid]) pushNew(adoptMap[nid].neighbor, tpl);
+        else keptInserts.push({ after: (out[out.length - 1]?.sigef_vertex_code || out[out.length - 1]?.name) ?? id, p: pos });
+        for (const c of insertMap[nid] ?? []) pushNew(c, out[out.length - 1] ?? tpl);
+      });
+    }
+    if (out.length < 3) return "Não foi possível aplicar: a parcela ficaria com menos de três vértices.";
+    // Mantém o início e o sentido que a peça já tinha (a lista da ODS começa no vértice mais ao norte).
+    const oldIdx = topconBoundary.map((b, i) => ids.includes(b.sigef_vertex_code || b.name) ? i : -1).filter((i) => i >= 0);
+    const oldIds = oldIdx.map((i) => topconBoundary[i].sigef_vertex_code || topconBoundary[i].name);
+    let seq = out;
+    if (oldIds.length >= 2) {
+      const p1 = ids.indexOf(oldIds[0]), p2 = ids.indexOf(oldIds[1]);
+      if ((p2 - p1 + ids.length) % ids.length === ids.length - 1) seq = [...seq].reverse();
+    }
+    const first = topconBoundary[oldIdx[0]];
+    const start = seq.findIndex((p) => p.name === first?.name);
+    if (start > 0) seq = [...seq.slice(start), ...seq.slice(0, start)];
+    setTopconBoundary((old) => {
+      const keep = old.filter((b) => !ids.includes(b.sigef_vertex_code || b.name));
+      const at0 = Math.min(oldIdx[0] ?? keep.length, keep.length);
+      return [...keep.slice(0, at0), ...seq, ...keep.slice(at0)];
+    });
+    setAdjPlan((old) => {
+      const gone = new Set([...r.adopt.map((a) => a.vertex), ...r.remove]);
+      const moves = Object.fromEntries(Object.entries(old.moves).filter(([c]) => !gone.has(c) && !(c.startsWith("NOVO:") && ids.some((id) => c.startsWith("NOVO:" + id + ":")))));
+      const inserts: Record<string, Array<[number, number]>> = Object.fromEntries(Object.entries(old.inserts).filter(([c]) => !ids.includes(c)));
+      for (const k of keptInserts) inserts[k.after] = [...(inserts[k.after] ?? []), k.p];
+      const adopted_codes = Object.fromEntries(Object.entries(old.adopted_codes).filter(([c]) => !gone.has(c)));
+      return { moves, inserts, removed: old.removed.filter((c) => !gone.has(c)), adopted_codes };
+    });
+    resetInvalidations();
+    followRefresh.current = true;
+    const nIns = r.insert.reduce((a, i) => a + i.vertices.length, 0);
+    return `Aplicado na peça: ${r.adopt.length} vértice(s) adotado(s)` + (nIns ? `, ${nIns} vértice(s) do vizinho incluído(s)` : "")
+      + (r.remove.length ? `, ${r.remove.length} retirado(s)` : "")
+      + ". A parcela foi remontada e a análise de sobreposições está sendo refeita sozinha; não precisa clicar em “Corrigir sobreposição”.";
+  };
+  const pullBackPaVertex = async (code: string, newOffset: number): Promise<string> => {
+    const info = paVertexInfo(code);
+    const b = topconBoundary.find((p) => p.sigef_vertex_code === code || p.name === code);
+    const chain = b && paChains.find((c) => c.insertedNames.includes(b.name));
+    if (!info || !chain) return "Este V não veio de uma paralela PA1 inserida nesta peça.";
+    const fmt = (x: number) => x.toFixed(3);
+    // PA1 = um afastamento único entre as linhas (MTGIR 3.3.1). Mudar só o apoio deste V deixaria a
+    // linha com distâncias diferentes, o que não é paralela: a cadeia inteira passa a usar o novo valor
+    // (pontos com afastamento 0 continuam sendo o próprio P).
+    const before: Record<string, string> = chain.offsetPerPoint ? { ...(chain.offsets ?? {}) }
+      : Object.fromEntries(chain.points.map((n) => [n, chain.offset]));
+    const isZero = (x: string | undefined) => Number(String(x ?? "").replace(",", ".")) === 0 && String(x ?? "").trim() !== "";
+    const offsets: Record<string, string> = Object.fromEntries(chain.points.map((n) => [n, isZero(before[n]) ? "0" : fmt(newOffset)]));
+    const sigmas: Record<string, string> = chain.offsetPerPoint ? { ...(chain.offsetSigmas ?? {}) }
+      : Object.fromEntries(chain.points.map((n) => [n, chain.offsetSigma]));
+    const at = new Date().toISOString();
+    const changed = chain.points.filter((n) => !isZero(before[n]) && Number(String(before[n]).replace(",", ".")) !== Number(fmt(newOffset)));
+    const vOf = (n: string) => topconBoundary.find((p) => (p.derived_calculation as { vertex?: { support_point?: string } } | null)?.vertex?.support_point === n
+      && chain.insertedNames.includes(p.name));
+    const adjustments = [...(chain.offsetAdjustments ?? []), ...changed.map((n) => { const vb = vOf(n);
+      return { point: n, from: Number(String(before[n]).replace(",", ".")), to: Number(fmt(newOffset)), at,
+        reason: "Paralela inteira com afastamento único (V " + code + " fora da divisa vizinha)",
+        vertex: vb ? (vb.sigef_vertex_code || vb.name) : n,
+        v_from: vb ? { longitude: Number(vb.longitude), latitude: Number(vb.latitude) } : undefined }; })];
+    const patched: PaChain = { ...chain, offsetPerPoint: true, offsets, offsetSigmas: sigmas, offsetAdjustments: adjustments };
+    const result = await calculatePaChain(patched);
+    if (!result) return "Não foi possível recalcular a paralela: veja o erro em Construção de vértices.";
+    const err = updateInsertedPaChain(patched, result, { offsetPerPoint: true, offsets, offsetSigmas: sigmas, offsetAdjustments: adjustments });
+    return err || ("Paralela recalculada com afastamento único de " + newOffset.toLocaleString("pt-BR", { maximumFractionDigits: 3 })
+      + " m em todos os pontos (antes " + info.d.toLocaleString("pt-BR", { maximumFractionDigits: 3 })
+      + " m em " + info.support + "). Todos os V da paralela andaram; rode a análise de sobreposições de novo.");
   };
   const insertPaChain = (chain: PaChain) => {
     const result = chain.result;
@@ -3048,6 +3783,11 @@ export function PecasTecnicasWorkspace({
     const anchorStart = Boolean(result.anchor_start), anchorEnd = Boolean(result.anchor_end);
     const innerIdx = idx.slice(anchorStart ? 1 : 0, anchorEnd ? idx.length - 1 : idx.length);
     const anchorAt = boundary.findIndex((p) => p.name === pa2InsertAfter);
+    const ownPoints = result.vertices.filter((v) => v.is_support_point).map((v) => v.support_point);
+    if (ownPoints.length && !replace) {
+      updatePaChain(chain.id, { error: "Os pontos " + ownPoints.join(", ") + " entram como vértices (afastamento 0): a cadeia precisa estar em sequência no perímetro e com a opção de substituir os pontos marcada." }, true);
+      return;
+    }
     if (!replace && anchorAt < 0) {
       updatePaChain(chain.id, { error: chain.replace
         ? "Os pontos da cadeia não estão em sequência no perímetro. Escolha abaixo após qual vértice inserir os V."
@@ -3057,10 +3797,14 @@ export function PecasTecnicasWorkspace({
     const prefix = (rtProfile?.incra_code ?? "").trim().toUpperCase().replace(/[^A-Z0-9]/g, "");
     const used = new Set([...topconPreview.points.map((p) => p.name), ...boundary.map((p) => p.name),
       ...boundary.map((p) => p.sigef_vertex_code)]);
-    let counter = 1;
+    // PT5/PT6 geram vértice tipo P (MTGIR Tabela 7); PA1/PA2, tipo V.
+    const vType = result.vertex_type === "P" ? "P" : "V";
+    const vMethod = result.method === "PT5" || result.method === "PT6" ? result.method : constructionMethod;
+    const codeRe = new RegExp("^" + (prefix || "") + (prefix ? "-" : "") + vType + "-?(\\d+)$");
+    let counter = 1 + Math.max(0, ...[...used].map((u) => Number(codeRe.exec(String(u ?? ""))?.[1] ?? 0)).filter(Number.isFinite));
     const nextName = () => {
       for (;;) {
-        const candidate = prefix ? `${prefix}-V-${String(counter).padStart(4, "0")}` : `V${String(counter).padStart(3, "0")}`;
+        const candidate = prefix ? `${prefix}-${vType}-${String(counter).padStart(4, "0")}` : `${vType}${String(counter).padStart(3, "0")}`;
         counter++;
         if (!used.has(candidate)) { used.add(candidate); return candidate; }
       }
@@ -3069,6 +3813,8 @@ export function PecasTecnicasWorkspace({
     const template = (support: string) => boundary.find((p) => p.name === support) ?? boundary[Math.max(anchorAt, 0)];
     const vertices: TopconBoundaryPoint[] = result.vertices.map((v) => {
       const base = template(v.support_point);
+      // Afastamento 0: o próprio P rastreado continua no perímetro, com seus dados de campo.
+      if (v.is_support_point && base?.name === v.support_point) return base;
       const name = nextName();
       return {
         ...base, name, derived_physical_official: false,
@@ -3081,8 +3827,11 @@ export function PecasTecnicasWorkspace({
         derived_calculation: { ...result, vertices: undefined, vertex: v, chain_points: chain.points, generated_at: generatedAt },
         sigma_n_m: v.sigma_n_m, sigma_e_m: v.sigma_e_m, sigma_hz_m: v.sigma_horizontal_m, sigma_u_m: v.sigma_h_m,
         sigma_lon_m: v.sigma_e_m, sigma_lat_m: v.sigma_n_m, sigma_h_m: v.sigma_h_m,
-        sigma_reference_confirmed: false, height_reference_confirmed: false,
-        sigef_vertex_code: prefix ? name : "", sigef_method: constructionMethod,
+        sigma_reference_confirmed: false,
+        // h do V = média de h já confirmados em SIRGAS2000 dos apoios: herda a confirmação.
+        height_reference_confirmed: (v.reference_points ?? []).length > 0 && (v.reference_points ?? []).every((r) =>
+          Boolean(verticalConfirmed[r] || boundary.find((p) => p.name === r)?.height_reference_confirmed)),
+        sigef_vertex_code: prefix ? name : "", sigef_method: vMethod,
         boundary_type: base?.boundary_type ?? "", confrontant: base?.confrontant ?? "",
         confrontant_cns: base?.confrontant_cns ?? "", confrontant_registration: base?.confrontant_registration ?? "",
         point_role: "BOUNDARY",
@@ -3101,15 +3850,20 @@ export function PecasTecnicasWorkspace({
     } else {
       next = [...boundary.slice(0, anchorAt + 1), ...vertices, ...boundary.slice(anchorAt + 1)];
     }
+    // Os P de afastamento 0 entram em insertedNames (alinhados à sequência dos vértices) e em removed
+    // (para o desfazer devolver a ordem original); não contam como substituídos.
     const removedPoints = replace ? boundary.filter((_, i) => innerIdx.includes(i)) : [];
+    const newVertices = vertices.filter((v) => !ownPoints.includes(v.name));
     setTopconBoundary(next);
     resetInvalidations();
+    if (verticalCalculated) autoVertical.current = true;
     updatePaChain(chain.id, { insertedNames: vertices.map((v) => v.name), removed: removedPoints, error: "" }, true);
     setPa2Error("");
-    setSavedPieceNotice(vertices.length + " vértice(s) V inseridos " + (replace
+    setSavedPieceNotice(newVertices.length + " vértice(s) V inseridos " + (replace
       ? "no lugar dos pontos " + removedPoints.map((p) => p.name).join(", ")
         + (anchorStart || anchorEnd ? "; " + [result.anchor_start, result.anchor_end].filter(Boolean).join(" e ") + " seguem como cantos fixos" : "")
       : "após " + pa2InsertAfter)
+      + (ownPoints.length ? "; " + ownPoints.join(", ") + " seguem como vértices (afastamento 0)" : "")
       + ". Confira identificação, h e sigmas na tabela antes de exportar.");
   };
   const addProvisionalPa2 = () => {
@@ -3229,7 +3983,10 @@ export function PecasTecnicasWorkspace({
   const replacedByVRecord: Record<string, string[]> = {};
   for (const chain of paChains) {
     if (!chain.insertedNames.length) continue;
-    for (const removed of chain.removed ?? []) replacedByVRecord[removed.name] = chain.insertedNames;
+    for (const removed of chain.removed ?? []) {
+      if (chain.insertedNames.includes(removed.name)) continue; // P de afastamento 0: continua como vértice
+      replacedByVRecord[removed.name] = chain.insertedNames;
+    }
   }
   const replacedByV = { has: (name: string) => name in replacedByVRecord, size: Object.keys(replacedByVRecord).length,
     keys: () => Object.keys(replacedByVRecord) };
@@ -3258,9 +4015,10 @@ export function PecasTecnicasWorkspace({
     setSigefValidatedSignature(""); setSigefParcelReview(null);
     const next = topconBoundary.map(p => {
       if (p.sigef_vertex_code.trim()) return p;
-      const code = p.name.trim().toUpperCase();
-      // Só nomes no padrão SIGEF (credenciamento-tipo-número, ex.: EQGV-M-0299); V001 não vira código.
-      if (!/^[A-Z0-9]{3,6}-[MPV]-\d{4,5}$/.test(code)) { offPattern++; return p; }
+      const code = p.name.trim().toUpperCase().replace(/[\s_]+/g, "-");
+      // Só nomes no padrão SIGEF (credenciamento-tipo-número, ex.: EQGV-M-0299, CPBR-P-055); V001 não vira código.
+      // O número pode ter qualquer quantidade de dígitos (NTGIR 3.3; mesma regra do servidor).
+      if (!/^[A-Z0-9]{3,4}-[MPV]-\d{1,6}$/.test(code)) { offPattern++; return p; }
       if (used.has(code)) { skipped++; return p; }
       used.add(code); copied++;
       return { ...p, sigef_vertex_code: code };
@@ -3479,6 +4237,52 @@ export function PecasTecnicasWorkspace({
     }catch(e){setActionError(e instanceof Error?e.message:"Falha no relatório de cálculo PA1.");}
     finally{setActionBusy(false);}
   };
+  // Memória de cálculo PT5/PT6 (irradiação / interseção linear), mesmo layout da PA1.
+  const hasPtVertices=topconBoundary.some(p=>["RADIATION","LINEAR_INTERSECTION"].includes(String((p.derived_calculation as {operation?:string}|null|undefined)?.operation??"")));
+  const downloadPtReport=async()=>{
+    setActionBusy(true);setActionError("");
+    try{
+      const id=await onSavePiece(editableMemorial.trim(),draftForSave());
+      const res=await trackedFetch(getApiUrl()+"/technical-pieces/"+id+"/pt/report.pdf",{credentials:"include",cache:"no-store"},"Gerando a memória de cálculo PT5/PT6");
+      if(!res.ok){const body=await res.json().catch(()=>null);throw new Error(typeof body?.detail==="string"?body.detail:"Memória de cálculo PT5/PT6 indisponível.");}
+      const blob=await res.blob();
+      downloadBlob(blob,`MEMORIA-CALCULO-PT5-PT6-${fileSlug(data.title)}.pdf`);
+      setSavedPieceNotice("Memória de cálculo PT5/PT6 gerada.");
+    }catch(e){setActionError(e instanceof Error?e.message:"Falha na memória de cálculo PT5/PT6.");}
+    finally{setActionBusy(false);}
+  };
+  // Relatório de campo (pedido do Plinio, 10/12/2026): todos os vértices alterados na sobreposição.
+  const hasFieldChanges=!planIsEmpty(adjPlan)||topconBoundary.some(b=>{
+    const calc=b.derived_calculation as {offset_adjustments?:unknown[]}|null|undefined;
+    return !!(b as {adopted_from_certified?:unknown}).adopted_from_certified||(Array.isArray(calc?.offset_adjustments)&&calc!.offset_adjustments.length>0);
+  });
+  const [fieldReportMsg,setFieldReportMsg]=useState<{ok:boolean;text:string}|null>(null);
+  const downloadFieldReport=async(format:"pdf"|"csv")=>{
+    setActionBusy(true);setActionError("");setFieldReportMsg(null);
+    try{
+      const parcels=parcelsForOds();
+      const id=await onSavePiece(editableMemorial.trim(),draftForSave());
+      const support_points=Object.fromEntries((topconPreview?.points??[])
+        .filter(q=>Number.isFinite(q.latitude as number)&&Number.isFinite(q.longitude as number))
+        .map(q=>[q.name,{latitude:q.latitude,longitude:q.longitude}]));
+      const res=await trackedFetch(getApiUrl()+"/technical-pieces/"+id+"/field-report",{method:"POST",credentials:"include",cache:"no-store",
+        headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({parcels,plan:planIsEmpty(adjPlan)?null:adjPlan,support_points,format,
+          plan_ready:planIsEmpty(adjPlan)?null:(planCheckCurrent()?planCheck!.ready:null)})},"Gerando o relatório de campo");
+      if(!res.ok){const body=await res.json().catch(()=>null);throw new Error(typeof body?.detail==="string"?body.detail:"Relatório de campo indisponível.");}
+      const n=res.headers.get("X-Field-Changes");
+      downloadBlob(await res.blob(),format==="csv"?`PONTOS-CAMPO-${fileSlug(data.title)}.csv`:`RELATORIO-CAMPO-${fileSlug(data.title)}.pdf`);
+      setFieldReportMsg({ok:true,text:(format==="csv"?"Pontos para o coletor baixados":"Relatório de campo baixado")+(n?` (${n} vértice(s) alterado(s)).`:".")});
+    }catch(e){setFieldReportMsg({ok:false,text:e instanceof Error?e.message:"Falha no relatório de campo."});}
+    finally{setActionBusy(false);}
+  };
+  const fieldReportButtons=()=>hasFieldChanges&&<div style={{display:"flex",flexWrap:"wrap",gap:8,alignItems:"center"}}>
+    <button type="button" disabled={actionBusy} onClick={()=>void downloadFieldReport("pdf")}>
+      <FileText size={17}/> Relatório de campo: vértices alterados (PDF)</button>
+    <button type="button" disabled={actionBusy} onClick={()=>void downloadFieldReport("csv")}>
+      <Download size={17}/> Pontos para o coletor (CSV)</button>
+    {fieldReportMsg&&<small role={fieldReportMsg.ok?"status":"alert"} style={{color:fieldReportMsg.ok?"#1d6b4f":"#8d4437",fontWeight:600}}>{fieldReportMsg.text}</small>}
+  </div>;
   const adoptPb1WorkingParcel=async(finish=false,processed:typeof pb1Partial=pb1Partial)=>{
     setTopconError("");setWorkflowNotice("");
     try{
@@ -3775,8 +4579,16 @@ export function PecasTecnicasWorkspace({
   const urlRef = useRef<string | null>(null);
   // Ao reabrir a peça, recarrega a planta + memorial já emitida. Ela só vale se os dados
   // atuais gerarem a mesma chave salva; se algo mudou, a etapa pede nova geração.
+  // Só ao abrir/recarregar a peça. Quando o id do documento muda porque a planta acabou de
+  // ser gerada aqui, não restaura a chave antiga salva (isso escondia a planta recém-gerada:
+  // "Documento ainda não gerado ou configurações alteradas").
+  const restoreRevisionRef = useRef<unknown>(null);
+  const pdfGeneratingRef = useRef(false);
   useEffect(() => {
     const key = loadedTopconDraft?.plant_pdf?.key;
+    const sameRevision = restoreRevisionRef.current === loadedTopconRevision;
+    restoreRevisionRef.current = loadedTopconRevision;
+    if (sameRevision && (pdfGeneratingRef.current || lastPdfKey.current !== "")) return;
     if (!loadedPieceId || !savedPdfDocumentId || !key) return;
     let active = true;
     fetch(`${getApiUrl()}/tools/documents/${savedPdfDocumentId}`, { credentials: "include", cache: "no-store" })
@@ -3865,12 +4677,24 @@ export function PecasTecnicasWorkspace({
         .map(number => topconBoundary.filter(point => point.parcel_number === number)
           .map(point => point.sigef_vertex_code || point.name))
       : [];
+  // Ressalva de documento preliminar: só impedimento real. Análise "desatualizada" não
+  // entra (a assinatura muda com detalhes que não são impedimento). A chave da planta usa
+  // este valor calculado, não o campo salvo, para a planta não se invalidar sozinha
+  // quando o campo é sincronizado depois de gerar/salvar/reabrir.
+  function croquiPendencyList(): string[] {
+    const out: string[] = [];
+    if (!overlapReview) out.push("análise de sobreposição ainda não feita");
+    else if (overlapReview.blocks_final_ods) out.push("sobreposição que impede a ODS");
+    if (topconBoundary.length >= 3 && !altitudeAllDone()) out.push("altitudes do IBGE faltando");
+    if (ps4Ready || pb1Ready) out.push("vértices por restituição de imagem (PS4/PB1)");
+    return out;
+  }
   const commonKey = stableKey({
     selected: selectedIds,
     polygons: chosen,
     title: data.title, plantHeading: data.plantHeading,
     memorialHeading: data.memorialHeading, owner: data.owner,
-    rg: data.rg, cpf: data.cpf, address: data.address, croqui: data.croqui, rtProfile,
+    rg: data.rg, cpf: data.cpf, address: data.address, croqui: croquiPendencyList().length > 0, rtProfile,
   });
   const pdfKey = stableKey({
     commonKey, format: data.format, orientation: data.orientation,
@@ -3893,10 +4717,10 @@ export function PecasTecnicasWorkspace({
     return "";
   }
   // ---- Dependência entre etapas (cada uma vale só com os dados atuais) ----
-  const altitudeNeeded = () => topconBoundary.filter((point) => topconPreview?.points.some((o) => o.name === point.name)
+  function altitudeNeeded() { return topconBoundary.filter((point) => topconPreview?.points.some((o) => o.name === point.name)
     || (Boolean(point.derived_calculation) && !["PS4", "PB1", "PS1"].includes(point.sigef_method)
-        && Number.isFinite(point.ellipsoidal_height_m as number)));
-  const altitudeAllDone = () => altitudeNeeded().every((p) => verticalCalculated?.some((r) => r.name === p.name));
+        && Number.isFinite(point.ellipsoidal_height_m as number))); }
+  function altitudeAllDone() { return altitudeNeeded().every((p) => verticalCalculated?.some((r) => r.name === p.name)); }
   function geometryCurrent(): boolean {
     if (!selectedIds.length) return false;
     if (pb1Ready || ps4Ready) return true;
@@ -3967,6 +4791,7 @@ export function PecasTecnicasWorkspace({
   const handleGeneratePlantAndMemorial = async () => {
     if (!chosen.length || pdfBusy) return;
     const requestedKey = pdfKey;
+    pdfGeneratingRef.current = true;
     setPdfBusy(true);
     setPdfError("");
     try {
@@ -3982,6 +4807,7 @@ export function PecasTecnicasWorkspace({
       setPdfError(error instanceof Error
         ? error.message : "Falha ao gerar planta e memorial.");
     } finally {
+      pdfGeneratingRef.current = false;
       setPdfBusy(false);
     }
   };
@@ -4038,6 +4864,16 @@ export function PecasTecnicasWorkspace({
     return () => window.clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [planAutoKey]);
+  // Ressalva de documento preliminar no rodapé da planta e no memorial: automática.
+  // Só sai quando há pendência real (sobreposição que impede a ODS ou análise
+  // desatualizada, altitudes faltando, geometria orbital/PB1). Sem pendência, nada.
+  const croquiPendencies = croquiPendencyList();
+  const croquiNeeded = croquiPendencies.length > 0;
+  useEffect(() => {
+    if (!open) return;
+    if (data.croqui !== croquiNeeded) onDataChange("croqui", croquiNeeded);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, croquiNeeded, data.croqui]);
   if (!open) return null;
 
   const field = (label: string, key: keyof PecasData, placeholder = "") => {
@@ -4192,14 +5028,15 @@ export function PecasTecnicasWorkspace({
                               <button type="button" className="pecas-secondary" style={{marginLeft:6,padding:"2px 8px"}} onClick={()=>markParcel(code,"SUBSTITUICAO")}>Marcar como substituída por esta peça</button></>}
                           </span>;})()}
                         {i.source&&<small style={{color:"#666"}}> · {i.source}{i.reference_date?` (${i.reference_date})`:""}</small>}
-                        {i.overlap_geometry&&<button type="button" className="pecas-secondary" style={{marginLeft:8,padding:"2px 8px"}}
+                        {(i.overlap_geometry||i.other_geometry)&&<button type="button" className="pecas-secondary" style={{marginLeft:8,padding:"2px 8px"}}
                           onClick={()=>setSketchItem(sketchItem===idx?-1:idx)}>{sketchItem===idx?"Fechar desenho":"Ver no desenho"}</button>}
                         {needsAdjustment(i)&&!planIsEmpty(adjPlan)&&planCheckCurrent()&&<small style={{display:"block",fontWeight:600,
                           color:planCheck!.pending.some(p=>itemKey(p)===itemKey(i))?"#8d4437":"#0f5a36"}}>
                           {planCheck!.pending.some(p=>itemKey(p)===itemKey(i))?"Com o plano de ajustes: ainda falta resolver.":"Com o plano de ajustes: resolvida."}</small>}
-                        {sketchItem===idx&&i.overlap_geometry&&<SketchBoundary><OverlapSketch item={i} plan={adjPlan}
+                        {sketchItem===idx&&(i.overlap_geometry||i.other_geometry)&&<SketchBoundary><OverlapSketch item={i} plan={adjPlan}
                           onPlan={moves=>setAdjPlan(old=>JSON.stringify(old.moves)===JSON.stringify(moves)?old:{...old,moves})}
-                          onAddToPlan={(r,original,adopted)=>setAdjPlan(old=>mergeCorrection(old,original,r,adopted))} parcels={(()=>{try{return parcelsForOds().map(pc=>pc.vertices.map(v=>({code:String(v.sigef_vertex_code||""),lon:Number(v.longitude),lat:Number(v.latitude)})));}catch{return [];}})()}
+                          onAddToPlan={(r,original,adopted)=>setAdjPlan(old=>mergeCorrection(old,original,r,adopted))}
+                          paVertex={paVertexInfo} onPullBackV={pullBackPaVertex} onAdoptInPiece={adoptCertifiedInPiece} onFollowCertified={followCertifiedInPiece} parcels={(()=>{try{return parcelsForOds().map(pc=>pc.vertices.map(v=>({code:String(v.sigef_vertex_code||""),lon:Number(v.longitude),lat:Number(v.latitude)})));}catch{return [];}})()}
                           odsVertices={(()=>{try{return parcelsForOds().map(pc=>pc.vertices.map(v=>({sigef_vertex_code:v.sigef_vertex_code,name:v.name,longitude:v.longitude,latitude:v.latitude,boundary_type:v.boundary_type,sigef_method:v.sigef_method,parcel_number:pc.number})));}catch{return [];}})()}
                           imagery={[
                             ...(/^CBERS4A_WPM_PCA_RGB321_2026(?:1016|0815|0715)_214_113$/.test(ps4SceneId)?[{id:"cbers",label:"CBERS-4A WPM "+ps4SceneId.split("_")[4],url:getApiUrl()+"/inpe-cbers/tiles/"+ps4SceneId+"/{z}/{x}/{y}.png",maxZoom:18}]:[]),
@@ -4212,6 +5049,7 @@ export function PecasTecnicasWorkspace({
                     </details>;
                   })}
                   <SketchBoundary>{planSection}</SketchBoundary>
+                  {fieldReportButtons()}
                   <details><summary style={{cursor:"pointer"}}>Bases consultadas</summary>
                     <div className="pecas-table-wrap"><table className="pecas-table"><thead><tr><th>Base</th><th>Situação</th><th>Data</th><th>Feições próximas</th></tr></thead>
                     <tbody>{overlapReview.layers.map((l,k)=><tr key={k}><td>{l.source}</td><td>{l.status}{l.message?` — ${l.message}`:""}</td><td>{l.reference_date??"—"}</td><td>{l.feature_count}</td></tr>)}</tbody></table></div>
@@ -4327,6 +5165,8 @@ export function PecasTecnicasWorkspace({
                     <span>📂 Importar relatório TOPCON (HTML, XLSX ou PDF)</span>
                     <input type="file" accept=".html,.htm,.xlsx,.pdf" disabled={remeasureBusy} onChange={e=>{
                       const file=e.currentTarget.files?.[0];if(file)void loadRemeasure(file);e.currentTarget.value="";}}/></label>
+                  <button type="button" className="pecas-secondary" style={{justifySelf:"start"}} disabled={remeasureBusy}
+                    onClick={clearBuiltWork}>Recomeçar construção de vértices e sobreposição</button>
                   {remeasureBusy&&<p role="status" style={{margin:0}}>Lendo o relatório…</p>}
                   {remeasureError&&<p role="alert" className="pecas-warning" style={{margin:0}}>{remeasureError}</p>}
                   {remeasureNotice&&<p role="status" className="geo96-next-step" style={{margin:0}}>{remeasureNotice}</p>}
@@ -4462,7 +5302,7 @@ export function PecasTecnicasWorkspace({
                     <span className="geo-step-num">1</span>
                     <div><strong>Baixe o arquivo de entrada</strong>
                       <p>{topconBoundary.length} vértices da sequência (ID, latitude e longitude em SIRGAS2000).</p>
-                      {(()=>{const sem=topconBoundary.filter(p=>String(verticalFactors[p.name]??"").trim()==="");
+                      {(()=>{const sem=topconBoundary.filter(p=>factorOf(p.name)==="");
                         const algum=topconBoundary.some(p=>String(verticalFactors[p.name]??"").trim()!=="");
                         return algum&&sem.length>0&&<p className="pecas-warning" style={{marginTop:0}}>
                           {sem.length} ponto(s) ainda sem fator do IBGE ({sem.slice(0,6).map(p=>p.sigef_vertex_code||p.name).join(", ")}{sem.length>6?"…":""}).
@@ -4504,7 +5344,8 @@ export function PecasTecnicasWorkspace({
                     const result=verticalCalculated?.find(x=>x.name===p.name);
                     return <tr key={p.name}><td style={{whiteSpace:"nowrap"}}>{p.sigef_vertex_code||p.name}</td>
                       <td>{p.ellipsoidal_height_m?.toFixed(3)??"—"}</td>
-                      <td>{verticalFactors[p.name]??"—"}</td>
+                      <td title={String(verticalFactors[p.name]??"").trim()===""&&refFactor(p.name)?"Média dos fatores de "+refFactor(p.name)!.refs.join(", ")+" (pontos de apoio do V)":undefined}>
+                        {String(verticalFactors[p.name]??"").trim()!==""?verticalFactors[p.name]:refFactor(p.name)?refFactor(p.name)!.value+" (média dos apoios)":"—"}</td>
                       <td>{result?.normal_height_m?.toFixed(3)??"Pendente"}</td>
                     </tr>;
                   })}</tbody></table></div>
@@ -5151,10 +5992,11 @@ export function PecasTecnicasWorkspace({
                 {field("Título da planta", "plantHeading")}
                 {field("Título do memorial", "memorialHeading")}
               </div>
-              <label className="pecas-check">
-                <input type="checkbox" checked={data.croqui} onChange={(e) => onDataChange("croqui", e.target.checked)} />
-                Inserir ressalva opcional de croqui nos documentos
-              </label>
+              <p className="pecas-note">
+                {croquiNeeded
+                  ? `A planta e o memorial saem com a ressalva de documento preliminar no rodapé enquanto houver pendência: ${croquiPendencies.join("; ")}.`
+                  : "Sem pendências: a planta e o memorial saem sem a ressalva de documento preliminar."}
+              </p>
               <div className="pecas-rt-heading">
                 <h3>Responsável técnico</h3>
                 <button className="pecas-secondary" type="button" onClick={onRtReload}
@@ -5656,10 +6498,21 @@ export function PecasTecnicasWorkspace({
               {hasPaChainVertices && <button type="button" disabled={actionBusy} onClick={() => void downloadPaReport()}>
                 <FileText size={17} /> Relatório de cálculo PA1 (PDF)
               </button>}
+              {hasPtVertices && <button type="button" disabled={actionBusy} onClick={() => void downloadPtReport()}>
+                <FileText size={17} /> Memória de cálculo PT5/PT6 (PDF)
+              </button>}
               {pb1Draft.length > 0 && <button type="button" disabled={actionBusy} onClick={() => void downloadPb1Report()}>
                 <FileText size={17} /> Relatório técnico PB1 (PDF)
               </button>}
+              {hasFieldChanges && <button type="button" disabled={actionBusy} onClick={() => void downloadFieldReport("pdf")}>
+                <FileText size={17} /> Relatório de campo: vértices alterados (PDF)
+              </button>}
+              {hasFieldChanges && <button type="button" disabled={actionBusy} onClick={() => void downloadFieldReport("csv")}>
+                <Download size={17} /> Pontos para o coletor (CSV)
+              </button>}
             </div>
+            {fieldReportMsg && <small role={fieldReportMsg.ok ? "status" : "alert"}
+              style={{ color: fieldReportMsg.ok ? "#1d6b4f" : "#8d4437", fontWeight: 600 }}>{fieldReportMsg.text}</small>}
             {workingOdsError && <p role="alert" className="pecas-warning">{workingOdsError}</p>}
             {blankOdsError && <p role="alert" className="pecas-warning">{blankOdsError}</p>}
             <p className="pecas-note">O modelo em branco pode ser baixado a qualquer momento.
@@ -5676,7 +6529,8 @@ export function PecasTecnicasWorkspace({
             <h4>Exportações vetoriais por área</h4>
             {chosen.map((polygon) => (
               <div className="pecas-vector-row" key={polygon.id}>
-                <strong>{polygon.name}</strong>
+                <strong>{/^(novo projeto|área analisada)?$/i.test(String(polygon.name ?? "").trim())
+                  && data.title.trim() ? data.title : polygon.name}</strong>
                 {(["txt", "kml", "shp"] as const).map((format) => (
                   <button key={format} disabled={actionBusy}
                     onClick={() => void runAction(() => onExportPolygon(polygon.id, format))}>
@@ -6824,7 +7678,63 @@ export function PecasTecnicasWorkspace({
                                   <button type="button" className="pecas-secondary" onClick={() => deletePaChain(chain)}>
                                     {chain.insertedNames.length ? "Excluir paralela e desfazer inserção" : "Excluir paralela"}</button>
                                 </div>
-                                {(() => {
+                                <label className="pecas-field"><span>Método de determinação dos vértices da divisa</span>
+                                  <select value={chain.fieldMethod ?? "PA1"} disabled={chain.insertedNames.length > 0}
+                                    onChange={(e) => { const v = e.target.value as "PA1" | "PT5" | "PT6";
+                                      updatePaChain(chain.id, v === "PA1" ? { fieldMethod: v } : { fieldMethod: v, offsetFrom: "", offsetPerPoint: true, offsetSource: "MEDIDO",
+                                        offsets: Object.fromEntries(chain.points.map((n) => [n, chain.offsets?.[n] ?? chain.offset])) }); }}>
+                                    <option value="PA1">PA1 — Paralela: mesmo afastamento em todos os pontos (vértice V)</option>
+                                    <option value="PT5">PT5 — Irradiação: distância + direção medidas em cada ponto (vértice P)</option>
+                                    <option value="PT6">PT6 — Interseção linear: distâncias a dois pontos P (vértice P)</option>
+                                  </select>
+                                  <small>MTGIR 2ª ed.: a paralela (3.3.1) tem afastamento único. Com distância diferente em cada ponto, use
+                                    a irradiação (3.2.6) ou a interseção linear (3.2.7); pela Tabela 7 o vértice da margem passa a ser tipo P.</small></label>
+                                {(chain.fieldMethod === "PT5" || chain.fieldMethod === "PT6") && (() => {
+                                  const pt5 = chain.fieldMethod === "PT5";
+                                  const mode = chain.dirMode ?? "PERPENDICULAR";
+                                  const last = chain.points.length - 1;
+                                  const rows = chain.points.map((n, i) => ({ n, i })).filter(({ n, i }) => !((i === 0 || i === last) && isCornerMark(n)));
+                                  const nb = (i: number) => chain.points[i === last ? i - 1 : i + 1] ?? "—";
+                                  const set = (key: "offsets" | "offsetSigmas" | "directions" | "seconds" | "secondSigmas", n: string, v: string) =>
+                                    updatePaChain(chain.id, { [key]: { ...(chain[key] ?? {}), [n]: v } } as Partial<PaChain>);
+                                  const cell = (key: "offsets" | "offsetSigmas" | "directions" | "seconds" | "secondSigmas", n: string, label: string) =>
+                                    <td><input type="number" step="any" aria-label={label + " em " + n} value={chain[key]?.[n] ?? ""}
+                                      onChange={(e) => set(key, n, e.target.value)} style={{ width: 90 }} /></td>;
+                                  return <div style={{display:"grid",gap:8}}>
+                                    <label className="pecas-field"><span>Lado da divisa (no sentido dos cliques)</span>
+                                      <select value={chain.side} onChange={(e) => updatePaChain(chain.id, { side: e.target.value as PaChain["side"] })}>
+                                        <option value="LEFT">Esquerda</option><option value="RIGHT">Direita</option></select></label>
+                                    {pt5 && <label className="pecas-field"><span>Como a direção foi observada em campo?</span>
+                                      <select value={mode} onChange={(e) => updatePaChain(chain.id, { dirMode: e.target.value as PaChain["dirMode"] })}>
+                                        <option value="PERPENDICULAR">90° em relação ao P vizinho (prisma ortogonal ou esquadro)</option>
+                                        <option value="ANGLE">Ângulo horário medido a partir do P vizinho (ré)</option>
+                                        <option value="AZIMUTH">Azimute medido em cada ponto (bússola, trena laser com bússola)</option>
+                                      </select></label>}
+                                    {pt5 && <label className="pecas-field"><span>σ da direção (graus) — obrigatório</span>
+                                      <input type="number" min="0" step="any" value={chain.angleSigma ?? ""} placeholder="ex.: 0,5"
+                                        onChange={(e) => updatePaChain(chain.id, { angleSigma: e.target.value })} />
+                                      <small>Referência para conferir: estação total ≈ 0,002°; prisma ortogonal/esquadro ≈ 0,1° a 0,5°; bússola ≈ 1° ou mais.
+                                        A 100 m, 1° de erro desloca o ponto ≈ 1,75 m (limite natural: 3,00 m).</small></label>}
+                                    <div className="pecas-table-wrap"><table className="pecas-table">
+                                      <thead><tr><th>Ponto (estação)</th><th>Distância até a margem (m)</th><th>σ (m)</th>
+                                        {pt5 && mode !== "PERPENDICULAR" && <th>{mode === "AZIMUTH" ? "Azimute (°)" : "Ângulo a partir da ré (°)"}</th>}
+                                        {pt5 && mode !== "AZIMUTH" && <th>Ré</th>}
+                                        {!pt5 && <><th>P vizinho</th><th>Distância da margem ao P vizinho (m)</th><th>σ (m)</th></>}</tr></thead>
+                                      <tbody>{rows.map(({ n, i }) => <tr key={n}><td>{n}</td>
+                                        {cell("offsets", n, "Distância")}{cell("offsetSigmas", n, "σ da distância")}
+                                        {pt5 && mode !== "PERPENDICULAR" && cell("directions", n, mode === "AZIMUTH" ? "Azimute" : "Ângulo")}
+                                        {pt5 && mode !== "AZIMUTH" && <td>{nb(i)}</td>}
+                                        {!pt5 && <><td>{nb(i)}</td>{cell("seconds", n, "Distância ao P vizinho")}{cell("secondSigmas", n, "σ da distância ao P vizinho")}</>}
+                                      </tr>)}</tbody></table></div>
+                                    <small>Distância 0 = o próprio ponto P é o vértice. {pt5
+                                      ? "A ré é o P seguinte da cadeia (no último ponto, o anterior). Anote em campo a direção de cada ponto: só a distância não basta para a irradiação."
+                                      : "Cada vértice da margem é a interseção das duas distâncias medidas (ao ponto e ao P vizinho); altitude = média dos dois pontos (MTGIR 3.2.7)."}</small>
+                                    <OffsetSigmaHelper distance={rows[0] ? (chain.offsets?.[rows[0].n] ?? "") : ""}
+                                      onApply={(v) => updatePaChain(chain.id, { offsetSigmas: Object.fromEntries(rows.map(({ n }) => [n, v])),
+                                        ...(pt5 ? {} : { secondSigmas: Object.fromEntries(rows.map(({ n }) => [n, v])) }) })} />
+                                  </div>;
+                                })()}
+                                {(chain.fieldMethod ?? "PA1") === "PA1" && (() => {
                                   const first = chain.points[0], last = chain.points[chain.points.length - 1];
                                   const canStart = chain.points.length >= 3 && isCornerMark(first);
                                   const canEnd = chain.points.length >= 3 && isCornerMark(last);
@@ -6840,7 +7750,7 @@ export function PecasTecnicasWorkspace({
                                   {r.offset_from_mark.offset_m.toLocaleString("pt-BR", { maximumFractionDigits: 3 })} m à {r.offset_from_mark.side === "LEFT" ? "esquerda" : "direita"}
                                   {r.offset_from_mark.offset_sigma_m != null ? " · σ " + r.offset_from_mark.offset_sigma_m.toLocaleString("pt-BR", { maximumFractionDigits: 3 }) + " m" : ""}
                                   {" "}(distância perpendicular ao alinhamento {r.offset_from_mark.line.join("–")})</p>}
-                                <div style={{display:"grid",gridTemplateColumns:"minmax(0,1fr)",gap:10}}>
+                                {(chain.fieldMethod ?? "PA1") === "PA1" && <div style={{display:"grid",gridTemplateColumns:"minmax(0,1fr)",gap:10}}>
                                   {!chain.offsetFrom && <>
                                   <label className="pecas-check" style={{gridColumn:"1/-1"}}>
                                     <input type="checkbox" checked={!chain.offsetPerPoint}
@@ -6892,6 +7802,7 @@ export function PecasTecnicasWorkspace({
                                           offsetSigmas: Object.fromEntries(rows.map((n) => [n, chain.offsetSigmas?.[first] ?? ""])) })}>
                                         Usar o valor de {first} em todos os pontos</button>}
                                       <small>Cada V fica à distância medida no seu ponto, perpendicular aos segmentos que chegam a ele.
+                                        Afastamento 0 = o próprio ponto P é o vértice da divisa (não precisa de σ).
                                         Com valores diferentes a linha não é paralela: justifique o código de posicionamento no relatório.</small>
                                     </div>;
                                   })()}
@@ -6901,19 +7812,23 @@ export function PecasTecnicasWorkspace({
                                       <option value="PERPENDICULAR">V perpendicular ao primeiro e ao último ponto</option>
                                       <option value="NONE">Sem V nas pontas (ligar a outra reta)</option>
                                     </select></label>
-                                </div>
+                                </div>}
                                 <button type="button" className="pecas-primary"
                                   disabled={paChainBusy === chain.id || chain.points.length < 2 || (!chain.offsetFrom && !chain.offsetPerPoint && !chain.offset.trim())}
                                   onClick={() => void calculatePaChain(chain)}>
-                                  {paChainBusy === chain.id ? "Calculando..." : "Calcular V da paralela (" + constructionMethod + ")"}
+                                  {paChainBusy === chain.id ? "Calculando..." : chain.fieldMethod === "PT5" ? "Calcular os vértices P (PT5 Irradiação)"
+                                    : chain.fieldMethod === "PT6" ? "Calcular os vértices P (PT6 Interseção linear)" : "Calcular V da paralela (" + constructionMethod + ")"}
                                 </button>
+                                {chain.points.length < 2 && <p className="pecas-note" style={{margin:0}}>
+                                  {active ? "Clique no mapa, em sequência, nos pontos desta paralela (pelo menos dois; inclua os P que serão o próprio vértice, com afastamento 0)."
+                                    : "Esta paralela tem menos de dois pontos. Clique em \"Selecionar no mapa\" e continue clicando os pontos nela; não crie uma paralela nova para cada ponto."}</p>}
                                 {chain.error && <p role="alert" className="pecas-warning">{chain.error}</p>}
                                 {r && <div role="status" style={{display:"grid",gap:6}}>
                                   <div style={{overflowX:"auto"}}><table className="pecas-table">
                                     <thead><tr><th>#</th><th>Apoio</th><th>E (m)</th><th>N (m)</th><th>σE</th><th>σN</th><th>σHz</th><th>h (m)</th><th>σh</th><th>Deflexão</th></tr></thead>
                                     <tbody>{r.vertices.map((v) => {
                                       const f = (x: number | null, d = 3) => x == null ? "—" : x.toLocaleString("pt-BR", { minimumFractionDigits: d, maximumFractionDigits: d });
-                                      return <tr key={v.sequence}><td>{v.sequence}</td><td>{v.support_point}</td>
+                                      return <tr key={v.sequence}><td>{v.sequence}</td><td>{v.support_point}{v.is_support_point ? " (o próprio ponto)" : ""}</td>
                                         <td>{f(v.easting_m)}</td><td>{f(v.northing_m)}</td><td>{f(v.sigma_e_m)}</td><td>{f(v.sigma_n_m)}</td>
                                         <td style={{color:v.sigma_horizontal_m!=null&&v.sigma_horizontal_m>0.5?"#b42318":undefined}}>{f(v.sigma_horizontal_m)}</td>
                                         <td title={"Média de " + (v.reference_points ?? []).join(", ")}>{f(v.height_m)}</td><td>{f(v.sigma_h_m)}</td><td>{f(v.turn_angle_deg, 1)}°</td></tr>;
@@ -6922,7 +7837,7 @@ export function PecasTecnicasWorkspace({
                                   {r.warnings.map((w, i) => <p key={i} className="pecas-note" style={{margin:0}}>{w}</p>)}
                                   <label className="pecas-check">
                                     <input type="checkbox" checked={chain.replace} onChange={(e) => updatePaChain(chain.id, { replace: e.target.checked }, true)} />
-                                    Substituir no perímetro os pontos {chain.points.filter((n) => n !== r.anchor_start && n !== r.anchor_end).join(", ")} pelos V calculados
+                                    Substituir no perímetro os pontos {chain.points.filter((n) => n !== r.anchor_start && n !== r.anchor_end).join(", ")} pelos {r.vertex_type === "P" ? "vértices calculados" : "V calculados"}
                                   </label>
                                   {!chain.replace && <label className="pecas-field">
                                     <span>Inserir os V após qual vértice de limite?</span>
@@ -6933,13 +7848,35 @@ export function PecasTecnicasWorkspace({
                                       </option>)}
                                     </select>
                                   </label>}
+                                  {chain.insertedNames.length === 0 && (() => { const co = chainOverlap[chain.id];
+                                    return <div className="pecas-card" style={{display:"grid",gap:6,fontSize:13}}>
+                                      <strong>Sobreposições com estes {r.vertex_type === "P" ? "vértices" : "V"} (antes de inserir)</strong>
+                                      {!co && <small>Ainda não checado.</small>}
+                                      {co?.busy && <small role="status">Checando nas bases (SIGEF, SNCI, glebas, áreas protegidas)…</small>}
+                                      {co?.error && <small className="pecas-warning">{co.error}</small>}
+                                      {co && !co.busy && !co.error && co.items.length === 0 && <small style={{color:"#1d6b4f"}}>Nenhuma sobreposição que impeça ou exija atenção.</small>}
+                                      {co?.items.map((i, k) => <small key={k} style={{color: i.severity === "BLOQUEIA" ? "#a32020" : "#8a5a00"}}>
+                                        {i.severity === "BLOQUEIA" ? "Impede: " : "Aviso grave: "}{i.message}</small>)}
+                                      {co?.suggestion != null && <div style={{display:"flex",flexWrap:"wrap",gap:8,alignItems:"center"}}>
+                                        <span>Maior afastamento único sem sobreposição: <strong>{co.suggestion.toLocaleString("pt-BR", { maximumFractionDigits: 3 })} m</strong> (folga de 10 cm).</span>
+                                        <button type="button" className="pecas-primary" style={{padding:"2px 10px"}} disabled={Boolean(paChainBusy)}
+                                          onClick={() => { const next = { ...chain, offset: co.suggestion!.toFixed(3) };
+                                            updatePaChain(chain.id, { offset: next.offset }, true); void calculatePaChain(next); }}>
+                                          Usar em todos os P e recalcular</button></div>}
+                                      <button type="button" className="pecas-secondary" style={{justifySelf:"start",padding:"2px 10px"}}
+                                        disabled={Boolean(co?.busy)} onClick={() => void checkChainOverlap(chain, r)}>Checar sobreposições de novo</button>
+                                    </div>; })()}
                                   {chain.insertedNames.length > 0 ? <>
                                     <p style={{margin:0}}><strong>Inseridos:</strong> {chain.insertedNames.join(", ")}</p>
+                                    {paInsertedDiffers(chain) && <button type="button" className="pecas-primary"
+                                      onClick={() => { const err = updateInsertedPaChain(chain, r); if (err) updatePaChain(chain.id, { error: err }, true);
+                                        else setSavedPieceNotice("V da paralela " + (index + 1) + " atualizados no perímetro, com os mesmos nomes e códigos. Rode a análise de sobreposições de novo."); }}>
+                                      Atualizar os V no perímetro (mantém nomes e códigos)</button>}
                                     <button type="button" className="pecas-secondary" onClick={() => undoPaChainInsertion(chain)}>
                                       Desfazer inserção (volta os pontos originais)</button>
                                   </> : <button type="button" className="pecas-secondary" disabled={!pa2ConfirmedCrs}
                                     onClick={() => insertPaChain(chain)}>
-                                    {"Inserir " + r.vertices.length + " V no perímetro"}
+                                    {"Inserir " + r.vertices.length + (r.vertex_type === "P" ? " vértices P (" + r.method + ")" : " V") + " no perímetro"}
                                   </button>}
                                 </div>}
                               </fieldset>;
@@ -7068,7 +8005,17 @@ export function PecasTecnicasWorkspace({
             <div className={constructionMethod === "PS4" || constructionMethod === "PB1" || constructionMethod === "PS1" ? "ps4-map-column" : undefined} style={{ overflow: "auto", minHeight: 0 }}>
               <div className="pecas-card">
                   <h4>Mapa ampliado — {constructionMethod}</h4>
+                  {(() => { const cid = activeChainId || paChains[paChains.length - 1]?.id || ""; const layers = chainOverlap[cid]?.layers ?? [];
+                    const groups = [...new Set(layers.map((l) => l.group))];
+                    return groups.length > 0 && <div style={{display:"flex",flexWrap:"wrap",gap:"4px 14px",fontSize:12,margin:"4px 0"}}>
+                      <strong style={{width:"100%"}}>Camadas da prévia (marque para ver no mapa)</strong>
+                      {groups.map((g) => { const color = layers.find((l) => l.group === g)!.color;
+                        return <label key={g} style={{display:"inline-flex",gap:4,alignItems:"center"}}>
+                          <input type="checkbox" checked={!hiddenGroups[g]} onChange={(e) => setHiddenGroups((h) => ({ ...h, [g]: !e.target.checked }))} />
+                          <span style={{width:12,height:12,background:color,display:"inline-block",borderRadius:2}} />{g}</label>; })}
+                    </div>; })()}
                   <Pa2WitnessMap
+                    areaLayers={(chainOverlap[activeChainId || paChains[paChains.length - 1]?.id || ""]?.layers ?? []).filter((l) => !hiddenGroups[l.group])}
                     polygonGeometry={displaySituationGeometry}
                     polygonKey={displaySituationKey}
                     points={[...topconPreview.points.filter(point => point.point_role !== "CONTROL").map(point => ({

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import re
 
-from app.services.plant_memorial_v2 import DISCLAIMER
+from app.services.plant_memorial_v2 import DISCLAIMER, PRECISION_NOTICE
 
 # Redação automática antiga do memorial simples (não é uma ressalva obrigatória).
 LEGACY_PRECISION_NOTICE = (
@@ -38,7 +38,7 @@ def remove_optional_warnings(text: str | None, include_croqui_warning: bool) -> 
         return text
     cleaned = text
     for phrase in (DISCLAIMER, LEGACY_PRECISION_NOTICE,
-                   PROFESSIONAL_PRECISION_NOTICE):
+                   PROFESSIONAL_PRECISION_NOTICE, PRECISION_NOTICE):
         cleaned = re.sub(_flexible_phrase(phrase), "", cleaned,
                          flags=re.IGNORECASE)
 
