@@ -6529,7 +6529,8 @@ export function PecasTecnicasWorkspace({
             <h4>Exportações vetoriais por área</h4>
             {chosen.map((polygon) => (
               <div className="pecas-vector-row" key={polygon.id}>
-                <strong>{polygon.name}</strong>
+                <strong>{/^(novo projeto|área analisada)?$/i.test(String(polygon.name ?? "").trim())
+                  && data.title.trim() ? data.title : polygon.name}</strong>
                 {(["txt", "kml", "shp"] as const).map((format) => (
                   <button key={format} disabled={actionBusy}
                     onClick={() => void runAction(() => onExportPolygon(polygon.id, format))}>

@@ -1198,7 +1198,13 @@ export function GeoMap({ onGeometryChange, layers, incraUf, resetNonce = 0, hide
         geometry: new GeoJSON().writeGeometryObject(feature.getGeometry()!, {
           featureProjection: "EPSG:3857", dataProjection: "EPSG:4326", decimals: 9,
         }),
-        filename: String(feature.get("workPolygonName") ?? id),
+        // Nome provisório ("Novo projeto") gravado na geometria: usa o nome do imóvel.
+        filename: (() => {
+          const own = String(feature.get("workPolygonName") ?? "").trim();
+          const provisional = !own || /^(novo projeto|área analisada)$/i.test(own);
+          return provisional && memorialTitle.trim() && !/^(novo projeto|área analisada)$/i.test(memorialTitle.trim())
+            ? memorialTitle.trim() : (own || id);
+        })(),
         vertex_names: feature.get("vertexNames"),
         format,
       };
