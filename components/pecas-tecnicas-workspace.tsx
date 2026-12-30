@@ -413,6 +413,8 @@ function groupTopconParcels(points: TopconBoundaryPoint[], fallback: string) {
   return [...groups.values()];
 }
 
+type PdfPart = "planta" | "memorial";
+
 type Props = {
   open: boolean;
   onClose: () => void;
@@ -438,6 +440,7 @@ type Props = {
   onGenerateMemorial: () => Promise<void>;
   onBuildPdf: () => Promise<Blob>;
   onDownloadDocx: () => Promise<void>;
+  onBuildReport: (kind: "area" | "vertices", municipality: string) => Promise<Blob>;
   onExportPolygon: (id: string, format: "txt" | "kml" | "shp") => Promise<void>;
   onDownloadSigef: () => Promise<void>;
   sigefAvailable: boolean;
@@ -532,7 +535,7 @@ const STEP_ALT = 2, STEP_BUILD = 3, STEP_AREAS = 4, STEP_LEGAL = 5, STEP_OVERLAP
 
 const IBGE_HGEOHNOR_URL = "https://www.ibge.gov.br/geociencias/informacoes-sobre-posicionamento-geodesico/servicos-para-posicionamento-geodesico/31283-hgeohnor2020-modeloconversaoaltitudesgeometricasgnss-datumverticalsgb.html";
 
-const fileSlug = (value: string) => value.trim().replace(/[^a-zA-Z0-9_-]+/g, "-").slice(0, 80) || "imovel";
+const fileSlug = (value: string) => value.trim().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-zA-Z0-9_-]+/g, "-").slice(0, 80) || "imovel";
 
 function downloadBlob(blob: Blob, filename: string) {
   const url = URL.createObjectURL(blob);
@@ -1505,7 +1508,7 @@ export function OverlapSketch({ item, parcels, odsVertices = [], imagery = [], p
 export function PecasTecnicasWorkspace({
   open, onClose, data, onDataChange, onLegalMetadataChange, polygons, importedMetadata, selectedIds, rasterKey, onSelect,
   onRenamePolygon, onRenameVertex, onConfrontant, onAdoptTopconParcels, onResetTopconWork, onRemovePolygon, memorialText,
-  memorialLoading, externalError, onGenerateMemorial, onBuildPdf, onDownloadDocx,
+  memorialLoading, externalError, onGenerateMemorial, onBuildPdf, onDownloadDocx, onBuildReport,
   onExportPolygon, onDownloadSigef, sigefAvailable,
   rtProfile, rtLoading, rtError, onRtChange, onRtReload,
   situationGeometry, situationKey, situationSaved, onSaveSituation,
@@ -4548,7 +4551,7 @@ export function PecasTecnicasWorkspace({
     });
   };
   const [gnssMethodFill, setGnssMethodFill] = useState("PG1");
-  const [pdfUrl, setPdfUrl] = useState<string | null>(null);
+  const [, setPdfUrl] = useState<string | null>(null);
   const [pdfBlob, setPdfBlob] = useState<Blob | null>(null);
   const [pdfBusy, setPdfBusy] = useState(false);
   const [pdfError, setPdfError] = useState("");
@@ -4705,6 +4708,37 @@ export function PecasTecnicasWorkspace({
   const pdfKeyStored = stableKey({ ...JSON.parse(pdfKey), rasterKey: undefined });
   const pdfReady = Boolean(pdfBlob && (lastPdfKey.current === pdfKey
     || (restoredPdfKey.current !== "" && restoredPdfKey.current === pdfKeyStored)));
+  // A emissão é única, mas planta e memorial são mostrados e baixados em PDFs separados.
+  const [pdfPart, setPdfPart] = useState<PdfPart>("planta");
+  const [partPreview, setPartPreview] = useState<{ url: string; error: string }>({ url: "", error: "" });
+  const partsReady = pdfReady && Boolean(savedPdfDocumentId);
+  const fetchPdfPart = async (part: PdfPart) => {
+    const response = await fetch(`${getApiUrl()}/tools/documents/${savedPdfDocumentId}?part=${part}`,
+      { credentials: "include", cache: "no-store" });
+    if (!response.ok) {
+      const body = await response.json().catch(() => null);
+      throw new Error(typeof body?.detail === "string" ? body.detail : "Não foi possível carregar o PDF emitido.");
+    }
+    return response.blob();
+  };
+  useEffect(() => {
+    if (!open || stage !== 3 || !partsReady) return;
+    let active = true;
+    let url = "";
+    fetchPdfPart(pdfPart).then((blob) => {
+      if (!active) return;
+      url = URL.createObjectURL(blob);
+      setPartPreview({ url, error: "" });
+    }).catch((error) => {
+      if (active) setPartPreview({ url: "", error: error instanceof Error ? error.message : "Falha ao abrir o PDF." });
+    });
+    return () => {
+      active = false;
+      if (url) URL.revokeObjectURL(url);
+      setPartPreview({ url: "", error: "" });
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, stage, partsReady, pdfPart, savedPdfDocumentId, pdfBlob]);
   const finalOdsReady = !reviewedOdsBusy && sigefParcelReview?.status === "PREVALIDATED"
     && sigefValidatedSignature === sigefSignature() && Boolean(overlapReview) && overlapReviewCurrent()
     && !overlapReview?.blocks_final_ods && !sigefUnverifiedMissing;
@@ -6302,7 +6336,7 @@ export function PecasTecnicasWorkspace({
             {data.layoutTemplate === "inferior" && <p className="pecas-note">No modelo inferior, o quadro utiliza toda a largura da folha; quando houver muitos vértices, os demais seguem em folhas de continuação para manter a leitura.</p>}
             <details className="pecas-advanced">
               <summary>Configurações avançadas dos elementos da planta</summary>
-              <p>Configure os elementos e clique em Gerar Planta + Memorial para atualizar o PDF.</p>
+              <p>Configure os elementos e clique em Gerar planta e memorial para atualizar os PDFs.</p>
               <div className="pecas-options-grid">
                 {PLANT_OPTIONS.map(([key, label]) => (
                   <label className="pecas-check" key={key}>
@@ -6334,16 +6368,24 @@ export function PecasTecnicasWorkspace({
               <button type="button" className="pecas-primary"
                 disabled={pdfBusy || !chosen.length}
                 onClick={() => void handleGeneratePlantAndMemorial()}>
-                {pdfBusy ? "Gerando Planta + Memorial…" : "Gerar Planta + Memorial"}
+                {pdfBusy ? "Gerando planta e memorial…" : "Gerar planta e memorial"}
               </button>
             </div>
-            {!pdfReady && !pdfBusy && <p className="pecas-note" role="status">Documento ainda não gerado ou configurações alteradas. Clique em Gerar Planta + Memorial para atualizar a pré-visualização.</p>}
+            {!pdfReady && !pdfBusy && <p className="pecas-note" role="status">Documento ainda não gerado ou configurações alteradas. Clique em Gerar planta e memorial para atualizar a pré-visualização.</p>}
             {pdfBusy && <p className="pecas-busy">Gerando a planta e o memorial…</p>}
             {pdfError && <p role="alert" className="pecas-warning">{pdfError}</p>}
-            {pdfReady && pdfUrl && !pdfBusy && (
-              <iframe className="pecas-pdf-frame" title="Pré-visualização da planta e memorial"
-                src={pdfUrl} />
-            )}
+            {partsReady && !pdfBusy && <>
+              <div className="pecas-situation-actions" role="group" aria-label="Documento em pré-visualização">
+                {(["planta", "memorial"] as const).map((part) => (
+                  <button key={part} type="button" aria-pressed={pdfPart === part}
+                    className={pdfPart === part ? "pecas-primary" : "pecas-secondary"}
+                    onClick={() => setPdfPart(part)}>{part === "planta" ? "Ver planta" : "Ver memorial"}</button>
+                ))}
+              </div>
+              {partPreview.error && <p role="alert" className="pecas-warning">{partPreview.error}</p>}
+              {partPreview.url && <iframe className="pecas-pdf-frame" src={partPreview.url}
+                title={pdfPart === "planta" ? "Pré-visualização da planta" : "Pré-visualização do memorial"} />}
+            </>}
           </div>
         )}
 
@@ -6475,11 +6517,24 @@ export function PecasTecnicasWorkspace({
             </section>
             <p>Documentos gerados pelos serviços existentes. As exportações vetoriais são feitas individualmente por polígono.</p>
             <div className="pecas-export-grid">
-              <button disabled={!pdfReady || actionBusy} onClick={() => { if (pdfReady && pdfBlob) downloadBlob(pdfBlob, `${fileSlug(data.title)}-planta-memorial.pdf`); }}>
-                <Download size={17} /> Planta + Memorial (PDF)
+              <button type="button" disabled={!partsReady || actionBusy} onClick={() => void runAction(async () =>
+                downloadBlob(await fetchPdfPart("planta"), `${fileSlug(data.title)}-planta-georreferenciada.pdf`))}>
+                <Download size={17} /> Planta georreferenciada do imóvel (PDF)
+              </button>
+              <button type="button" disabled={!partsReady || actionBusy} onClick={() => void runAction(async () =>
+                downloadBlob(await fetchPdfPart("memorial"), `${fileSlug(data.title)}-memorial-descritivo.pdf`))}>
+                <Download size={17} /> Memorial descritivo (PDF)
               </button>
               <button disabled={actionBusy} onClick={() => void runAction(onDownloadDocx)}>
                 <FileText size={17} /> Memorial descritivo (DOCX)
+              </button>
+              <button type="button" disabled={!chosen.length || actionBusy} onClick={() => void runAction(async () =>
+                downloadBlob(await onBuildReport("area", sigefMunicipalities), `${fileSlug(data.title)}-calculo-analitico-area.pdf`))}>
+                <FileText size={17} /> Cálculo analítico da área (PDF)
+              </button>
+              <button type="button" disabled={!chosen.length || actionBusy} onClick={() => void runAction(async () =>
+                downloadBlob(await onBuildReport("vertices", sigefMunicipalities), `${fileSlug(data.title)}-relatorio-vertices-m-p-v.pdf`))}>
+                <FileText size={17} /> Relatório de vértices M, P e V (PDF)
               </button>
               <button type="button" disabled={workingOdsBusy}
                 onClick={() => void downloadWorkingSigefOds()}>
@@ -6540,7 +6595,7 @@ export function PecasTecnicasWorkspace({
               </div>
             ))}
             {(actionError || externalError) && <p className="pecas-warning" role="alert">{actionError || externalError}</p>}
-            {!pdfReady && <p className="pecas-note">O PDF precisa ser conferido novamente na etapa Planta antes da exportação.</p>}
+            {!pdfReady && <p className="pecas-note">Os PDFs da planta e do memorial precisam ser conferidos novamente na etapa Planta antes da exportação.</p>}
             </div>}
           </div>
         )}

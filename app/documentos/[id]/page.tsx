@@ -10,13 +10,13 @@ export default function DocumentoAcesso() {
   const [error, setError] = useState("");
   const [needLogin, setNeedLogin] = useState(false);
 
-  const download = async () => {
+  const download = async (part: "planta" | "memorial") => {
     setError(""); setNeedLogin(false); setLoading(true);
     try {
       if (!/^[a-f\d-]{36}$/i.test(documentId)) {
         throw new Error("Código de documento inválido.");
       }
-      const response = await fetch(`/api/v1/tools/documents/${documentId}`, {
+      const response = await fetch(`/api/v1/tools/documents/${documentId}?part=${part}`, {
         credentials: "include",
         cache: "no-store",
       });
@@ -24,12 +24,16 @@ export default function DocumentoAcesso() {
         setNeedLogin(true);
         throw new Error("É necessário estar autenticado e autorizado para acessar este documento.");
       }
+      if (response.status === 409) {
+        const body = await response.json().catch(() => null);
+        throw new Error(typeof body?.detail === "string" ? body.detail : "Gere a planta e o memorial novamente.");
+      }
       if (!response.ok) throw new Error("Documento não encontrado ou indisponível.");
       const blob = await response.blob();
       const url = URL.createObjectURL(blob);
       const link = document.createElement("a");
       link.href = url;
-      link.download = `amazonika-planta-memorial-${documentId.slice(0, 8)}.pdf`;
+      link.download = `amazonika-${part}-${documentId.slice(0, 8)}.pdf`;
       document.body.appendChild(link);
       link.click();
       link.remove();
@@ -59,15 +63,17 @@ export default function DocumentoAcesso() {
         <p style={{ fontFamily: "monospace", fontSize: 11, wordBreak: "break-all" }}>
           Identificador: {documentId}
         </p>
-        <button
+        {(["planta", "memorial"] as const).map((part) => <button
+          key={part}
           type="button"
           disabled={loading}
-          onClick={() => void download()}
+          onClick={() => void download(part)}
           style={{
+            marginRight: 10, marginBottom: 8,
             border: 0, borderRadius: 9, background: "#12533e",
             color: "white", fontWeight: 700, padding: "12px 18px", cursor: "pointer",
           }}
-        >{loading ? "Verificando acesso…" : "Baixar PDF"}</button>
+        >{loading ? "Verificando acesso…" : part === "planta" ? "Baixar planta" : "Baixar memorial"}</button>)}
         {error && <p role="alert" style={{ color: "#a53a3e", fontSize: 12 }}>{error}</p>}
         {needLogin && <p style={{ fontSize: 12 }}>
           <a href="/" style={{ color: "#12533e" }}>Entrar no sistema</a> e retornar a esta página para baixar.

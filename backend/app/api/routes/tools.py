@@ -7,7 +7,7 @@ from uuid import UUID, uuid4
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import geopandas as gpd
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, Response
@@ -48,6 +48,9 @@ class MemorialParcel(BaseModel):
     normal_altitudes_m: list[float | None] | None = None
     mdt_altitudes_m: list[float | None] | None = None
     normal_altitudes_interpolated: list[bool] | None = None
+    sigmas_e_m: list[float | None] | None = None
+    sigmas_n_m: list[float | None] | None = None
+    sigmas_h_m: list[float | None] | None = None
     is_preliminary: bool = False
 
 
@@ -495,6 +498,48 @@ def memorial_word(payload: MemorialRequest, user: User = Depends(get_current_use
     )
 
 
+def _technical_report(payload: MemorialRequest, user: User, kind: str) -> Response:
+    from app.services.area_vertices_report import build_area_report, build_vertices_report
+    if not payload.parcels:
+        raise HTTPException(422, "Selecione pelo menos uma área para o relatório.")
+    try:
+        parcels = prepare_parcels([item.model_dump() for item in payload.parcels])
+        professional = _document_professional(user, payload)
+        if kind == "area":
+            metadata = payload.property_metadata or {}
+            pdf = build_area_report(parcels, title=payload.title, professional=professional,
+                                    municipality=metadata.get("municipality"))
+        else:
+            sigmas = []
+            for item, parcel in zip(payload.parcels, parcels):
+                count = len(parcel.points)
+                columns = [values or [None] * count
+                           for values in (item.sigmas_e_m, item.sigmas_n_m, item.sigmas_h_m)]
+                if any(len(column) != count for column in columns):
+                    raise ValueError(f"{parcel.name}: as precisões não correspondem aos vértices.")
+                sigmas.append(list(zip(*columns)))
+            pdf = build_vertices_report(parcels, sigmas, title=payload.title, professional=professional)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    if any(item.is_preliminary for item in payload.parcels):
+        pdf = stamp_preliminary_pdf(pdf)
+    name = "CALCULO-ANALITICO-AREA" if kind == "area" else "RELATORIO-VERTICES-M-P-V"
+    return Response(content=pdf, media_type="application/pdf", headers={
+        "Content-Disposition": f'attachment; filename="{name}.pdf"', "Cache-Control": "private, no-store"})
+
+
+@router.post("/area-report/pdf")
+def area_report_pdf(payload: MemorialRequest, user: User = Depends(get_current_user)):
+    """Cálculo analítico da área (SGL), com os mesmos dados da planta e do memorial."""
+    return _technical_report(payload, user, "area")
+
+
+@router.post("/vertices-report/pdf")
+def vertices_report_pdf(payload: MemorialRequest, user: User = Depends(get_current_user)):
+    """Relatório de vértices M, P e V, com altitude e precisões."""
+    return _technical_report(payload, user, "vertices")
+
+
 def _generated_documents_dir() -> Path:
     directory = get_settings().storage_dir / "generated_documents"
     directory.mkdir(parents=True, exist_ok=True)
@@ -504,8 +549,10 @@ def _generated_documents_dir() -> Path:
 @router.get("/documents/{document_id}")
 def download_saved_document(
     document_id: UUID,
+    part: Literal["planta", "memorial"] | None = None,
     user: User = Depends(get_current_user),
 ):
+    """Documento emitido completo ou, com ?part=, só a planta ou só o memorial."""
     directory = _generated_documents_dir()
     stem = document_id.hex
     file_path = directory / f"{stem}.pdf"
@@ -518,11 +565,18 @@ def download_saved_document(
     is_admin = any(role.code == "ADMINISTRADOR" for role in user.roles)
     if metadata.get("user_id") != str(user.id) and not is_admin:
         raise HTTPException(403, "Documento pertence a outro usuário.")
+    content = file_path.read_bytes()
+    if part:
+        from app.services.joint_pdf_parts import extract_part
+        try:
+            content = extract_part(content, part, metadata.get("plant_pages"), str(metadata.get("title") or ""))
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
     return Response(
-        content=file_path.read_bytes(),
+        content=content,
         media_type="application/pdf",
         headers={
-            "Content-Disposition": f'attachment; filename="amazonika-documento-{stem[:12]}.pdf"',
+            "Content-Disposition": f'attachment; filename="amazonika-{part or "documento"}-{stem[:12]}.pdf"',
             "Cache-Control": "private, no-store",
         },
     )
@@ -549,7 +603,9 @@ def plant_memorial_pdf(
         site = get_settings().public_base_url.rstrip("/")
         download_url = f"{site}/documentos/{document_id}"
         professional = _document_professional(user, payload)
+        page_info: dict[str, int] = {}
         pdf, page_name, scale = make_joint_pdf(
+            page_info=page_info,
             parcels=prepared,
             title=payload.title,
             owner_name=payload.owner_name,
@@ -585,7 +641,7 @@ def plant_memorial_pdf(
         os.replace(temporary, destination)
         metadata.write_text(
             json.dumps({"user_id": str(user.id), "document_id": str(document_id),
-                        "title": payload.title}, ensure_ascii=False),
+                        "title": payload.title, **page_info}, ensure_ascii=False),
             encoding="utf-8",
         )
     except (ValueError, TypeError) as exc:

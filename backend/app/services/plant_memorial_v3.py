@@ -585,7 +585,9 @@ def make_joint_pdf(*, parcels: list[Parcel], title: str,
                    edited_memorial: str | None = None,
                    survey_date: str | None = None,
                    property_metadata: dict[str, str] | None = None,
-                   layout_template: str = 'lateral') -> tuple[bytes,str,int]:
+                   layout_template: str = 'lateral',
+                   page_info: dict | None = None) -> tuple[bytes,str,int]:
+    # page_info recebe plant_pages: quantas folhas são da planta (o resto é o memorial).
     from app.services.plant_croqui_warning import remove_optional_warnings
     edited_memorial = remove_optional_warnings(edited_memorial, croqui)
     elements = plant_elements or {}
@@ -639,6 +641,8 @@ def make_joint_pdf(*, parcels: list[Parcel], title: str,
             magnetic_declination_degrees=magnetic_declination_degrees,
         )
         printer.showPage()
+        if page_info is not None:
+            page_info["plant_pages"] = printer.getPageNumber() - 1
         from app.services.plant_memorial_professional import render_memorial_professional
         render_memorial_professional(
             printer, parcels=parcels, template=layout_template,
@@ -874,6 +878,8 @@ def make_joint_pdf(*, parcels: list[Parcel], title: str,
             _coordinates_table(pdf, (38, h-90-table_height, w-76, table_height),
                                parcels, transformer, 7.0, row_start=first, row_end=last)
             pdf.showPage()
+    if page_info is not None:
+        page_info["plant_pages"] = pdf.getPageNumber() - 1
     _memorial_pdf(
         pdf,parcels,title,owner_name,owner_rg,owner_cpf,property_address,
         memorial_heading,professional,croqui,stamp,edited_memorial,
