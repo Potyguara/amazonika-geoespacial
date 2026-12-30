@@ -16,7 +16,7 @@ from reportlab.lib.styles import ParagraphStyle
 from reportlab.platypus import Paragraph
 from reportlab.pdfbase import pdfmetrics
 
-from app.services.plant_memorial_v2 import _br_number, _dms, _azimuth_minutes, DISCLAIMER
+from app.services.plant_memorial_v2 import _br_number, _dms, _azimuth_dms, DISCLAIMER
 from app.services.plant_detail_elements import group_confrontations
 
 W,H=A4
@@ -427,7 +427,7 @@ def render_memorial_professional(pdf,*,parcels,template,title,owner,owner_rg,
                             if close else
                             f"(Longitude: {_dms(seg['next_lon'],'lon')}, "
                             f"Latitude: {_dms(seg['next_lat'],'lat')}{altpart})")
-                    prose+=(f"<b>{_azimuth_minutes(seg['azimuth'])} e "
+                    prose+=(f"<b>{_azimuth_dms(seg['azimuth'])} e "
                             f"{_br_number(seg['distance'],2)} m</b> até o vértice "
                             f"<font color='#186C52'><b>{escape(seg['end'])}</b></font>, {ending}; ")
                 narrative(prose.rstrip("; ")+("; linha ideal;" if idx<len(groups)-1 else "."),space=12)

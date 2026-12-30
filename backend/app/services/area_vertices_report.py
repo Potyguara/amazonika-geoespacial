@@ -17,7 +17,7 @@ from reportlab.lib.pagesizes import A4, landscape
 from reportlab.lib.styles import ParagraphStyle
 from reportlab.platypus import KeepTogether, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
-from app.services.plant_memorial_v2 import Parcel, _br_number, _dms
+from app.services.plant_memorial_v2 import Parcel, _azimuth_dms, _br_number, _dms
 
 BLUE = colors.HexColor("#0000FF")
 HEAD = colors.HexColor("#C0C0C0")
@@ -35,12 +35,6 @@ def _style(size, *, bold=False, color=colors.black, leading=None):
 
 def _p(text, size=10, **kw):
     return Paragraph(escape(str(text)), _style(size, **kw))
-
-
-def _azimuth_dms(degrees: float) -> str:
-    """Grau, minuto e segundo inteiro (pedido do Plinio, 30/12/2026)."""
-    total = round((degrees % 360) * 3600) % (360 * 3600)
-    return f"{total // 3600:02d}°{total % 3600 // 60:02d}'{total % 60:02d}\""
 
 
 def _municipality(value: str | None) -> str:

@@ -22,7 +22,7 @@ from reportlab.platypus import Paragraph
 
 from app.services.plant_label_layout import LabelLayout, Box
 from app.services.plant_memorial_v2 import (
-    DISCLAIMER, Parcel, _dms, _azimuth_minutes, _br_number,
+    DISCLAIMER, Parcel, _dms, _azimuth_dms, _br_number,
     _raster_reader, build_joint_memorial, hn_interpolated,
 )
 
@@ -157,7 +157,7 @@ def _azimuth_and_distance(pdf, p0, p1, row, confrontant, inner_point,
     if (cx-mx)*nx+(cy-my)*ny>0: nx,ny=-nx,-ny
     manager=layout if layout is not None else LabelLayout(viewport)
     lines=[]
-    if show_azimuth: lines.append("Az. "+_azimuth_minutes(row["azimuth"]))
+    if show_azimuth: lines.append("Az. "+_azimuth_dms(row["azimuth"]))
     if show_distance: lines.append("Dist. "+_br_number(row["distance"],2)+" m")
     if lines:
         manager.place(pdf,lines,(mx,my),angle=angle,
@@ -224,7 +224,7 @@ def _coordinates_table(pdf, bounds, parcels, transformer, font_size, *, row_star
          _br_number(p.altitudes[i],2) if p.altitudes[i] is not None else "—",
          (("~" if hn_interpolated(p, i) else "")+_br_number(p.normal_altitudes[i],2))
          if len(p.normal_altitudes)>i and p.normal_altitudes[i] is not None else "—",
-         _azimuth_minutes(seg["azimuth"]),
+         _azimuth_dms(seg["azimuth"]),
          _br_number(seg["distance"],2))
         for p in parcels
         for i,((lon,lat),seg) in enumerate(zip(p.points,p.segments))

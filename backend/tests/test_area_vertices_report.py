@@ -13,10 +13,10 @@ from pypdf import PdfReader, PdfWriter
 
 from app.api.routes import tools
 from app.services.area_vertices_report import (
-    _azimuth_dms, _municipality, build_area_report, build_vertices_report, vertex_type,
+    _municipality, build_area_report, build_vertices_report, vertex_type,
 )
 from app.services.joint_pdf_parts import extract_part
-from app.services.plant_memorial_v2 import prepare_parcels
+from app.services.plant_memorial_v2 import _azimuth_dms, prepare_parcels
 
 
 def dms(d, m, s):
@@ -124,6 +124,7 @@ class RoutesTest(unittest.TestCase):
                 self.assertGreater(plant.pages[0].mediabox.width, 1000)
                 self.assertTrue(all(round(p.mediabox.width) == 595 for p in memorial.pages))
                 self.assertIn("MEMORIAL", memorial.pages[0].extract_text().upper())
+                self.assertIn("136°34'18\"", "".join(p.extract_text() for p in memorial.pages))
                 # Documento antigo, sem plant_pages no cadastro: mesma separação pelo texto.
                 meta = next(Path(folder).glob("*.json"))
                 saved = json.loads(meta.read_text())

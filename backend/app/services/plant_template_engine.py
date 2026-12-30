@@ -20,7 +20,7 @@ from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.platypus import Paragraph
 
-from app.services.plant_memorial_v2 import _dms, _br_number, _azimuth_minutes, hn_interpolated
+from app.services.plant_memorial_v2 import _dms, _br_number, _azimuth_dms, hn_interpolated
 from app.services.plant_detail_elements import (
     confrontations_card, reference_card, signature_card, scale_card,
     compass_rose, grouped_label_positions, header_technical,
@@ -227,7 +227,7 @@ def _rows(parcels, transformer):
                     ("~" if hn_interpolated(p, i) else ""))
                  if i < len(p.normal_altitudes) and p.normal_altitudes[i] is not None
                  else "—"),
-                _azimuth_minutes(segment["azimuth"]), _br_number(segment["distance"], 2),
+                _azimuth_dms(segment["azimuth"]), _br_number(segment["distance"], 2),
             ))
     return rows
 
@@ -438,7 +438,7 @@ def _map(pdf, box, parcels, transformer, zone, hemi, scale_value, palette,
     # confrontantes ao longo da lateral e azimute/distância de todos os
     # lados (chamada com linha quando não cabe junto do lado).
     from app.services.plant_map_labels import MapLabeler, label_parcel
-    from app.services.plant_memorial_v2 import _azimuth_minutes, _br_number
+    from app.services.plant_memorial_v2 import _azimuth_dms, _br_number
     from shapely.geometry import LineString as _Line
     labeler = MapLabeler(
         (label_layout.bounds.x, label_layout.bounds.y,
@@ -456,7 +456,7 @@ def _map(pdf, box, parcels, transformer, zone, hemi, scale_value, palette,
             show_azimuth=bool(elements.get("azimuths")),
             show_distance=bool(elements.get("distances")),
             show_confrontants=bool(elements.get("confrontants")),
-            azimuth_text=lambda seg: _azimuth_minutes(seg["azimuth"]),
+            azimuth_text=lambda seg: _azimuth_dms(seg["azimuth"]),
             distance_text=lambda seg: _br_number(seg["distance"], 2) + " m",
         )
     regular, bold, _ = _fonts()
