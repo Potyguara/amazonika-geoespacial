@@ -22,7 +22,7 @@ from reportlab.platypus import Paragraph
 
 from app.services.plant_label_layout import LabelLayout, Box
 from app.services.plant_memorial_v2 import (
-    DISCLAIMER, Parcel, _dms, _azimuth_minutes, _br_number,
+    DISCLAIMER, Parcel, _dms, _azimuth_dms, _br_number,
     _raster_reader, build_joint_memorial, hn_interpolated,
 )
 
@@ -157,7 +157,7 @@ def _azimuth_and_distance(pdf, p0, p1, row, confrontant, inner_point,
     if (cx-mx)*nx+(cy-my)*ny>0: nx,ny=-nx,-ny
     manager=layout if layout is not None else LabelLayout(viewport)
     lines=[]
-    if show_azimuth: lines.append("Az. "+_azimuth_minutes(row["azimuth"]))
+    if show_azimuth: lines.append("Az. "+_azimuth_dms(row["azimuth"]))
     if show_distance: lines.append("Dist. "+_br_number(row["distance"],2)+" m")
     if lines:
         manager.place(pdf,lines,(mx,my),angle=angle,
@@ -224,7 +224,7 @@ def _coordinates_table(pdf, bounds, parcels, transformer, font_size, *, row_star
          _br_number(p.altitudes[i],2) if p.altitudes[i] is not None else "—",
          (("~" if hn_interpolated(p, i) else "")+_br_number(p.normal_altitudes[i],2))
          if len(p.normal_altitudes)>i and p.normal_altitudes[i] is not None else "—",
-         _azimuth_minutes(seg["azimuth"]),
+         _azimuth_dms(seg["azimuth"]),
          _br_number(seg["distance"],2))
         for p in parcels
         for i,((lon,lat),seg) in enumerate(zip(p.points,p.segments))
@@ -585,7 +585,9 @@ def make_joint_pdf(*, parcels: list[Parcel], title: str,
                    edited_memorial: str | None = None,
                    survey_date: str | None = None,
                    property_metadata: dict[str, str] | None = None,
-                   layout_template: str = 'lateral') -> tuple[bytes,str,int]:
+                   layout_template: str = 'lateral',
+                   page_info: dict | None = None) -> tuple[bytes,str,int]:
+    # page_info recebe plant_pages: quantas folhas são da planta (o resto é o memorial).
     from app.services.plant_croqui_warning import remove_optional_warnings
     edited_memorial = remove_optional_warnings(edited_memorial, croqui)
     elements = plant_elements or {}
@@ -639,6 +641,8 @@ def make_joint_pdf(*, parcels: list[Parcel], title: str,
             magnetic_declination_degrees=magnetic_declination_degrees,
         )
         printer.showPage()
+        if page_info is not None:
+            page_info["plant_pages"] = printer.getPageNumber() - 1
         from app.services.plant_memorial_professional import render_memorial_professional
         render_memorial_professional(
             printer, parcels=parcels, template=layout_template,
@@ -874,6 +878,8 @@ def make_joint_pdf(*, parcels: list[Parcel], title: str,
             _coordinates_table(pdf, (38, h-90-table_height, w-76, table_height),
                                parcels, transformer, 7.0, row_start=first, row_end=last)
             pdf.showPage()
+    if page_info is not None:
+        page_info["plant_pages"] = pdf.getPageNumber() - 1
     _memorial_pdf(
         pdf,parcels,title,owner_name,owner_rg,owner_cpf,property_address,
         memorial_heading,professional,croqui,stamp,edited_memorial,

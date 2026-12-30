@@ -171,10 +171,10 @@ def _dms(value: float, axis: str) -> str:
     return f'{sign}{degrees:0{digits}d}°{minutes:02d}\u0027{seconds_ms / 1000:06.3f}"'.replace(".", ",")
 
 
-def _azimuth_minutes(degrees: float) -> str:
-    total = round((degrees % 360) * 60) % (360 * 60)
-    degree, minute = divmod(total, 60)
-    return f"{degree:02d}°{minute:02d}'"
+def _azimuth_dms(degrees: float) -> str:
+    """Grau, minuto e segundo inteiro (pedido do Plinio, 30/12/2026)."""
+    total = round((degrees % 360) * 3600) % (360 * 3600)
+    return f"{total // 3600:02d}°{total % 3600 // 60:02d}'{total % 60:02d}\""
 
 
 def hn_interpolated(parcel: Parcel, index: int) -> bool:
@@ -271,7 +271,7 @@ def build_joint_memorial(
                     )
             next_is_start = i == len(parcel.segments) - 1
             story += (
-                f"{_azimuth_minutes(segment['azimuth'])} e "
+                f"{_azimuth_dms(segment['azimuth'])} e "
                 f"{_br_number(segment['distance'], 2)} m até o vértice "
                 f"{segment['end']}"
             )

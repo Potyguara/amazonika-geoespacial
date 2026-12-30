@@ -1118,6 +1118,17 @@ export function GeoMap({ onGeometryChange, layers, incraUf, resetNonce = 0, hide
     emitGeometry();
   };
 
+  // Precisões por vértice (E, N, h) para o relatório de vértices; ausente fica nulo, nunca zero.
+  const sigmaColumns = (feature: Feature) => {
+    const count = (feature.get("vertexNames") as string[] | undefined)?.length ?? 0;
+    const details = (feature.get("sigef_vertex_details") as Array<Record<string, unknown>> | undefined) ?? [];
+    const column = (key: string) => Array.from({ length: count }, (_, i) => {
+      const value = details[i]?.[key];
+      return typeof value === "number" && Number.isFinite(value) ? value : null;
+    });
+    return { sigmas_e_m: column("sigma_lon_m"), sigmas_n_m: column("sigma_lat_m"), sigmas_h_m: column("sigma_h_m") };
+  };
+
   const documentParcels = () => {
     const features = selectedFeatures();
     if (!features.length) throw new Error("Selecione ao menos um polígono.");
@@ -1137,6 +1148,7 @@ export function GeoMap({ onGeometryChange, layers, incraUf, resetNonce = 0, hide
       altitudes_m: ((feature.get("altitudes") as string[] | undefined) ?? []).map((value) =>
         value?.trim() ? Number(value.replace(",", ".")) : null
       ),
+      ...sigmaColumns(feature),
     }));
     return parcels;
   };
@@ -3386,6 +3398,27 @@ export function GeoMap({ onGeometryChange, layers, incraUf, resetNonce = 0, hide
     }
   };
 
+  // Cálculo analítico da área e relatório de vértices: mesmos dados da planta e do memorial.
+  const buildTechnicalReport = async (kind: "area" | "vertices", municipality: string): Promise<Blob> => {
+    const response = await trackedFetch(`${getApiUrl()}/tools/${kind}-report/pdf`, {
+      method: "POST",
+      credentials: "include",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        parcels: documentParcels(),
+        property_metadata: {...(importedMetadata??{}),...legalMetadata,
+          ...(municipality.trim() ? { municipality: municipality.trim() } : {})},
+        title: memorialTitle,
+        professional_override: documentProfessional,
+      }),
+    }, kind === "area" ? "Gerando o cálculo analítico da área" : "Gerando o relatório de vértices M, P e V");
+    if (!response.ok) {
+      const payload = await response.json().catch(() => null);
+      throw new Error(typeof payload?.detail === "string" ? payload.detail : "Não foi possível gerar o relatório.");
+    }
+    return response.blob();
+  };
+
   // Serviço PDF único para pré-visualização e download; o mapa continua montado.
   const buildPlantMemorialPdfBlob = async (): Promise<Blob> => {
     const geometry = currentGeometryGeoJson();
@@ -4044,6 +4077,7 @@ export function GeoMap({ onGeometryChange, layers, incraUf, resetNonce = 0, hide
         onGenerateMemorial={generateMemorial}
         onBuildPdf={buildPlantMemorialPdfBlob}
         onDownloadDocx={downloadMemorialDocx}
+        onBuildReport={buildTechnicalReport}
         onExportPolygon={exportIndividualPolygon}
         onDownloadSigef={downloadSigefOds}
         onSavePiece={saveCurrentPiece}

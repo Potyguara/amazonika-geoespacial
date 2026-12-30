@@ -174,3 +174,15 @@ test("nenhum hook do workspace fica depois do retorno antecipado (tela branca ao
   assert.ok(start > 0 && early > start);
   assert.doesNotMatch(ui.slice(early), /\buse(State|Effect|Ref|Memo|Callback|LayoutEffect)\(/);
 });
+
+test("planta e memorial têm downloads separados; relatórios de área e vértices na exportação", async () => {
+  const ui = await read("components/pecas-tecnicas-workspace.tsx");
+  assert.match(ui, /fetchPdfPart\("planta"\)/);
+  assert.match(ui, /fetchPdfPart\("memorial"\)/);
+  assert.match(ui, /onBuildReport\("area"/);
+  assert.match(ui, /onBuildReport\("vertices"/);
+  assert.doesNotMatch(ui, /planta-memorial\.pdf/);
+  const map = await read("components/geo-map.tsx");
+  assert.match(map, /tools\/\$\{kind\}-report\/pdf/);
+  assert.match(map, /sigmas_h_m: column\("sigma_h_m"\)/);
+});
