@@ -13,7 +13,7 @@ from pypdf import PdfReader, PdfWriter
 
 from app.api.routes import tools
 from app.services.area_vertices_report import (
-    _municipality, build_area_report, build_vertices_report, vertex_type,
+    _azimuth_dms, _municipality, build_area_report, build_vertices_report, vertex_type,
 )
 from app.services.joint_pdf_parts import extract_part
 from app.services.plant_memorial_v2 import prepare_parcels
@@ -46,7 +46,7 @@ class AreaReportTest(unittest.TestCase):
         out = text(build_area_report(prepare_parcels([raw()]), title="Imóvel Teste",
                                      municipality="Macapá-AP", professional=RT))
         for expected in ("MACAPÁ - AP", "00°24'31.025\"", "-50°52'28.415\"", "-17.76",
-                         "136°34'", "235°16'", "254°29'", "338°23'",
+                         "136°34'18\"", "235°15'49\"", "254°29'16\"", "338°23'05\"",
                          "1326.41 m", "276.37 m", "224.98 m", "1270.26 m",
                          "3.098,02 m", "32,3269 ha", "ART: AP1", "CREA: 123 VISTO AP 9", "ESPECIALISTA"):
             self.assertIn(expected, out)
@@ -56,6 +56,10 @@ class AreaReportTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "ABCD-P-0002"):
             build_area_report(prepare_parcels([raw(heights=(1, None, 2, 3))]), title="X",
                               municipality=None, professional=RT)
+
+    def test_azimuth_seconds(self):
+        self.assertEqual([_azimuth_dms(v) for v in (0, 359.99999, 9.5, 59.9999999)],
+                         ["00°00'00\"", "00°00'00\"", "09°30'00\"", "60°00'00\""])
 
     def test_municipality(self):
         self.assertEqual(_municipality("Macapá-AP; Porto Grande-AP"), "MACAPÁ - AP / PORTO GRANDE - AP")

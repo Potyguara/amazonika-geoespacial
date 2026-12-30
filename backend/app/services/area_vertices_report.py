@@ -17,7 +17,7 @@ from reportlab.lib.pagesizes import A4, landscape
 from reportlab.lib.styles import ParagraphStyle
 from reportlab.platypus import KeepTogether, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
-from app.services.plant_memorial_v2 import Parcel, _azimuth_minutes, _br_number, _dms
+from app.services.plant_memorial_v2 import Parcel, _br_number, _dms
 
 BLUE = colors.HexColor("#0000FF")
 HEAD = colors.HexColor("#C0C0C0")
@@ -35,6 +35,12 @@ def _style(size, *, bold=False, color=colors.black, leading=None):
 
 def _p(text, size=10, **kw):
     return Paragraph(escape(str(text)), _style(size, **kw))
+
+
+def _azimuth_dms(degrees: float) -> str:
+    """Grau, minuto e segundo inteiro (pedido do Plinio, 30/12/2026)."""
+    total = round((degrees % 360) * 3600) % (360 * 3600)
+    return f"{total // 3600:02d}°{total % 3600 // 60:02d}'{total % 60:02d}\""
 
 
 def _municipality(value: str | None) -> str:
@@ -122,7 +128,7 @@ def build_area_report(parcels: list[Parcel], *, title: str, municipality: str | 
         listed = ", ".join(missing[:8]) + (f" e mais {len(missing) - 8}" if len(missing) > 8 else "")
         raise ValueError(f"A área no SGL exige a altitude geométrica (h) de todos os vértices. Falta em: {listed}.")
     transformer, _ = _utm(parcels)
-    widths = [68, 66, 68, 44, 68, 44, 54, 170, 62, 66]
+    widths = [68, 66, 68, 44, 68, 56, 54, 158, 62, 66]
     total = sum(widths)
     left = ParagraphStyle("left", parent=_style(10), alignment=0)
     head = ["De", "Latitude", "Longitude", "Altitude", "Para", "Azim. 3ªEd.", "Dist. 3ªEd.",
@@ -144,7 +150,7 @@ def build_area_report(parcels: list[Parcel], *, title: str, municipality: str | 
                 _dms(segment["lat"], "lat").replace(",", "."),
                 _dms(segment["lon"], "lon").replace(",", "."),
                 f"{parcel.altitudes[i]:.2f}", _p(segment["end"]),
-                _azimuth_minutes(segment["azimuth"]), f"{segment['distance']:.2f} m",
+                _azimuth_dms(segment["azimuth"]), f"{segment['distance']:.2f} m",
                 _p(parcel.confrontants[i] or "—"), f"{north:.4f}", f"{east:.4f}",
             ])
         table = _table(rows, widths)
